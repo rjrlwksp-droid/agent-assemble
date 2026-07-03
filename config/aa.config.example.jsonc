@@ -1,0 +1,45 @@
+{
+  // ─────────────────────────────────────────────────────────────────────────
+  // Agent Assemble (AA) — define your agent hierarchy here.
+  // Copy this file to ../aa.config.jsonc and edit. Any vendor can be the front
+  // (orchestrator) or a back (worker); the shape of the graph is entirely yours.
+  // ─────────────────────────────────────────────────────────────────────────
+  "version": 1,
+
+  // The default orchestrator node AA exposes to the connecting (front) agent.
+  "entry": "pm",
+
+  // If true, aa_delegate refuses targets not listed in the caller's delegates_to.
+  // If false (default), the front agent is trusted to follow the graph it reads.
+  "strict": false,
+
+  "agents": {
+    // Front orchestrator. This example uses Claude, but it can be anything.
+    "pm": {
+      "vendor": "claude",
+      "role": "orchestrator",
+      "delegates_to": ["coder", "designer"]
+    },
+
+    // A worker that is ALSO an orchestrator (role "both"): Codex -> Antigravity.
+    // This is how you build nested hierarchies.
+    "coder": {
+      "vendor": "codex",
+      "model": "gpt-5.5",
+      "effort": "xhigh",
+      "role": "both",
+      "delegates_to": ["designer"]
+    },
+
+    // A leaf worker.
+    "designer": {
+      "vendor": "antigravity",
+      "model": "Gemini 3.1 Pro (High)",
+      "role": "worker"
+    }
+  }
+
+  // This example encodes:  pm(claude) -> { coder(codex), designer(antigravity) }
+  //                        coder(codex) -> designer(antigravity)
+  // Reshape it however you like — swap vendors, add nodes, rewire edges.
+}

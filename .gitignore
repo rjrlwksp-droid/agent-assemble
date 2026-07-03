@@ -1,0 +1,8 @@
+node_modules/
+aa.config.jsonc
+*.state.json
+.aa-state.json
+state.json
+*.log
+.DS_Store
+Thumbs.db

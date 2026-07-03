@@ -1,0 +1,26 @@
+{
+  "name": "agent-assemble",
+  "version": "0.1.0",
+  "description": "AA (Agent Assemble) — configurable, hierarchical multi-agent orchestration over MCP. Define your agent org chart in one file; delegate coding down a hierarchy of any vendors in any shape.",
+  "type": "module",
+  "bin": {
+    "aa-mcp": "aa-mcp.mjs"
+  },
+  "scripts": {
+    "start": "node aa-mcp.mjs"
+  },
+  "keywords": [
+    "mcp",
+    "agents",
+    "orchestration",
+    "multi-agent",
+    "claude",
+    "codex",
+    "antigravity",
+    "llm"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "MIT"
+}
