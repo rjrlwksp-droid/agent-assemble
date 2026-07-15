@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// aa-mcp.mjs — Agent Assemble MCP server v0.2
+// aa-mcp.mjs — Agent Assemble MCP server v0.3
 // Protocol: newline-delimited JSON-RPC 2.0 over stdio. Zero external deps in core.
 // Adapters (agy.mjs) may use node-pty (soft, dynamic import).
 
@@ -51,30 +51,40 @@ function log(...a) { process.stderr.write(`[aa-mcp] ${a.join(' ')}\n`); }
 import { readdirSync, statSync } from 'node:fs';
 
 function latestCodexBinDir() {
-  const root = join(HOME, 'AppData', 'Local', 'OpenAI', 'Codex', 'bin');
-  try {
-    return readdirSync(root, { withFileTypes: true })
-      .filter(e => e.isDirectory())
-      .map(e => {
-        const dir = join(root, e.name);
-        const exe = join(dir, process.platform === 'win32' ? 'codex.exe' : 'codex');
-        return existsSync(exe) ? { dir, mtime: statSync(exe).mtimeMs } : null;
-      })
-      .filter(Boolean)
-      .sort((a, b) => b.mtime - a.mtime)[0]?.dir || null;
-  } catch { return null; }
+  // Scan both Codex and ChatGPT bin directories
+  const roots = [
+    join(HOME, 'AppData', 'Local', 'OpenAI', 'Codex', 'bin'),
+    join(HOME, 'AppData', 'Local', 'OpenAI', 'ChatGPT', 'bin'),
+  ];
+  const exeNames = process.platform === 'win32' ? ['codex.exe', 'chatgpt.exe'] : ['codex', 'chatgpt'];
+  const hits = [];
+  for (const root of roots) {
+    try {
+      readdirSync(root, { withFileTypes: true })
+        .filter(e => e.isDirectory())
+        .forEach(e => {
+          const dir = join(root, e.name);
+          for (const exeName of exeNames) {
+            const exe = join(dir, exeName);
+            if (existsSync(exe)) { hits.push({ dir, mtime: statSync(exe).mtimeMs }); break; }
+          }
+        });
+    } catch { /* root missing */ }
+  }
+  return hits.sort((a, b) => b.mtime - a.mtime)[0]?.dir || null;
 }
 
 function resolveCodexDir() {
   if (CODEX_DIR_ENV) return CODEX_DIR_ENV;
+  const exeNames = process.platform === 'win32' ? ['codex.exe', 'chatgpt.exe'] : ['codex', 'chatgpt'];
   const candidates = [
     join(HOME, '.codex', 'plugins', '.plugin-appserver'),
+    join(HOME, '.chatgpt', 'plugins', '.plugin-appserver'),
     latestCodexBinDir(),
   ].filter(Boolean);
-  return candidates.find(dir => {
-    const exe = join(dir, process.platform === 'win32' ? 'codex.exe' : 'codex');
-    return existsSync(exe);
-  }) || '';
+  return candidates.find(dir =>
+    exeNames.some(exe => existsSync(join(dir, exe)))
+  ) || '';
 }
 const CODEX_DIR = resolveCodexDir();
 
@@ -106,12 +116,25 @@ function parseJsonc(text) {
 let CONFIG = null;
 let CONFIG_ERROR = null;
 
+// ─── Vendor normalization ─────────────────────────────────────────────────────
+// 'chatgpt' (any case) is an alias for 'codex'.
+const SUPPORTED_VENDORS = new Set(['claude', 'codex', 'chatgpt', 'antigravity']);
+
+function normalizeVendor(v) {
+  if (!v) return v;
+  const lv = String(v).toLowerCase();
+  if (lv === 'chatgpt') return 'codex';
+  return lv;
+}
+
 function normalizeAgentNode(def) {
-  // Already v2 chain
-  if (Array.isArray(def.chain) && def.chain.length > 0) return def;
+  // Normalize vendors in chain entries
+  if (Array.isArray(def.chain) && def.chain.length > 0) {
+    return { ...def, chain: def.chain.map(e => ({ ...e, vendor: normalizeVendor(e.vendor) })) };
+  }
   // v1 inline: promote to single-element chain
   if (def.vendor) {
-    const entry = { vendor: def.vendor };
+    const entry = { vendor: normalizeVendor(def.vendor) };
     if (def.model)  entry.model  = def.model;
     if (def.effort) entry.effort = def.effort;
     return { ...def, chain: [entry] };
@@ -395,6 +418,48 @@ function getQuotaStatus(args) {
   return { agents: Object.values(STATE.agents) };
 }
 
+// ─── buildOverriddenChain ─────────────────────────────────────────────────────
+// Applies optional per-dispatch overrides to a chain copy.
+// Returns { effectiveChain, overrideApplied }.
+function buildOverriddenChain(baseChain, { tier = 0, vendor, model, effort } = {}) {
+  // Validate tier (Number.isInteger also rejects NaN, which slips past range checks)
+  if (!Number.isInteger(tier) || tier < 0 || tier >= baseChain.length) {
+    return { error: `tier ${tier} is invalid or out of range; chain has ${baseChain.length} tier(s) (0–${baseChain.length - 1}).` };
+  }
+
+  // Normalize incoming vendor
+  const normVendor = vendor ? normalizeVendor(vendor) : null;
+
+  // Validate vendor if supplied
+  if (normVendor && !SUPPORTED_VENDORS.has(normVendor)) {
+    return { error: `Unsupported vendor '${vendor}'. Supported: claude|codex|chatgpt|antigravity.` };
+  }
+
+  const chain = baseChain.map(e => ({ ...e })); // shallow copy
+  const startEntry = chain[tier];
+  let overrideApplied = null;
+
+  if (normVendor || model || effort) {
+    const merged = { ...startEntry };
+    if (normVendor && normVendor !== startEntry.vendor) {
+      // Different vendor — replace entirely (don't inherit mismatched model)
+      merged.vendor = normVendor;
+      if (model)  merged.model  = model;  else delete merged.model;
+      if (effort) merged.effort = effort; else delete merged.effort;
+    } else {
+      // Same vendor (or no vendor override) — merge fields
+      if (model)  merged.model  = model;
+      if (effort) merged.effort = effort;
+    }
+    chain[tier] = merged;
+    overrideApplied = { tier, vendor: normVendor, model: model || null, effort: effort || null };
+  }
+
+  // Effective chain starts at tier
+  const effectiveChain = chain.slice(tier);
+  return { effectiveChain, overrideApplied };
+}
+
 // ─── aa_delegate (chain fallback loop) ───────────────────────────────────────
 async function delegateTask(args) {
   if (CONFIG_ERROR) return { error: CONFIG_ERROR };
@@ -418,6 +483,19 @@ async function delegateTask(args) {
     return { error: `cwd is not a git repo: ${cwd}` };
   }
 
+  // Build effective chain (with optional overrides)
+  const baseChain = def.chain || [];
+  if (baseChain.length === 0) return { error: `Agent '${agent}' has no chain entries.` };
+
+  const overrideResult = buildOverriddenChain(baseChain, {
+    tier:   Number(args.tier   ?? 0),
+    vendor: args.vendor  || null,
+    model:  args.model   || null,
+    effort: args.effort  || null,
+  });
+  if (overrideResult.error) return { error: overrideResult.error };
+  const { effectiveChain, overrideApplied } = overrideResult;
+
   // Resolve timeouts from config
   const cfgTimeouts = CONFIG.timeouts || {};
   const timerOpts = {
@@ -434,14 +512,14 @@ async function delegateTask(args) {
   };
   saveState(STATE);
 
-  const chain = def.chain || [];
   const started = Date.now();
   const chainAttempts = [];
   let last = null;
 
-  for (let i = 0; i < chain.length; i++) {
-    const entry = chain[i];
-    log(`chain[${i}] ${agent} vendor=${entry.vendor} model=${entry.model || '(default)'}`);
+  for (let i = 0; i < effectiveChain.length; i++) {
+    const entry = effectiveChain[i];
+    const globalTierIdx = Number(args.tier ?? 0) + i;
+    log(`chain[${globalTierIdx}] ${agent} vendor=${entry.vendor} model=${entry.model || '(default)'}`);
 
     const out = await dispatchChainEntry(entry, agent, task, cwd, sessionId, timerOpts);
     const verdict = out.verdict.verdict;
@@ -449,7 +527,7 @@ async function delegateTask(args) {
 
     STATE.tasks[taskId].attempts += 1;
     chainAttempts.push({
-      tier_index: i,
+      tier_index: globalTierIdx,
       vendor: entry.vendor,
       model: entry.model || null,
       effort: entry.effort || null,
@@ -474,8 +552,8 @@ async function delegateTask(args) {
 
     if (status === 'SUCCESS') break;
     if (!shouldFailover(verdict)) break;
-    if (i < chain.length - 1) {
-      log(`failover: ${verdict} on chain[${i}], trying chain[${i + 1}]`);
+    if (i < effectiveChain.length - 1) {
+      log(`failover: ${verdict} on chain[${globalTierIdx}], trying chain[${globalTierIdx + 1}]`);
     }
   }
 
@@ -496,6 +574,8 @@ async function delegateTask(args) {
     vendor_used: entry.vendor,
     model_used: entry.model || null,
     effort_used: entry.effort || null,
+    override_applied: overrideApplied,
+    effective_chain: effectiveChain.map((e, i) => ({ tier_index: Number(args.tier ?? 0) + i, ...e })),
     review_only_warning: def.review_only
       ? `WARNING: agent '${agent}' is marked review_only. Source-modification tasks should not be delegated here.`
       : undefined,
@@ -594,6 +674,21 @@ async function reviewTask(args) {
     wallMs: Number(cfgTimeouts.hard_ms || MAX_WALL_MS),
   };
 
+  // Apply optional vendor/model/effort override to review agent's first tier
+  const baseChain = def.chain || [];
+  if (baseChain.length === 0) return { error: `Agent '${agentId}' has no chain entries.` };
+
+  const overrideResult = buildOverriddenChain(baseChain, {
+    tier:   0,
+    vendor: args.vendor  || null,
+    model:  args.model   || null,
+    effort: args.effort  || null,
+  });
+  if (overrideResult.error) return { error: overrideResult.error };
+  const { overrideApplied } = overrideResult;
+  const entry = overrideResult.effectiveChain[0];
+  if (!entry) return { error: `Agent '${agentId}' has no chain entries.` };
+
   let initialDiffInfo = { diff: '', files: [] };
   try { initialDiffInfo = await computeDiff(target); } catch (e) { log(`initial review diff failed: ${e.message}`); }
 
@@ -609,9 +704,7 @@ async function reviewTask(args) {
   saveState(STATE);
 
   const started = Date.now();
-  // Review runs in-place (no new worktree) — first chain entry of the review agent
-  const entry = def.chain?.[0];
-  if (!entry) return { error: `Agent '${agentId}' has no chain entries.` };
+  // Review runs in-place (no new worktree)
 
   let out;
   if (entry.vendor === 'antigravity') {
@@ -662,6 +755,7 @@ async function reviewTask(args) {
     review_agent: agentId,
     vendor_used: entry.vendor,
     model_used: entry.model || null,
+    override_applied: overrideApplied,
     review_target: target,
     files_reviewed: initialDiffInfo.files,
     exit_reason: out.verdict.reason,
@@ -687,20 +781,24 @@ const TOOLS = [
   },
   {
     name: 'aa_delegate',
-    description: 'Dispatch a coding task to a specific agent. Tries chain tiers in order, failing over on QUOTA_EXHAUSTED/TIMEOUT/BACKEND_AUTH_FAILED/silent-bail. Returns status, vendor/model used, chain attempt history, file diff, and merge/discard commands.',
+    description: 'Dispatch a coding task to a specific agent. Tries chain tiers in order, failing over on QUOTA_EXHAUSTED/TIMEOUT/BACKEND_AUTH_FAILED/silent-bail. Returns status, vendor/model used, override_applied, effective_chain, chain attempt history, file diff, and merge/discard commands.',
     inputSchema: {
       type: 'object',
       properties: {
-        agent: { type: 'string', description: 'Agent ID from config.' },
-        task:  { type: 'string', description: 'Precise task for the agent.' },
-        cwd:   { type: 'string', description: 'Absolute path to the git repository.' },
+        agent:  { type: 'string', description: 'Agent ID from config.' },
+        task:   { type: 'string', description: 'Precise task for the agent.' },
+        cwd:    { type: 'string', description: 'Absolute path to the git repository.' },
+        tier:   { type: 'integer', description: 'Chain start index (0-based). Skip preceding tiers and begin at this tier. Default: 0.' },
+        vendor: { type: 'string', description: 'Override vendor for the start tier. Supported: claude|codex|chatgpt|antigravity. "chatgpt" is an alias for "codex".' },
+        model:  { type: 'string', description: 'Override model for the start tier. Examples: "gpt-5.6", "Gemini 3.5 Flash (High)". If vendor differs from the tier\'s vendor, only this model is used (no model inheritance).' },
+        effort: { type: 'string', description: 'Override effort for the start tier. Examples: "high", "low". If vendor differs from the tier\'s vendor, only this effort is used.' },
       },
       required: ['agent', 'task', 'cwd'],
     },
   },
   {
     name: 'aa_review',
-    description: 'Dispatch a code review to a review_only agent (or a specified agent). Returns severity findings and PASS/WARNING/FAIL verdict written to REVIEW.md.',
+    description: 'Dispatch a code review to a review_only agent (or a specified agent). Returns severity findings and PASS/WARNING/FAIL verdict written to REVIEW.md. Supports vendor/model/effort override for the review tier.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -708,6 +806,9 @@ const TOOLS = [
         cwd:      { type: 'string', description: 'Absolute path to the git repository.' },
         worktree: { type: 'string', description: 'Optional absolute path of a coder worktree to review in-place.' },
         focus:    { type: 'string', description: 'Optional review focus area.' },
+        vendor:   { type: 'string', description: 'Override vendor for the review tier. Supported: claude|codex|chatgpt|antigravity.' },
+        model:    { type: 'string', description: 'Override model for the review tier. Example: "Gemini 3.5 Flash (High)".' },
+        effort:   { type: 'string', description: 'Override effort for the review tier. Example: "high".' },
       },
       required: ['cwd'],
     },
@@ -735,7 +836,7 @@ async function handle(msg) {
     reply(id, {
       protocolVersion: (params && params.protocolVersion) || '2024-11-05',
       capabilities: { tools: {} },
-      serverInfo: { name: 'agent-assemble', version: '0.2.0' },
+      serverInfo: { name: 'agent-assemble', version: '0.3.0' },
     });
     return;
   }
@@ -771,4 +872,4 @@ rl.on('line', line => {
   handle(msg).catch(e => log('handler error: ' + e.message));
 });
 
-log(`Agent Assemble v0.2 up. config_version=${CONFIG?.version || 'n/a'} entry=${CONFIG?.entry || '(none)'} codex_dir=${CODEX_DIR || '(PATH only)'} agy=${AGY_BIN}`);
+log(`Agent Assemble v0.3 up. config_version=${CONFIG?.version || 'n/a'} entry=${CONFIG?.entry || '(none)'} codex_dir=${CODEX_DIR || '(PATH only)'} agy=${AGY_BIN}`);
