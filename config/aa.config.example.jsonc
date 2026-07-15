@@ -37,6 +37,8 @@
 
     // ── Coder (3-tier failover chain) ───────────────────────────────────────
     // Tier 0: Codex gpt-5.5-pro xhigh (oma dispatch, temp-file argv fix applied)
+    //         model examples: gpt-5.5, gpt-5.5-pro, gpt-5.6
+    //         vendor "chatgpt" is accepted as an alias of "codex" (auto-normalized)
     // Tier 1: Antigravity Claude Sonnet 4.6 (agy + ConPTY)
     // Tier 2: Antigravity Gemini 3.5 Flash High (agy + ConPTY)
     // Failover triggers on: QUOTA_EXHAUSTED / TIMEOUT / BACKEND_AUTH_FAILED / silent-bail

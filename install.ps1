@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    Agent Assemble (AA) v0.2 -- interactive installer for Windows (PowerShell 5.1+).
+    Agent Assemble (AA) v0.3 -- interactive installer for Windows (PowerShell 5.1+).
 
 .PARAMETER Defaults
     Skip all interactive prompts and accept all default values.
@@ -36,7 +36,7 @@ function Write-FileNoBom { param([string]$Path, [string]$Content) [System.IO.Fil
 
 Write-Host ''
 Write-Host '========================================' -ForegroundColor Magenta
-Write-Host '  Agent Assemble v0.2  --  install.ps1 ' -ForegroundColor Magenta
+Write-Host '  Agent Assemble v0.3  --  install.ps1 ' -ForegroundColor Magenta
 Write-Host '========================================' -ForegroundColor Magenta
 Write-Host ''
 
@@ -89,27 +89,47 @@ Write-Step 'Detecting vendor CLIs...'
 
 $DetectedVendors = @()
 
-# codex
+# codex / chatgpt (OpenAI)
 $codexFound = $false
-try { $null = Get-Command codex -ErrorAction Stop; $codexFound = $true } catch {}
+try { $null = Get-Command codex  -ErrorAction Stop; $codexFound = $true } catch {}
+if (-not $codexFound) {
+    try { $null = Get-Command chatgpt -ErrorAction Stop; $codexFound = $true } catch {}
+}
 if (-not $codexFound) {
     $codexUserDir = Join-Path $env:USERPROFILE '.codex'
     if (Test-Path $codexUserDir) { $codexFound = $true }
 }
 if (-not $codexFound) {
-    $codexBinRoot = Join-Path $env:USERPROFILE 'AppData\Local\OpenAI\Codex\bin'
+    $chatgptUserDir = Join-Path $env:USERPROFILE '.chatgpt'
+    if (Test-Path $chatgptUserDir) { $codexFound = $true }
+}
+if (-not $codexFound) {
+    $codexBinRoot = Join-Path $env:LOCALAPPDATA 'OpenAI\Codex\bin'
     if (Test-Path $codexBinRoot) {
         $codexDirs = Get-ChildItem -Path $codexBinRoot -Directory -ErrorAction SilentlyContinue
         foreach ($d in $codexDirs) {
-            if (Test-Path (Join-Path $d.FullName 'codex.exe')) { $codexFound = $true; break }
+            if ((Test-Path (Join-Path $d.FullName 'codex.exe')) -or (Test-Path (Join-Path $d.FullName 'chatgpt.exe'))) {
+                $codexFound = $true; break
+            }
+        }
+    }
+}
+if (-not $codexFound) {
+    $chatgptBinRoot = Join-Path $env:LOCALAPPDATA 'OpenAI\ChatGPT\bin'
+    if (Test-Path $chatgptBinRoot) {
+        $chatgptDirs = Get-ChildItem -Path $chatgptBinRoot -Directory -ErrorAction SilentlyContinue
+        foreach ($d in $chatgptDirs) {
+            if ((Test-Path (Join-Path $d.FullName 'codex.exe')) -or (Test-Path (Join-Path $d.FullName 'chatgpt.exe'))) {
+                $codexFound = $true; break
+            }
         }
     }
 }
 if ($codexFound) {
     $DetectedVendors += 'codex'
-    Write-Ok 'codex detected'
+    Write-Ok 'codex/chatgpt (OpenAI) detected'
 } else {
-    Write-Info 'codex: not found'
+    Write-Info 'codex/chatgpt (OpenAI): not found'
 }
 
 # antigravity (agy)
@@ -215,6 +235,7 @@ if ($DefaultCoderChain.Count -eq 0) {
 
 Write-Host ''
 Write-Host '  Coder chain (tier 0 = primary, failover on QUOTA/TIMEOUT/DEAD):' -ForegroundColor White
+Write-Info '  (codex tier0 model examples: gpt-5.5, gpt-5.5-pro, gpt-5.6)'
 for ($ci = 0; $ci -lt $DefaultCoderChain.Count; $ci++) {
     $t    = $DefaultCoderChain[$ci]
     $desc = "    Tier $ci : vendor=$($t.vendor)"

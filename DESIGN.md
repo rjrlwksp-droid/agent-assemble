@@ -1,4 +1,4 @@
-# Agent Assemble (AA) v0.2 — Design
+# Agent Assemble (AA) v0.3 — Design
 
 AA is a **configurable, hierarchical multi-agent orchestrator** exposed over MCP.
 A *front* agent reads the hierarchy you define and delegates tasks down it.
@@ -71,6 +71,17 @@ For each chain tier in order:
 
 `aa_review` runs the **first chain entry** of the review agent only (no failover loop).
 Review is always in-place (no new worktree for antigravity; `--isolation none` for oma path).
+
+### Per-dispatch overrides (`buildOverriddenChain`)
+
+`aa_delegate` and `aa_review` accept optional `tier`, `vendor`, `model`, and `effort`
+parameters, delegated to `buildOverriddenChain`:
+
+- **tier slice**: `effectiveChain = baseChain.slice(tier)`. Validated with `Number.isInteger` (rejects NaN and out-of-range values).
+- **Same-vendor merge**: when `vendor` is omitted or matches the start tier's vendor, only `model`/`effort` are replaced (the tier's other fields are kept).
+- **Cross-vendor replace**: when `vendor` differs, the start tier is replaced entirely — the original tier's model/effort are NOT inherited across vendors.
+- **Return**: `{ effectiveChain, overrideApplied }` where `overrideApplied` is `null` (no override) or `{ tier, vendor, model, effort }`. Exposed in responses as `override_applied` and `effective_chain`.
+- **Vendor alias**: `'chatgpt'` (case-insensitive) is normalized to `'codex'` by `normalizeVendor()`, applied both at config load and at override time.
 
 ## MCP tool surface (`aa-mcp.mjs`)
 

@@ -1,4 +1,4 @@
-# Agent Assemble (AA) v0.2
+# Agent Assemble (AA) v0.3
 
 **Configurable, hierarchical multi-agent orchestration over MCP.**
 
@@ -12,7 +12,7 @@ Claude as PM, Codex + Antigravity as coders, Antigravity as QA reviewer.
 - **Node.js ≥ 20** (required by `aa-mcp.mjs`)
 - **Git** (worktree isolation)
 - **Vendor CLIs** — only the ones you actually use need to be installed (none is mandatory at repo level)
-  - `codex` (OpenAI Codex CLI) — dispatched via `oma agent:spawn`
+  - `codex` / `chatgpt` (OpenAI CLI — being renamed; both names are recognized) — dispatched via `oma agent:spawn`
   - `agy` (Antigravity CLI) — dispatched directly via `adapters/agy.mjs`
   - `claude` (Claude Code CLI) — dispatched via `oma agent:spawn`
 - **node-pty** (optional) — required for full ConPTY support in the Antigravity adapter.
@@ -91,9 +91,27 @@ array) are automatically normalized to `chain:[{...}]` on load — no migration 
 |------|---------|
 | `aa_hierarchy` | Returns the full agent graph (nodes, edges, chain tiers, `review_only` flags). |
 | `aa_agents` | Flat list of agents with vendor, model, role, chain, and `review_only`. |
-| `aa_delegate` | Dispatch a coding task to an agent. Tries chain tiers in order, fails over on quota/timeout/auth/silent-bail. Returns status, vendor used, file diff, and `merge_cmd`/`discard_cmd`. |
-| `aa_review` | Dispatch a code review to a `review_only` agent (auto-selected if `agent` omitted). The agent writes severity findings (`[CRITICAL]`/`[HIGH]`/`[MED]`/`[LOW]`) and a `PASS`/`WARNING`/`FAIL` verdict to `REVIEW.md` in the review workspace. |
+| `aa_delegate` | Dispatch a coding task to an agent. Tries chain tiers in order, fails over on quota/timeout/auth/silent-bail. Returns status, vendor used, file diff, and `merge_cmd`/`discard_cmd`. Supports `tier`, `vendor`, `model`, `effort` per-dispatch overrides. |
+| `aa_review` | Dispatch a code review to a `review_only` agent (auto-selected if `agent` omitted). The agent writes severity findings (`[CRITICAL]`/`[HIGH]`/`[MED]`/`[LOW]`) and a `PASS`/`WARNING`/`FAIL` verdict to `REVIEW.md` in the review workspace. Supports `vendor`, `model`, `effort` overrides. |
 | `aa_quota` | Quota and availability state per agent (AVAILABLE / COOLDOWN / DEAD). Optional `agent` filter. |
+
+## Per-dispatch overrides
+
+The configured chain is just the default — every call can override it:
+
+```js
+// Use gpt-5.6 for this one task only
+aa_delegate({ agent:'coder', task:'...', cwd:'...', model:'gpt-5.6', effort:'high' })
+
+// Skip earlier tiers and go straight to Gemini Flash (tier 2)
+aa_delegate({ agent:'coder', task:'...', cwd:'...', tier:2 })
+
+// Run this one review on Sonnet instead
+aa_review({ cwd:'...', model:'Claude Sonnet 4.6 (Thinking)' })
+```
+
+Overrides apply to the start tier only; the rest of the failover chain is preserved.
+`vendor:'chatgpt'` is automatically normalized as an alias of `'codex'`.
 
 ## Recommended workflow (merge gate)
 
@@ -112,7 +130,7 @@ array) are automatically normalized to `chain:[{...}]` on load — no migration 
 
 ## Status
 
-v0.2 — see [`DESIGN.md`](DESIGN.md).
+v0.3 — see [`DESIGN.md`](DESIGN.md).
 
 ## License
 
