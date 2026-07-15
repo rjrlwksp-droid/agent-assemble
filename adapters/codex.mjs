@@ -1,0 +1,221 @@
+// adapters/codex.mjs — Direct codex exec dispatcher for Agent Assemble v0.4
+// Replaces oma agent:spawn for codex/chatgpt vendors.
+// Verified: `echo "<task>" | codex.exe exec --skip-git-repo-check -s read-only --color never -m <model> -` works headlessly.
+
+import { existsSync, readdirSync, statSync } from 'node:fs';
+import { delimiter, join } from 'node:path';
+import { homedir } from 'node:os';
+
+import {
+  QUOTA_RE,
+  DEAD_RE,
+  TRANSIENT_RE,
+  RESET_RE,
+  stripAnsi,
+  runProc,
+  createWorktree,
+} from './agy.mjs';
+
+const HOME = process.env.USERPROFILE || process.env.HOME || homedir();
+const CODEX_DIR_ENV = process.env.AA_CODEX_DIR;
+
+function log(...a) { process.stderr.write(`[aa-codex] ${a.join(' ')}\n`); }
+
+// ─── Codex bin resolution (canonical, moved here from aa-mcp.mjs) ─────────────
+export function latestCodexBinDir() {
+  const roots = [
+    join(HOME, 'AppData', 'Local', 'OpenAI', 'Codex', 'bin'),
+    join(HOME, 'AppData', 'Local', 'OpenAI', 'ChatGPT', 'bin'),
+  ];
+  const exeNames = process.platform === 'win32' ? ['codex.exe', 'chatgpt.exe'] : ['codex', 'chatgpt'];
+  const hits = [];
+  for (const root of roots) {
+    try {
+      readdirSync(root, { withFileTypes: true })
+        .filter(e => e.isDirectory())
+        .forEach(e => {
+          const dir = join(root, e.name);
+          for (const exeName of exeNames) {
+            const exe = join(dir, exeName);
+            if (existsSync(exe)) { hits.push({ dir, mtime: statSync(exe).mtimeMs }); break; }
+          }
+        });
+    } catch { /* root missing */ }
+  }
+  return hits.sort((a, b) => b.mtime - a.mtime)[0]?.dir || null;
+}
+
+export function resolveCodexDir() {
+  if (CODEX_DIR_ENV) return CODEX_DIR_ENV;
+  const exeNames = process.platform === 'win32' ? ['codex.exe', 'chatgpt.exe'] : ['codex', 'chatgpt'];
+  const candidates = [
+    join(HOME, '.codex', 'plugins', '.plugin-appserver'),
+    join(HOME, '.chatgpt', 'plugins', '.plugin-appserver'),
+    latestCodexBinDir(),
+  ].filter(Boolean);
+  return candidates.find(dir =>
+    exeNames.some(exe => existsSync(join(dir, exe)))
+  ) || '';
+}
+
+export function resolveCodexBin(codexDir) {
+  const dir = codexDir || resolveCodexDir();
+  const exeNames = process.platform === 'win32' ? ['codex.exe', 'chatgpt.exe'] : ['codex', 'chatgpt'];
+  for (const name of exeNames) {
+    const candidate = join(dir, name);
+    if (dir && existsSync(candidate)) return candidate;
+  }
+  // Fall back to PATH
+  return process.platform === 'win32' ? 'codex.exe' : 'codex';
+}
+
+// ─── classifyCodexDirect — success-signal-first ──────────────────────────────
+// IMPORTANT: exit 0 && (RESULT_OK:: || diff) is checked BEFORE error regexes,
+// mirroring classifyAgy to avoid false failover from agent-written task content.
+export function classifyCodexDirect(res, diffInfo) {
+  const rawText = stripAnsi(`${res.stdout}\n${res.stderr}`);
+
+  // 1. TIMEOUT wins unconditionally.
+  if (res.timedOut || res.idleTimedOut) {
+    return {
+      verdict: 'TIMEOUT',
+      reason: res.idleTimedOut ? 'codex idle-timeout(no output)' : 'codex wall-timeout',
+      reset_hint: null,
+    };
+  }
+
+  // 2. Positive success signal checked BEFORE broad substring scans.
+  const exitOk = res.code === 0;
+  const hasResultOk = /RESULT_OK::/.test(stripAnsi(res.stdout));
+  const hasDiff = (diffInfo?.files?.length ?? 0) > 0;
+  if (exitOk && (hasResultOk || hasDiff)) {
+    return {
+      verdict: 'OK',
+      reason: hasDiff ? 'codex exit 0 with git diff' : 'codex exit 0 with RESULT_OK sentinel',
+      reset_hint: null,
+    };
+  }
+
+  // 3. Bounded errorRegion — last 40 lines to avoid false positives from task content.
+  const lines = rawText.split('\n');
+  const lastResultOkIdx = rawText.lastIndexOf('RESULT_OK::');
+  const errorRegion = lastResultOkIdx !== -1
+    ? rawText.slice(lastResultOkIdx)
+    : lines.slice(-40).join('\n');
+
+  // 4. Classify errors in bounded region only.
+  if (QUOTA_RE.test(errorRegion)) {
+    const m = errorRegion.match(RESET_RE);
+    return {
+      verdict: 'QUOTA_EXHAUSTED',
+      reason: 'codex quota marker detected',
+      reset_hint: m ? m[1].trim() : null,
+    };
+  }
+  if (DEAD_RE.test(errorRegion) || /login|sign.?in|auth|oauth|permission_denied|forbidden|\b403\b/i.test(errorRegion)) {
+    return { verdict: 'DEAD', reason: 'codex auth failed or login required', reset_hint: null };
+  }
+  if (TRANSIENT_RE.test(errorRegion) || /overloaded|temporarily unavailable|\b503\b|\b502\b/i.test(errorRegion)) {
+    return { verdict: 'TRANSIENT', reason: 'codex transient service or network failure', reset_hint: null };
+  }
+
+  // 5. exit 0 but no success signal — silent bail.
+  if (exitOk) {
+    return {
+      verdict: 'SILENT_BAIL',
+      reason: 'codex exit 0 but no RESULT_OK sentinel and no diff (possible silent bail)',
+      reset_hint: null,
+    };
+  }
+
+  return { verdict: 'FAILED', reason: `codex exit ${res.code}`, reset_hint: null };
+}
+
+// ─── dispatchCodex ───────────────────────────────────────────────────────────
+// Dispatches via `codex exec` with stdin prompt (headless, verified on Windows).
+// tier = { id, vendor, model, effort }
+// computeDiff = async fn(worktree) => { diff, files }
+export async function dispatchCodex(tier, task, cwd, sessionId, computeDiff, options = {}) {
+  const codexDir = resolveCodexDir();
+  const codexBin = resolveCodexBin(codexDir);
+
+  // Verify binary exists (unless it's a bare name for PATH lookup)
+  const isBareCmd = !codexBin.includes('/') && !codexBin.includes('\\');
+  if (!isBareCmd && !existsSync(codexBin)) {
+    return {
+      result: { code: -1, stdout: '', stderr: `[spawn error] codex not found at ${codexBin}`, timedOut: false, idleTimedOut: false, ms: 0 },
+      worktree: null, branch: null,
+      verdict: { verdict: 'DEAD', reason: 'codex CLI not found', reset_hint: null },
+      diffInfo: { diff: '', files: [] },
+      rawTail: '',
+    };
+  }
+
+  // Create isolated worktree (or use cwd in-place for review).
+  let worktree, branch;
+  if (options.inPlace) {
+    worktree = cwd; branch = null;
+  } else {
+    try {
+      ({ worktree, branch } = await createWorktree(cwd, sessionId, tier.id));
+    } catch (e) {
+      return {
+        result: { code: -1, stdout: '', stderr: e.message, timedOut: false, idleTimedOut: false, ms: 0 },
+        worktree: null, branch: null,
+        verdict: { verdict: 'FAILED', reason: `worktree creation failed: ${e.message}`, reset_hint: null },
+        diffInfo: { diff: '', files: [] },
+        rawTail: '',
+      };
+    }
+  }
+
+  // Build stdin prompt.
+  const prompt = [
+    task,
+    '',
+    `Work only inside this workspace: ${worktree}`,
+    `When finished, include RESULT_OK::${sessionId} in your final response.`,
+  ].join('\n');
+
+  // Build codex exec args.
+  // Sandbox: workspace-write for delegate, read-only for review.
+  const sandbox = options.reviewMode ? 'read-only' : 'workspace-write';
+  const targetDir = options.reviewMode ? cwd : worktree;
+
+  const args = ['exec', '-C', targetDir, '-s', sandbox, '--color', 'never', '--skip-git-repo-check', '-m', tier.model || 'gpt-5.5'];
+  if (tier.effort) args.push('-c', `model_reasoning_effort="${tier.effort}"`);
+  args.push('-'); // read prompt from stdin
+
+  // PATH: prepend codexDir so the binary is always found by child processes.
+  const env = {
+    ...process.env,
+    PATH: [codexDir, process.env.PATH || ''].filter(Boolean).join(delimiter),
+  };
+
+  log(`dispatch ${tier.id} (${tier.vendor}) via codex exec -C ${targetDir} -s ${sandbox} -m ${tier.model || 'gpt-5.5'}${tier.effort ? ` -c model_reasoning_effort="${tier.effort}"` : ''}`);
+
+  const res = await runProc(codexBin, args, {
+    cwd: targetDir,
+    env,
+    wallMs: options.wallMs || 1_800_000,
+    idleMs: options.idleMs || 240_000,
+    stdin: prompt,
+  });
+
+  let diffInfo = { diff: '', files: [] };
+  if (!options.reviewMode) {
+    try { diffInfo = await computeDiff(worktree); } catch (err) { log(`diff failed: ${err.message}`); }
+  }
+
+  const verdict = classifyCodexDirect(res, diffInfo);
+  const clean = stripAnsi(`${res.stdout}\n${res.stderr}`);
+
+  return {
+    result: res,
+    worktree,
+    branch,
+    verdict,
+    diffInfo,
+    rawTail: clean.split('\n').slice(-8).join('\n'),
+  };
+}

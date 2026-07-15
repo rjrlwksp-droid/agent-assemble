@@ -1,44 +1,32 @@
 #!/usr/bin/env node
-// aa-mcp.mjs — Agent Assemble MCP server v0.3
+// aa-mcp.mjs — Agent Assemble MCP server v0.4
 // Protocol: newline-delimited JSON-RPC 2.0 over stdio. Zero external deps in core.
-// Adapters (agy.mjs) may use node-pty (soft, dynamic import).
+// Adapters (agy.mjs, codex.mjs, claude.mjs) may use node-pty (soft, dynamic import).
 
-import { spawn } from 'node:child_process';
 import {
   existsSync,
   mkdirSync,
   readFileSync,
-  rmSync,
   writeFileSync,
 } from 'node:fs';
-import { delimiter, dirname, isAbsolute, join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { homedir, tmpdir } from 'node:os';
+import { homedir } from 'node:os';
 import readline from 'node:readline';
 
 import {
   AGY_BIN,
-  AGY_IDLE_MS,
-  QUOTA_RE,
-  DEAD_RE,
-  TRANSIENT_RE,
-  RESET_RE,
   stripAnsi,
-  agyEnv,
   runProc,
-  runPty,
-  classifyAgy,
-  createWorktree,
   dispatchAgy,
-  writePromptFile,
-  removePromptFile,
 } from './adapters/agy.mjs';
+
+import { resolveCodexDir, dispatchCodex } from './adapters/codex.mjs';
+import { dispatchClaude } from './adapters/claude.mjs';
 
 const HOME = process.env.USERPROFILE || process.env.HOME || homedir();
 const HERE = dirname(fileURLToPath(import.meta.url));
 
-const CODEX_DIR_ENV = process.env.AA_CODEX_DIR;
-const OMA_BIN = process.env.AA_OMA_BIN || join(HOME, '.bun', 'bin', 'oma.exe');
 const STATE_PATH = process.env.AA_STATE || join(HERE, '.aa-state.json');
 
 // Default timeouts — idle 240000 (120s causes Codex skill warmup deaths).
@@ -47,45 +35,7 @@ const IDLE_MS     = Number(process.env.AA_IDLE_MS     || 240_000);
 
 function log(...a) { process.stderr.write(`[aa-mcp] ${a.join(' ')}\n`); }
 
-// ─── Codex bin resolution ────────────────────────────────────────────────────
-import { readdirSync, statSync } from 'node:fs';
-
-function latestCodexBinDir() {
-  // Scan both Codex and ChatGPT bin directories
-  const roots = [
-    join(HOME, 'AppData', 'Local', 'OpenAI', 'Codex', 'bin'),
-    join(HOME, 'AppData', 'Local', 'OpenAI', 'ChatGPT', 'bin'),
-  ];
-  const exeNames = process.platform === 'win32' ? ['codex.exe', 'chatgpt.exe'] : ['codex', 'chatgpt'];
-  const hits = [];
-  for (const root of roots) {
-    try {
-      readdirSync(root, { withFileTypes: true })
-        .filter(e => e.isDirectory())
-        .forEach(e => {
-          const dir = join(root, e.name);
-          for (const exeName of exeNames) {
-            const exe = join(dir, exeName);
-            if (existsSync(exe)) { hits.push({ dir, mtime: statSync(exe).mtimeMs }); break; }
-          }
-        });
-    } catch { /* root missing */ }
-  }
-  return hits.sort((a, b) => b.mtime - a.mtime)[0]?.dir || null;
-}
-
-function resolveCodexDir() {
-  if (CODEX_DIR_ENV) return CODEX_DIR_ENV;
-  const exeNames = process.platform === 'win32' ? ['codex.exe', 'chatgpt.exe'] : ['codex', 'chatgpt'];
-  const candidates = [
-    join(HOME, '.codex', 'plugins', '.plugin-appserver'),
-    join(HOME, '.chatgpt', 'plugins', '.plugin-appserver'),
-    latestCodexBinDir(),
-  ].filter(Boolean);
-  return candidates.find(dir =>
-    exeNames.some(exe => existsSync(join(dir, exe)))
-  ) || '';
-}
+// ─── Codex dir (for banner log) ──────────────────────────────────────────────
 const CODEX_DIR = resolveCodexDir();
 
 // ─── JSONC Parser ────────────────────────────────────────────────────────────
@@ -259,31 +209,6 @@ async function computeDiff(worktree) {
   return { diff: diff.stdout, files };
 }
 
-// ─── classifyCodex ───────────────────────────────────────────────────────────
-function classifyCodex(res, worktreeParsed) {
-  const text = stripAnsi(res.stdout + '\n' + res.stderr);
-  if (res.timedOut || res.idleTimedOut) {
-    return { verdict: 'TIMEOUT', reason: res.idleTimedOut ? 'idle-timeout(no output)' : 'wall-timeout', reset_hint: null };
-  }
-  if (DEAD_RE.test(text)) return { verdict: 'DEAD', reason: 'auth failed or login required', reset_hint: null };
-  if (QUOTA_RE.test(text)) {
-    const m = text.match(RESET_RE);
-    return { verdict: 'QUOTA_EXHAUSTED', reason: 'quota marker detected', reset_hint: m ? m[1].trim() : null };
-  }
-  if (res.code === 0 && worktreeParsed) return { verdict: 'OK', reason: 'exit 0 with isolated worktree', reset_hint: null };
-  if (res.code === 0) return { verdict: 'SILENT_BAIL', reason: 'exit 0 without isolated worktree (possible silent bail)', reset_hint: null };
-  if (TRANSIENT_RE.test(text)) return { verdict: 'TRANSIENT', reason: 'transient service or network failure', reset_hint: null };
-  return { verdict: 'FAILED', reason: `exit ${res.code}`, reset_hint: null };
-}
-
-// ─── omaEnv ──────────────────────────────────────────────────────────────────
-function omaEnv() {
-  return {
-    ...process.env,
-    PATH: [CODEX_DIR, agyEnv().PATH].filter(Boolean).join(delimiter),
-    OMA_YES: '1',
-  };
-}
 
 // ─── dispatchChainEntry ──────────────────────────────────────────────────────
 // Dispatches ONE chain entry (tier). Returns { result, worktree, branch, verdict, diffInfo, rawTail }.
@@ -302,45 +227,22 @@ async function dispatchChainEntry(entry, agentId, task, cwd, sessionId, timerOpt
     return dispatchAgy(tierObj, task, cwd, sessionId, computeDiff, timerOpts);
   }
 
-  // codex / oma path — task written to temp file (Windows long-arg fix)
-  const omaBin = existsSync(OMA_BIN) ? OMA_BIN : 'oma';
-  const taskFile = writePromptFile(`oma-${tierId}`, sessionId, task);
-  const args = ['agent:spawn', agentId, taskFile, sessionId, '-m', vendor, '-w', cwd, '--isolation', 'worktree'];
-  if (effort) args.push('--effort', effort);
-  if (model)  args.push('--model', model);
-
-  log(`dispatch ${tierId} (${vendor}) via oma ${args.join(' ')}`);
-
-  let res;
-  try {
-    res = await runProc(omaBin, args, {
-      cwd,
-      env: omaEnv(),
-      wallMs: timerOpts?.wallMs || MAX_WALL_MS,
-      idleMs: timerOpts?.idleMs || IDLE_MS,
-    });
-  } finally {
-    removePromptFile(taskFile);
+  if (vendor === 'codex') {
+    const tierObj = { id: tierId, vendor, model: model || 'gpt-5.5', effort: effort || null };
+    return dispatchCodex(tierObj, task, cwd, sessionId, computeDiff, timerOpts);
   }
 
-  const clean = stripAnsi(res.stdout);
-  const wt = clean.match(/Isolated worktree:\s*(.+?)\s*\(branch\s*(.+?)\)/);
-  const worktree = wt ? wt[1].trim() : null;
-  const branch   = wt ? wt[2].trim() : null;
-  const verdict  = classifyCodex(res, Boolean(worktree));
-
-  let diffInfo = { diff: '', files: [] };
-  if (verdict.verdict === 'OK' && worktree && existsSync(worktree)) {
-    try { diffInfo = await computeDiff(worktree); } catch (e) { log(`diff failed: ${e.message}`); }
+  if (vendor === 'claude') {
+    const tierObj = { id: tierId, vendor, model: model || null, effort: effort || null };
+    return dispatchClaude(tierObj, task, cwd, sessionId, computeDiff, timerOpts);
   }
 
   return {
-    result: res,
-    worktree,
-    branch,
-    verdict,
-    diffInfo,
-    rawTail: clean.split('\n').slice(-8).join('\n'),
+    result: { code: -1, stdout: '', stderr: `Unknown vendor: ${vendor}`, timedOut: false, idleTimedOut: false, ms: 0 },
+    worktree: null, branch: null,
+    verdict: { verdict: 'DEAD', reason: `Unknown vendor '${vendor}'`, reset_hint: null },
+    diffInfo: { diff: '', files: [] },
+    rawTail: '',
   };
 }
 
@@ -716,26 +618,19 @@ async function reviewTask(args) {
       effort: entry.effort || null,
     };
     out = await dispatchAgy(tierObj, task, target, sessionId, computeDiff, { ...timerOpts, inPlace: true });
+  } else if (entry.vendor === 'codex') {
+    const tierObj = { id: `${agentId}-review`, vendor: entry.vendor, model: entry.model || 'gpt-5.5', effort: entry.effort || null };
+    out = await dispatchCodex(tierObj, task, target, sessionId, computeDiff, { ...timerOpts, inPlace: true, reviewMode: true });
+  } else if (entry.vendor === 'claude') {
+    const tierObj = { id: `${agentId}-review`, vendor: entry.vendor, model: entry.model || null, effort: entry.effort || null };
+    out = await dispatchClaude(tierObj, task, target, sessionId, computeDiff, { ...timerOpts, inPlace: true, reviewMode: true });
   } else {
-    const omaBin = existsSync(OMA_BIN) ? OMA_BIN : 'oma';
-    const taskFile = writePromptFile(`oma-review-${agentId}`, sessionId, task);
-    let res;
-    try {
-      res = await runProc(omaBin,
-        ['agent:spawn', agentId, taskFile, sessionId, '-m', entry.vendor, '-w', target, '--isolation', 'none'],
-        { cwd: target, env: omaEnv(), wallMs: timerOpts.wallMs, idleMs: timerOpts.idleMs });
-    } finally {
-      removePromptFile(taskFile);
-    }
-    const clean = stripAnsi(res.stdout);
-    const wt = clean.match(/Isolated worktree:\s*(.+?)\s*\(branch\s*(.+?)\)/);
     out = {
-      result: res,
-      worktree: wt ? wt[1].trim() : target,
-      branch: null,
-      verdict: classifyCodex(res, true),
+      result: { code: -1, stdout: '', stderr: `Unknown vendor: ${entry.vendor}`, timedOut: false, idleTimedOut: false, ms: 0 },
+      worktree: target, branch: null,
+      verdict: { verdict: 'DEAD', reason: `Unknown vendor '${entry.vendor}' for review`, reset_hint: null },
       diffInfo: { diff: '', files: [] },
-      rawTail: clean.split('\n').slice(-8).join('\n'),
+      rawTail: '',
     };
   }
 
@@ -836,7 +731,7 @@ async function handle(msg) {
     reply(id, {
       protocolVersion: (params && params.protocolVersion) || '2024-11-05',
       capabilities: { tools: {} },
-      serverInfo: { name: 'agent-assemble', version: '0.3.0' },
+      serverInfo: { name: 'agent-assemble', version: '0.4.0' },
     });
     return;
   }
@@ -872,4 +767,4 @@ rl.on('line', line => {
   handle(msg).catch(e => log('handler error: ' + e.message));
 });
 
-log(`Agent Assemble v0.3 up. config_version=${CONFIG?.version || 'n/a'} entry=${CONFIG?.entry || '(none)'} codex_dir=${CODEX_DIR || '(PATH only)'} agy=${AGY_BIN}`);
+log(`Agent Assemble v0.4 up. config_version=${CONFIG?.version || 'n/a'} entry=${CONFIG?.entry || '(none)'} codex_dir=${CODEX_DIR || '(PATH only)'} agy=${AGY_BIN}`);

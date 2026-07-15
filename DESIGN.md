@@ -1,4 +1,4 @@
-# Agent Assemble (AA) v0.3 — Design
+# Agent Assemble (AA) v0.4 — Design
 
 AA is a **configurable, hierarchical multi-agent orchestrator** exposed over MCP.
 A *front* agent reads the hierarchy you define and delegates tasks down it.
@@ -50,16 +50,39 @@ Antigravity agents are dispatched directly, bypassing oma:
    - `SILENT_BAIL` — `exit 0` but no `RESULT_OK` and no diff.
    - `FAILED` — non-zero exit, no other signal matched.
 
-### Codex / Claude / other (`oma agent:spawn`)
+### Codex (`adapters/codex.mjs`)
 
-Non-antigravity vendors are dispatched via:
+Codex agents are dispatched **directly** via `codex exec` with stdin prompt delivery
+(no oma, no temp file, no long-arg Windows issues):
+
 ```
-oma agent:spawn <agentId> <taskFile> <sessionId> -m <vendor> -w <cwd> --isolation worktree [--effort <e>] [--model <m>]
+<codex-exe> exec -C <worktree> -s workspace-write --color never --skip-git-repo-check -m <model> [-c model_reasoning_effort="<effort>"] -
 ```
-Task text is written to a temp file (Windows long-arg fix). The worktree path is parsed
-from oma's stdout (`Isolated worktree: <path> (branch <branch>)`). Classification
-(`classifyCodex`) uses the same `QUOTA_RE`/`DEAD_RE`/`TRANSIENT_RE` regexes but without
-the success-signal-first guard (oma's exit code is authoritative).
+
+- The prompt (`task + workspace hint + RESULT_OK sentinel`) is written to the child's **stdin**; the trailing `-` tells codex to read from stdin.
+- Binary resolution: `AA_CODEX_DIR` env → `~/.codex/plugins/.plugin-appserver` → `~/.chatgpt/plugins/.plugin-appserver` → latest versioned dir under `%LOCALAPPDATA%\OpenAI\{Codex,ChatGPT}\bin\*` (newest mtime wins).
+- Sandbox: `workspace-write` for delegate tasks, `read-only` for review (`aa_review`).
+- Classification (`classifyCodexDirect`) uses the **same success-signal-first** pattern as `classifyAgy`:
+  - `TIMEOUT` unconditional.
+  - `OK` — `exit 0` AND (`RESULT_OK::` in stdout OR non-empty git diff).
+  - Errors only in bounded errorRegion (last 40 lines / from last `RESULT_OK::`).
+  - `QUOTA_EXHAUSTED`, `DEAD`, `TRANSIENT`, `SILENT_BAIL`, `FAILED`.
+- If the binary is not found, returns `DEAD` immediately.
+
+### Claude (`adapters/claude.mjs`)
+
+Claude agents are dispatched **directly** via `claude -p --dangerously-skip-permissions` with stdin prompt:
+
+```
+claude -p --dangerously-skip-permissions [--model <model>]
+```
+
+- `cwd` is set to the worktree (or `target` for review). Prompt piped via stdin.
+- If `claude` is not on PATH, returns `DEAD` with an explanatory message immediately.
+- Classification (`classifyClaude`) is identical in structure to `classifyCodexDirect`.
+
+`aa_review` runs the **first chain entry** of the review agent only (no failover loop).
+Review is always in-place (no new worktree; `inPlace: true` passed to adapters).
 
 ### Failover loop (`aa_delegate`)
 
@@ -68,9 +91,6 @@ For each chain tier in order:
 2. If verdict is in `{QUOTA_EXHAUSTED, TIMEOUT, DEAD, SILENT_BAIL}` → try next tier.
 3. Otherwise (OK, FAILED, TRANSIENT) → stop.
 4. `updateAgentState` persists AVAILABLE / COOLDOWN / DEAD to `.aa-state.json`.
-
-`aa_review` runs the **first chain entry** of the review agent only (no failover loop).
-Review is always in-place (no new worktree for antigravity; `--isolation none` for oma path).
 
 ### Per-dispatch overrides (`buildOverriddenChain`)
 
@@ -98,7 +118,9 @@ fallback).
 ## Files
 
 - `aa-mcp.mjs` — MCP server (Node ≥ 20, JSON-RPC 2.0 stdio)
-- `adapters/agy.mjs` — Antigravity direct-CLI adapter (ConPTY, classifyAgy, createWorktree)
+- `adapters/agy.mjs` — Antigravity direct-CLI adapter (ConPTY, classifyAgy, createWorktree, runProc)
+- `adapters/codex.mjs` — Codex direct `exec` adapter (resolveCodexDir, classifyCodexDirect)
+- `adapters/claude.mjs` — Claude direct `-p` adapter (classifyClaude)
 - `install.ps1` — interactive installer (PowerShell 5.1+)
 - `config/aa.config.example.jsonc` — copy to `aa.config.jsonc` and edit
 - `.aa-state.json` — runtime agent state (quota events, cooldown, consecutive_fails)

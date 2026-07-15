@@ -24,9 +24,8 @@
   },
 
   "agents": {
-    // ── Orchestrator ────────────────────────────────────────────────────────
-    // Claude PM. Uses oma (codex vendor path). Orchestrator-only — no chain
-    // needed for dispatch because Claude drives via MCP, not aa_delegate.
+    // ── Orchestrator ──────────────────────────────────────────────────────────────────
+    // Claude PM. Orchestrator-only — drives via MCP, not aa_delegate.
     "pm": {
       "role": "orchestrator",
       "chain": [
@@ -35,8 +34,8 @@
       "delegates_to": ["coder", "qa"]
     },
 
-    // ── Coder (3-tier failover chain) ───────────────────────────────────────
-    // Tier 0: Codex gpt-5.5-pro xhigh (oma dispatch, temp-file argv fix applied)
+    // ── Coder (3-tier failover chain) ───────────────────────────────────────────────────
+    // Tier 0: Codex gpt-5.5-pro xhigh (dispatched directly via codex exec + stdin)
     //         model examples: gpt-5.5, gpt-5.5-pro, gpt-5.6
     //         vendor "chatgpt" is accepted as an alias of "codex" (auto-normalized)
     // Tier 1: Antigravity Claude Sonnet 4.6 (agy + ConPTY)

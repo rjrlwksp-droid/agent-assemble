@@ -1,4 +1,4 @@
-# Agent Assemble (AA) v0.3
+# Agent Assemble (AA) v0.4
 
 **Configurable, hierarchical multi-agent orchestration over MCP.**
 
@@ -12,9 +12,9 @@ Claude as PM, Codex + Antigravity as coders, Antigravity as QA reviewer.
 - **Node.js ≥ 20** (required by `aa-mcp.mjs`)
 - **Git** (worktree isolation)
 - **Vendor CLIs** — only the ones you actually use need to be installed (none is mandatory at repo level)
-  - `codex` / `chatgpt` (OpenAI CLI — being renamed; both names are recognized) — dispatched via `oma agent:spawn`
+  - `codex` / `chatgpt` (OpenAI CLI — being renamed; both names are recognized) — dispatched directly via `codex exec` + stdin
   - `agy` (Antigravity CLI) — dispatched directly via `adapters/agy.mjs`
-  - `claude` (Claude Code CLI) — dispatched via `oma agent:spawn`
+  - `claude` (Claude Code CLI) — dispatched directly via `claude -p --dangerously-skip-permissions` + stdin
 - **node-pty** (optional) — required for full ConPTY support in the Antigravity adapter.
   Install with `npm install` in the repo root. Without it, `agy` falls back to pipe-spawn
   (degraded output capture).
@@ -130,7 +130,7 @@ Overrides apply to the start tier only; the rest of the failover chain is preser
 
 ## Status
 
-v0.3 — see [`DESIGN.md`](DESIGN.md).
+v0.4 — see [`DESIGN.md`](DESIGN.md).
 
 ## License
 

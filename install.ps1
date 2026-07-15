@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    Agent Assemble (AA) v0.3 -- interactive installer for Windows (PowerShell 5.1+).
+    Agent Assemble (AA) v0.4 -- interactive installer for Windows (PowerShell 5.1+).
 
 .PARAMETER Defaults
     Skip all interactive prompts and accept all default values.
@@ -36,7 +36,7 @@ function Write-FileNoBom { param([string]$Path, [string]$Content) [System.IO.Fil
 
 Write-Host ''
 Write-Host '========================================' -ForegroundColor Magenta
-Write-Host '  Agent Assemble v0.3  --  install.ps1 ' -ForegroundColor Magenta
+Write-Host '  Agent Assemble v0.4  --  install.ps1 ' -ForegroundColor Magenta
 Write-Host '========================================' -ForegroundColor Magenta
 Write-Host ''
 

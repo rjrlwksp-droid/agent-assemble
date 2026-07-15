@@ -7,7 +7,6 @@ import {
   existsSync,
   mkdirSync,
   rmSync,
-  writeFileSync,
 } from 'node:fs';
 import { delimiter, dirname, join } from 'node:path';
 import { tmpdir, homedir } from 'node:os';
@@ -37,23 +36,7 @@ function log(...parts) {
   process.stderr.write(`[aa-agy] ${parts.join(' ')}\n`);
 }
 
-function safeFilePart(value) {
-  return String(value || 'prompt').replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 80) || 'prompt';
-}
 
-export function writePromptFile(kind, sessionId, text) {
-  const file = join(
-    tmpdir(),
-    `${safeFilePart(kind)}-${safeFilePart(sessionId)}-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}.md`,
-  );
-  writeFileSync(file, text, 'utf8');
-  return file;
-}
-
-export function removePromptFile(file) {
-  if (!file) return;
-  try { rmSync(file, { force: true }); } catch { /* best-effort */ }
-}
 
 export function agyEnv() {
   return {
@@ -63,13 +46,19 @@ export function agyEnv() {
 }
 
 // ─── runProc (pipe-based, fallback) ─────────────────────────────────────────
-export function runProc(bin, args, { cwd, env, wallMs, idleMs }) {
+// options.stdin: optional string written to child stdin then closed (for codex exec -).
+export function runProc(bin, args, { cwd, env, wallMs, idleMs, stdin }) {
   return new Promise(resolve => {
     const started = Date.now();
     let stdout = '', stderr = '';
     let timedOut = false, idleTimedOut = false, done = false;
 
     const child = spawn(bin, args, { cwd, env, windowsHide: true });
+
+    // Write stdin prompt and close if provided.
+    if (stdin != null) {
+      try { child.stdin.write(stdin, 'utf8'); child.stdin.end(); } catch { /* best-effort */ }
+    }
 
     const killTree = () => {
       try {
