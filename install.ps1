@@ -223,7 +223,7 @@ Write-Ok "Front (PM): $ChosenFront"
 # Coder chain
 $DefaultCoderChain = @()
 if ($DetectedVendors -contains 'codex') {
-    $DefaultCoderChain += [PSCustomObject]@{ vendor = 'codex'; model = 'gpt-5.5-pro'; effort = 'xhigh' }
+    $DefaultCoderChain += [PSCustomObject]@{ vendor = 'codex'; model = 'gpt-5.6-terra'; effort = 'high' }
 }
 if ($DetectedVendors -contains 'antigravity') {
     $DefaultCoderChain += [PSCustomObject]@{ vendor = 'antigravity'; model = 'Claude Sonnet 4.6 (Thinking)'; effort = '' }
@@ -235,7 +235,7 @@ if ($DefaultCoderChain.Count -eq 0) {
 
 Write-Host ''
 Write-Host '  Coder chain (tier 0 = primary, failover on QUOTA/TIMEOUT/DEAD):' -ForegroundColor White
-Write-Info '  (codex tier0 model examples: gpt-5.5, gpt-5.5-pro, gpt-5.6)'
+Write-Info '  (codex tier0 model examples: gpt-5.6-sol, gpt-5.6-terra, gpt-5.6-luna, gpt-5.5)'
 for ($ci = 0; $ci -lt $DefaultCoderChain.Count; $ci++) {
     $t    = $DefaultCoderChain[$ci]
     $desc = "    Tier $ci : vendor=$($t.vendor)"

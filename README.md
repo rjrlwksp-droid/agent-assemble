@@ -60,7 +60,7 @@ This is the core selling point. Config v2 lets you assign any vendor/model to an
     "coder": {
       "role": "worker",
       "chain": [
-        { "vendor": "codex",       "model": "gpt-5.5-pro", "effort": "xhigh" },
+        { "vendor": "codex",       "model": "gpt-5.6-terra", "effort": "high" },
         { "vendor": "antigravity", "model": "Claude Sonnet 4.6 (Thinking)" },
         { "vendor": "antigravity", "model": "Gemini 3.5 Flash (High)" }
       ]
@@ -100,8 +100,8 @@ array) are automatically normalized to `chain:[{...}]` on load — no migration 
 The configured chain is just the default — every call can override it:
 
 ```js
-// Use gpt-5.6 for this one task only
-aa_delegate({ agent:'coder', task:'...', cwd:'...', model:'gpt-5.6', effort:'high' })
+// Use the frontier model for this one hard task only
+aa_delegate({ agent:'coder', task:'...', cwd:'...', model:'gpt-5.6-sol', effort:'high' })
 
 // Skip earlier tiers and go straight to Gemini Flash (tier 2)
 aa_delegate({ agent:'coder', task:'...', cwd:'...', tier:2 })

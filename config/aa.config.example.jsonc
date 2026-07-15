@@ -35,8 +35,8 @@
     },
 
     // ── Coder (3-tier failover chain) ───────────────────────────────────────────────────
-    // Tier 0: Codex gpt-5.5-pro xhigh (dispatched directly via codex exec + stdin)
-    //         model examples: gpt-5.5, gpt-5.5-pro, gpt-5.6
+    // Tier 0: Codex gpt-5.6-terra high (dispatched directly via codex exec + stdin)
+    //         model examples: gpt-5.6-sol (frontier), gpt-5.6-terra (balanced), gpt-5.6-luna (fast), gpt-5.5
     //         vendor "chatgpt" is accepted as an alias of "codex" (auto-normalized)
     // Tier 1: Antigravity Claude Sonnet 4.6 (agy + ConPTY)
     // Tier 2: Antigravity Gemini 3.5 Flash High (agy + ConPTY)
@@ -44,7 +44,7 @@
     "coder": {
       "role": "worker",
       "chain": [
-        { "vendor": "codex",        "model": "gpt-5.5-pro",                      "effort": "xhigh" },
+        { "vendor": "codex",        "model": "gpt-5.6-terra",                    "effort": "high" },
         { "vendor": "antigravity",  "model": "Claude Sonnet 4.6 (Thinking)" },
         { "vendor": "antigravity",  "model": "Gemini 3.5 Flash (High)" }
       ]
