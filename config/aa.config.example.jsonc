@@ -11,7 +11,8 @@
   // Entry orchestrator node exposed to the connecting (front) agent.
   "entry": "pm",
 
-  // If true, aa_delegate refuses targets not listed in the caller's delegates_to.
+  // Reserved for future edge enforcement. v0.2 surfaces this via aa_hierarchy but
+  // aa_delegate does not enforce delegates_to edges; the front agent is trusted.
   "strict": false,
 
   // Optional: override default timeouts (ms).

@@ -1,61 +1,101 @@
-# Agent Assemble (AA) — Design
+# Agent Assemble (AA) v0.2 — Design
 
 AA is a **configurable, hierarchical multi-agent orchestrator** exposed over MCP.
-You point a *front* agent (Claude, Codex, whatever) at the AA MCP server; it reads a
-hierarchy **you** define and delegates coding tasks down that hierarchy. Nothing about the
-shape is hardcoded — the front need not be Claude, the back need not be Antigravity/Codex.
+A *front* agent reads the hierarchy you define and delegates tasks down it.
+Nothing about the shape is hardcoded — any vendor can sit at any position.
 
-## Core idea
-- A **config** (`aa.config.jsonc`) declares **agents** (nodes) and **who delegates to whom** (edges).
-- Any agent's `vendor` can be `claude | codex | antigravity` (extensible).
-- An agent's `role` is `orchestrator` (delegates), `worker` (leaf), or `both` — a worker that
-  itself delegates, enabling **nested** hierarchies like `Codex -> Antigravity`.
-- The AA MCP server exposes tools so the *current* agent can inspect the graph and delegate down it.
+## Config schema (v2)
 
-## Config schema (`aa.config.jsonc`; `//` and `/* */` comments allowed)
+File: `aa.config.jsonc` (JSONC — `//` and `/* */` comments allowed; BOM-free UTF-8 required).
+
 ```
-version: 1
-entry:   <agent-id>                 # the default orchestrator AA exposes
-strict:  false                      # if true, aa_delegate enforces caller.delegates_to edges
-agents:  { <id>: {
-  vendor:       claude | codex | antigravity,
-  model?:       string,             # vendor-specific model id/alias
-  effort?:      low|medium|high|xhigh|max,
-  role:         orchestrator | worker | both,
-  delegates_to?: [<id>, ...]        # edges: who this node may hand work to
+version:  2
+entry:    <agent-id>          # must have role "orchestrator" or "both"
+strict:   false               # reserved; surfaced via aa_hierarchy but NOT enforced by aa_delegate in v0.2
+timeouts:
+  idle_ms: 240000             # per-dispatch idle timeout (env AA_IDLE_MS overrides)
+  hard_ms: 1800000            # per-dispatch wall-clock cap (env AA_MAX_WALL_MS overrides)
+agents:   { <id>: {
+  role:         orchestrator | worker | both
+  chain:        [ { vendor, model?, effort?, cliModel? }, ... ]  # ordered failover tiers
+  review_only?: true          # if set, aa_delegate warns; aa_review auto-selects this node
+  delegates_to?: [<id>, ...]  # edges; informational — the front agent is trusted to follow them
 } }
 ```
-Validation: `delegates_to` targets must be defined agents; the graph must be acyclic;
-`entry` must have role `orchestrator` or `both`.
 
-## MCP tool surface (implemented in `aa-mcp.mjs`)
-- `aa_hierarchy()` → `{ entry, strict, agents:[{id,vendor,model,role,delegates_to}], edges:[[from,to]] }`
-- `aa_agents()` → flat agent list
-- `aa_delegate({ agent, task, cwd })` → dispatch `task` to `agent`, in an isolated git worktree;
-  returns `{ status, agent, vendor, model, worktree, branch, files_changed, file_diff,
-  merge_cmd, discard_cmd, exit_reason, raw_tail }`
-- `aa_quota({ agent? })` → best-effort quota/health per vendor
+**v1 normalization:** agent nodes with inline `vendor/model/effort` (no `chain` array) are
+automatically promoted to `chain:[{ vendor, model?, effort? }]` on load. v1 configs work
+unchanged.
 
-## Dispatch (adapter model)
-MVP dispatches **all** vendors uniformly through:
-`oma agent:spawn <agent-id> <task> <session> -m <vendor> [--model <model>] --isolation worktree`
-(oma already supports codex/antigravity/claude + worktree + diff). This mirrors the proven
-prototype `~/conductor/conductor-mcp.mjs`. Per-vendor **direct-CLI adapters** (e.g. `agy` for
-antigravity) live in `adapters/` as a documented extension point for setups where oma is not
-wired for a vendor.
+Validation rules: `entry` agent must exist and have role `orchestrator` or `both`;
+`delegates_to` targets must be defined; the delegation graph must be acyclic.
 
-## Delegation semantics
-`aa_delegate` validates the target exists. With `strict: true`, it also requires the target be
-in the caller's `delegates_to`. Default (permissive): the calling agent is trusted to follow the
-graph it read via `aa_hierarchy`.
+## Dispatch
+
+### Antigravity (`adapters/agy.mjs`)
+
+Antigravity agents are dispatched directly, bypassing oma:
+
+1. **Worktree creation** (`createWorktree`): `git worktree add -b aa/<session>/<tier> <tmpdir> HEAD`.
+   For `aa_review` with `inPlace: true`, the review runs in the provided workspace (no new worktree).
+2. **ConPTY launch** (`runPty`): spawns `agy --dangerously-skip-permissions --add-dir <wt> --model <model> --print-timeout 15m -p <prompt>` via `node-pty` (Windows ConPTY). Falls back to pipe-spawn (`runProc`) if `node-pty` is not installed.
+3. **Prompt construction**: task text is inlined with `Work only inside this workspace: <wt>` and `When finished, include RESULT_OK::<sessionId> in your final response.`
+4. **Classification** (`classifyAgy`) — **success-signal-first** to prevent false failover from agent task content that legitimately discusses auth/quota topics:
+   - `TIMEOUT` — wall or idle timer fires unconditionally.
+   - `OK` — `exit 0` **AND** (`RESULT_OK::<id>` in stdout **OR** non-empty git diff).
+   - Error signals scanned only within a **bounded errorRegion** (last 40 lines, or from the last `RESULT_OK::` occurrence onward) to avoid matching agent-generated text.
+   - `DEAD` — auth/login/403/forbidden in errorRegion.
+   - `TRANSIENT` — 503/overloaded/capacity in errorRegion.
+   - `QUOTA_EXHAUSTED` — rate-limit/quota markers in errorRegion.
+   - `SILENT_BAIL` — `exit 0` but no `RESULT_OK` and no diff.
+   - `FAILED` — non-zero exit, no other signal matched.
+
+### Codex / Claude / other (`oma agent:spawn`)
+
+Non-antigravity vendors are dispatched via:
+```
+oma agent:spawn <agentId> <taskFile> <sessionId> -m <vendor> -w <cwd> --isolation worktree [--effort <e>] [--model <m>]
+```
+Task text is written to a temp file (Windows long-arg fix). The worktree path is parsed
+from oma's stdout (`Isolated worktree: <path> (branch <branch>)`). Classification
+(`classifyCodex`) uses the same `QUOTA_RE`/`DEAD_RE`/`TRANSIENT_RE` regexes but without
+the success-signal-first guard (oma's exit code is authoritative).
+
+### Failover loop (`aa_delegate`)
+
+For each chain tier in order:
+1. Dispatch the tier.
+2. If verdict is in `{QUOTA_EXHAUSTED, TIMEOUT, DEAD, SILENT_BAIL}` → try next tier.
+3. Otherwise (OK, FAILED, TRANSIENT) → stop.
+4. `updateAgentState` persists AVAILABLE / COOLDOWN / DEAD to `.aa-state.json`.
+
+`aa_review` runs the **first chain entry** of the review agent only (no failover loop).
+Review is always in-place (no new worktree for antigravity; `--isolation none` for oma path).
+
+## MCP tool surface (`aa-mcp.mjs`)
+
+- `aa_hierarchy()` → `{ entry, version, strict, agents:[{id,vendor,model,role,review_only,chain,delegates_to}], edges:[[from,to]] }`
+- `aa_agents()` → flat agent list with `chain` and `review_only`
+- `aa_delegate({ agent, task, cwd })` → `{ status, task_id, agent, vendor_used, model_used, effort_used, review_only_warning?, worktree, branch, files_changed, file_diff, merge_cmd, discard_cmd, chain_attempts, exit_code, exit_reason, duration_ms, note, raw_tail }`
+- `aa_review({ cwd, worktree?, agent?, focus? })` → dispatches to `review_only` agent; agent writes `[CRITICAL]/[HIGH]/[MED]/[LOW]` findings + `PASS/WARNING/FAIL` verdict to `REVIEW.md` in the review workspace. Returns `{ status, task_id, review_agent, vendor_used, model_used, review_target, files_reviewed, exit_reason, duration_ms, note, raw_tail }`.
+- `aa_quota({ agent? })` → per-agent state `{ agent, vendor, model, chain_length, state, consecutive_fails, cooldown_until, reset_eta, last_ok_ts }`
+
+Protocol: newline-delimited JSON-RPC 2.0 over stdio. Zero npm dependencies in core
+(`aa-mcp.mjs`); `node-pty` is a soft dep in `adapters/agy.mjs` (dynamic import, graceful
+fallback).
 
 ## Files
-- `aa-mcp.mjs` — the MCP server (zero-dep, Node ≥20, newline-delimited JSON-RPC 2.0 over stdio)
+
+- `aa-mcp.mjs` — MCP server (Node ≥ 20, JSON-RPC 2.0 stdio)
+- `adapters/agy.mjs` — Antigravity direct-CLI adapter (ConPTY, classifyAgy, createWorktree)
+- `install.ps1` — interactive installer (PowerShell 5.1+)
 - `config/aa.config.example.jsonc` — copy to `aa.config.jsonc` and edit
-- `adapters/` — optional per-vendor direct adapters (extension point)
-- `README.md`, `package.json`, `.gitignore`, `LICENSE`
+- `.aa-state.json` — runtime agent state (quota events, cooldown, consecutive_fails)
 
 ## Provenance
-Generalizes the single-purpose prototype `~/conductor/conductor-mcp.mjs` (Claude=PM → Codex,
-hardcoded chain) into an arbitrary, user-defined agent graph. Reuse its `runProc`, error
-classification (`QUOTA/DEAD/TRANSIENT`), worktree parsing, and `computeDiff` helpers.
+
+Generalizes the single-purpose prototype `~/conductor/conductor-mcp.mjs`
+(Claude=PM → Codex, hardcoded chain) into a user-defined agent graph.
+`runProc`, `classifyAgy`, `createWorktree`, `computeDiff`, and the
+success-signal-first classification design are ported directly from that verified
+production code.

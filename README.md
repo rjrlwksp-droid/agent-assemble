@@ -1,50 +1,119 @@
-# Agent Assemble (AA)
+# Agent Assemble (AA) v0.2
 
 **Configurable, hierarchical multi-agent orchestration over MCP.**
 
 You decide the org chart. Point a *front* agent at AA; it delegates coding tasks down a
-hierarchy **you** define in one config file. The front doesn't have to be Claude and the
-workers don't have to be Antigravity/Codex — wire any vendor into any position.
+hierarchy **you** define in one config file. Any vendor can sit at any position —
+Claude as PM, Codex + Antigravity as coders, Antigravity as QA reviewer.
 
-## Why
-Most "PM agent → coder agent" setups hardcode who's boss. AA makes the hierarchy **data**:
-one JSONC file describes the nodes and edges, and AA routes delegations accordingly —
-including **nested** hierarchies (a worker that is itself a PM to deeper workers).
+## Requirements
 
-## The hierarchy is yours
+- **Windows** with **PowerShell 5.1+**
+- **Node.js ≥ 20** (required by `aa-mcp.mjs`)
+- **Git** (worktree isolation)
+- **Vendor CLIs** — only the ones you actually use need to be installed (none is mandatory at repo level)
+  - `codex` (OpenAI Codex CLI) — dispatched via `oma agent:spawn`
+  - `agy` (Antigravity CLI) — dispatched directly via `adapters/agy.mjs`
+  - `claude` (Claude Code CLI) — dispatched via `oma agent:spawn`
+- **node-pty** (optional) — required for full ConPTY support in the Antigravity adapter.
+  Install with `npm install` in the repo root. Without it, `agy` falls back to pipe-spawn
+  (degraded output capture).
+
+## Quickstart
+
+```powershell
+git clone https://github.com/rjrlwksp-droid/agent-assemble.git
+cd agent-assemble
+
+# Interactive: choose front CLI, coder chain, QA model
+.\install.ps1
+
+# Or accept all defaults silently
+.\install.ps1 -Defaults
+```
+
+The installer does the following in order:
+1. **Pre-flight** — verifies Node ≥ 20, git, `aa-mcp.mjs` presence, and detects vendor CLIs.
+2. **Selection** — prompts for front (PM) CLI, coder chain (ordered failover tiers), and QA model/vendor.
+3. **Config generation** — writes `aa.config.jsonc` (BOM-free UTF-8; existing file backed up).
+4. **MCP registration** — registers `node aa-mcp.mjs` in the front CLI's config:
+   - `claude` → `~/.claude.json` (`mcpServers.aa`) via `claude mcp add` or JSON merge
+   - `codex` → `~/.codex/config.toml` (`[mcp_servers.aa]`)
+   - `antigravity` → manual: installer prints the required JSON snippet (see §Troubleshooting)
+5. **Smoke test** — sends `initialize` + `tools/list` JSON-RPC to the server and verifies all 5 tools respond.
+
+## Choose your models & roles
+
+This is the core selling point. Config v2 lets you assign any vendor/model to any role:
+
 ```jsonc
 {
+  "version": 2,
   "entry": "pm",
+  "timeouts": { "idle_ms": 240000, "hard_ms": 1800000 },
   "agents": {
-    "pm":       { "vendor": "claude",      "role": "orchestrator", "delegates_to": ["coder", "designer"] },
-    "coder":    { "vendor": "codex",       "model": "gpt-5.5", "role": "both", "delegates_to": ["designer"] },
-    "designer": { "vendor": "antigravity", "model": "Gemini 3.1 Pro (High)", "role": "worker" }
+    "pm": {
+      "role": "orchestrator",
+      "chain": [{ "vendor": "claude" }],
+      "delegates_to": ["coder", "qa"]
+    },
+    "coder": {
+      "role": "worker",
+      "chain": [
+        { "vendor": "codex",       "model": "gpt-5.5-pro", "effort": "xhigh" },
+        { "vendor": "antigravity", "model": "Claude Sonnet 4.6 (Thinking)" },
+        { "vendor": "antigravity", "model": "Gemini 3.5 Flash (High)" }
+      ]
+    },
+    "qa": {
+      "role": "worker",
+      "review_only": true,
+      "chain": [{ "vendor": "antigravity", "model": "Gemini 3.1 Pro (High)" }]
+    }
   }
 }
 ```
-This encodes `Claude → {Codex, Antigravity}` and `Codex → Antigravity`. Reshape freely.
 
-## Quickstart
-1. `cp config/aa.config.example.jsonc aa.config.jsonc` and edit your hierarchy.
-2. Register AA as an MCP server for your front agent (e.g. Claude Code):
-   ```
-   claude mcp add aa -- node /path/to/AA/aa-mcp.mjs
-   ```
-3. Ask the front agent to call `aa_hierarchy` (see the graph), then `aa_delegate` (hand a task down).
+**`chain`** is an ordered list of fallback tiers. When a tier returns
+`QUOTA_EXHAUSTED`, `TIMEOUT`, `DEAD`, or `SILENT_BAIL`, AA automatically tries
+the next tier. On `OK`, it stops. On unrecoverable errors (`FAILED`, `TRANSIENT`)
+it also stops without falling over.
 
-Requires Node ≥ 20 and [`oma`](https://github.com/) for dispatch (MVP). **Zero npm dependencies.**
+**`review_only: true`** marks an agent as a QA-only node. `aa_delegate` to such an agent
+emits a warning; `aa_review` auto-selects it when no `agent` argument is given.
+
+**v1 backward compat:** configs using inline `vendor/model/effort` fields (without a `chain`
+array) are automatically normalized to `chain:[{...}]` on load — no migration needed.
 
 ## MCP tools
-| tool | purpose |
-|---|---|
-| `aa_hierarchy` | inspect the configured graph (nodes + edges) |
-| `aa_agents` | list agents (vendor / model / role) |
-| `aa_delegate` | delegate a task to an agent — runs in an isolated git worktree, returns a diff |
-| `aa_quota` | best-effort quota / health per vendor |
+
+| Tool | Purpose |
+|------|---------|
+| `aa_hierarchy` | Returns the full agent graph (nodes, edges, chain tiers, `review_only` flags). |
+| `aa_agents` | Flat list of agents with vendor, model, role, chain, and `review_only`. |
+| `aa_delegate` | Dispatch a coding task to an agent. Tries chain tiers in order, fails over on quota/timeout/auth/silent-bail. Returns status, vendor used, file diff, and `merge_cmd`/`discard_cmd`. |
+| `aa_review` | Dispatch a code review to a `review_only` agent (auto-selected if `agent` omitted). The agent writes severity findings (`[CRITICAL]`/`[HIGH]`/`[MED]`/`[LOW]`) and a `PASS`/`WARNING`/`FAIL` verdict to `REVIEW.md` in the review workspace. |
+| `aa_quota` | Quota and availability state per agent (AVAILABLE / COOLDOWN / DEAD). Optional `agent` filter. |
+
+## Recommended workflow (merge gate)
+
+1. PM decomposes the task and calls `aa_delegate({ agent: "coder", task: "...", cwd: "..." })`.
+2. On `SUCCESS`, call `aa_review({ cwd: "...", worktree: "<returned worktree>" })`.
+3. Read `REVIEW.md` in the worktree. If verdict is `PASS`, run `merge_cmd`. On `WARNING`/`FAIL`, address findings and repeat or discard with `discard_cmd`.
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---------|-----|
+| `agy` MCP registration shows "manual steps required" | The installer prints the exact JSON snippet. Add it to your agy MCP config file and restart agy. |
+| `agy` adapter logs "node-pty unavailable, falling back to pipe spawn" | Run `npm install` in the repo root to install `node-pty`. Without it, ConPTY is disabled and output capture may degrade. |
+| Agent times out before producing output | Default idle timeout is 240 s. Increase via `AA_IDLE_MS` env var or `timeouts.idle_ms` in config. Wall timeout is `AA_MAX_WALL_MS` / `timeouts.hard_ms` (default 1800 s). |
+| Config file parse error mentioning BOM | Save `aa.config.jsonc` as **UTF-8 without BOM**. Notepad's default "UTF-8" in Windows 10+ adds a BOM. Use VS Code or PowerShell's `[System.IO.File]::WriteAllText`. |
 
 ## Status
-v0.1 MVP — see [`DESIGN.md`](DESIGN.md). Dispatch goes through `oma agent:spawn`; per-vendor
-direct adapters (e.g. `agy`) are an extension point in [`adapters/`](adapters/).
+
+v0.2 — see [`DESIGN.md`](DESIGN.md).
 
 ## License
+
 MIT
