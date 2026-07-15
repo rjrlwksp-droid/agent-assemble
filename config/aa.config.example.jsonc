@@ -1,45 +1,65 @@
 {
   // ─────────────────────────────────────────────────────────────────────────
-  // Agent Assemble (AA) — define your agent hierarchy here.
-  // Copy this file to ../aa.config.jsonc and edit. Any vendor can be the front
-  // (orchestrator) or a back (worker); the shape of the graph is entirely yours.
+  // Agent Assemble (AA) — v2 config schema example
+  // Copy to ../aa.config.jsonc and edit.
+  //
+  // v1 backward compat: nodes with inline vendor/model/effort are automatically
+  // normalized to a single-entry chain on load. version:1 configs work unchanged.
   // ─────────────────────────────────────────────────────────────────────────
-  "version": 1,
+  "version": 2,
 
-  // The default orchestrator node AA exposes to the connecting (front) agent.
+  // Entry orchestrator node exposed to the connecting (front) agent.
   "entry": "pm",
 
   // If true, aa_delegate refuses targets not listed in the caller's delegates_to.
-  // If false (default), the front agent is trusted to follow the graph it reads.
   "strict": false,
 
+  // Optional: override default timeouts (ms).
+  // idle_ms default 240000 — 120s is too short for Codex skill warmup.
+  // hard_ms default 1800000.
+  "timeouts": {
+    "idle_ms": 240000,
+    "hard_ms": 1800000
+  },
+
   "agents": {
-    // Front orchestrator. This example uses Claude, but it can be anything.
+    // ── Orchestrator ────────────────────────────────────────────────────────
+    // Claude PM. Uses oma (codex vendor path). Orchestrator-only — no chain
+    // needed for dispatch because Claude drives via MCP, not aa_delegate.
     "pm": {
-      "vendor": "claude",
       "role": "orchestrator",
-      "delegates_to": ["coder", "designer"]
+      "chain": [
+        { "vendor": "claude" }
+      ],
+      "delegates_to": ["coder", "qa"]
     },
 
-    // A worker that is ALSO an orchestrator (role "both"): Codex -> Antigravity.
-    // This is how you build nested hierarchies.
+    // ── Coder (3-tier failover chain) ───────────────────────────────────────
+    // Tier 0: Codex gpt-5.5-pro xhigh (oma dispatch, temp-file argv fix applied)
+    // Tier 1: Antigravity Claude Sonnet 4.6 (agy + ConPTY)
+    // Tier 2: Antigravity Gemini 3.5 Flash High (agy + ConPTY)
+    // Failover triggers on: QUOTA_EXHAUSTED / TIMEOUT / BACKEND_AUTH_FAILED / silent-bail
     "coder": {
-      "vendor": "codex",
-      "model": "gpt-5.5",
-      "effort": "xhigh",
-      "role": "both",
-      "delegates_to": ["designer"]
+      "role": "worker",
+      "chain": [
+        { "vendor": "codex",        "model": "gpt-5.5-pro",                      "effort": "xhigh" },
+        { "vendor": "antigravity",  "model": "Claude Sonnet 4.6 (Thinking)" },
+        { "vendor": "antigravity",  "model": "Gemini 3.5 Flash (High)" }
+      ]
     },
 
-    // A leaf worker.
-    "designer": {
-      "vendor": "antigravity",
-      "model": "Gemini 3.1 Pro (High)",
-      "role": "worker"
+    // ── QA Reviewer ─────────────────────────────────────────────────────────
+    // review_only:true — aa_delegate to this agent emits a warning.
+    // aa_review auto-selects this node when agent is not specified.
+    "qa": {
+      "role": "worker",
+      "review_only": true,
+      "chain": [
+        { "vendor": "antigravity", "model": "Gemini 3.1 Pro (High)" }
+      ]
     }
   }
 
-  // This example encodes:  pm(claude) -> { coder(codex), designer(antigravity) }
-  //                        coder(codex) -> designer(antigravity)
-  // Reshape it however you like — swap vendors, add nodes, rewire edges.
+  // Graph: pm(claude) → { coder(3-tier chain), qa(gemini review_only) }
+  // Reshape however you like — swap vendors, add nodes, rewire edges.
 }

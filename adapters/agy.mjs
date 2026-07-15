@@ -1,0 +1,302 @@
+// adapters/agy.mjs — Antigravity (agy) dispatch adapter for Agent Assemble
+// Ported from conductor-mcp.mjs (verified production code).
+// Zero-dep except node-pty (optional, soft-dep via dynamic import).
+
+import { spawn } from 'node:child_process';
+import {
+  existsSync,
+  mkdirSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { delimiter, dirname, join } from 'node:path';
+import { tmpdir, homedir } from 'node:os';
+
+const HOME = process.env.USERPROFILE || process.env.HOME || homedir();
+const AGY_BIN_DIR = process.env.AA_AGY_DIR
+  || join(HOME, 'AppData', 'Local', 'agy', 'bin');
+export const AGY_BIN = process.env.AA_AGY_BIN
+  || join(AGY_BIN_DIR, process.platform === 'win32' ? 'agy.exe' : 'agy');
+const AGY_PRINT_TIMEOUT = process.env.AA_AGY_PRINT_TIMEOUT || '15m';
+export const AGY_IDLE_MS = Number(process.env.AA_AGY_IDLE_MS || 360_000);
+
+// ─── regexes (shared with aa-mcp.mjs via export) ────────────────────────────
+export const QUOTA_RE = /rate.?limit|usage limit reached|insufficient_quota|quota (?:depleted|exhausted|exceeded|reached)|credits? (?:depleted|exhausted|exceeded)|you'?ve hit your (?:usage|rate) limit|402|requires_payment_method/i;
+export const DEAD_RE  = /unauthorized|\b401\b|not logged in|please (?:re-?)?login|auth(?:entication)? (?:failed|required)/i;
+export const TRANSIENT_RE = /econnreset|etimedout|network|temporarily|\b503\b|\b502\b|overloaded|capacity/i;
+export const RESET_RE = /reset[s]?\s+(?:at|in)\s+([^\n.]+)/i;
+
+// ─── helpers ────────────────────────────────────────────────────────────────
+export function stripAnsi(text) {
+  return String(text || '')
+    .replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g, '')
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '');
+}
+
+function log(...parts) {
+  process.stderr.write(`[aa-agy] ${parts.join(' ')}\n`);
+}
+
+function safeFilePart(value) {
+  return String(value || 'prompt').replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 80) || 'prompt';
+}
+
+export function writePromptFile(kind, sessionId, text) {
+  const file = join(
+    tmpdir(),
+    `${safeFilePart(kind)}-${safeFilePart(sessionId)}-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}.md`,
+  );
+  writeFileSync(file, text, 'utf8');
+  return file;
+}
+
+export function removePromptFile(file) {
+  if (!file) return;
+  try { rmSync(file, { force: true }); } catch { /* best-effort */ }
+}
+
+export function agyEnv() {
+  return {
+    ...process.env,
+    PATH: [AGY_BIN_DIR, process.env.PATH || ''].filter(Boolean).join(delimiter),
+  };
+}
+
+// ─── runProc (pipe-based, fallback) ─────────────────────────────────────────
+export function runProc(bin, args, { cwd, env, wallMs, idleMs }) {
+  return new Promise(resolve => {
+    const started = Date.now();
+    let stdout = '', stderr = '';
+    let timedOut = false, idleTimedOut = false, done = false;
+
+    const child = spawn(bin, args, { cwd, env, windowsHide: true });
+
+    const killTree = () => {
+      try {
+        if (process.platform === 'win32' && child.pid) {
+          spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true });
+        } else {
+          child.kill('SIGKILL');
+        }
+      } catch { /* best-effort */ }
+    };
+
+    const wall = setTimeout(() => { timedOut = true; killTree(); }, wallMs);
+    let idle = setTimeout(() => { idleTimedOut = true; killTree(); }, idleMs);
+    const bumpIdle = () => {
+      clearTimeout(idle);
+      idle = setTimeout(() => { idleTimedOut = true; killTree(); }, idleMs);
+    };
+
+    const finish = code => {
+      if (done) return;
+      done = true;
+      clearTimeout(wall); clearTimeout(idle);
+      resolve({ code, stdout, stderr, timedOut, idleTimedOut, ms: Date.now() - started });
+    };
+
+    child.stdout.on('data', chunk => { stdout += chunk.toString(); bumpIdle(); });
+    child.stderr.on('data', chunk => { stderr += chunk.toString(); bumpIdle(); });
+    child.on('error', error => { stderr += `\n[spawn error] ${error.message}`; finish(-1); });
+    child.on('close', code => finish(code));
+  });
+}
+
+// ─── runPty (ConPTY — verified fix for Windows pipe-spawn silent failure) ────
+export async function runPty(bin, args, { cwd, env, wallMs, idleMs }) {
+  let pty;
+  try {
+    const mod = await import('node-pty');
+    pty = mod.default || mod;
+  } catch (err) {
+    log(`node-pty unavailable, falling back to pipe spawn: ${err.message}`);
+    return runProc(bin, args, { cwd, env, wallMs, idleMs });
+  }
+
+  return new Promise(resolve => {
+    const started = Date.now();
+    let stdout = '';
+    let timedOut = false, idleTimedOut = false, done = false;
+
+    const term = pty.spawn(bin, args, {
+      name: 'xterm-256color',
+      cols: 120,
+      rows: 40,
+      cwd,
+      env,
+    });
+
+    const finish = code => {
+      if (done) return;
+      done = true;
+      clearTimeout(wall); clearTimeout(idle);
+      resolve({ code, stdout, stderr: '', timedOut, idleTimedOut, ms: Date.now() - started });
+    };
+
+    const kill = () => { try { term.kill(); } catch { /* best effort */ } };
+
+    const wall = setTimeout(() => { timedOut = true; kill(); }, wallMs);
+    let idle = setTimeout(() => { idleTimedOut = true; kill(); }, idleMs);
+    const bumpIdle = () => {
+      clearTimeout(idle);
+      idle = setTimeout(() => { idleTimedOut = true; kill(); }, idleMs);
+    };
+
+    term.onData(data => { stdout += data; bumpIdle(); });
+    term.onExit(event => finish(event.exitCode ?? 0));
+  });
+}
+
+// ─── classifyAgy — success-signal-first, bounded errorRegion ─────────────────
+// IMPORTANT: exitOk && (hasResultOk || hasDiff) is checked BEFORE any
+// DEAD/QUOTA regex. This prevents the agent's own task content (which may
+// legitimately discuss "auth", "403", "rate limit", etc.) from triggering
+// spurious failover — an actual past production bug.
+export function classifyAgy(result, diffInfo) {
+  const text = stripAnsi(`${result.stdout}\n${result.stderr}`);
+
+  // 1. TIMEOUT wins unconditionally.
+  if (result.timedOut || result.idleTimedOut) {
+    return {
+      verdict: 'TIMEOUT',
+      reason: result.idleTimedOut ? 'agy idle-timeout(no output)' : 'agy wall-timeout',
+      reset_hint: null,
+    };
+  }
+
+  // 2. Positive success signal — checked BEFORE broad substring scans.
+  const exitOk = result.code === 0;
+  const hasResultOk = /RESULT_OK::/.test(stripAnsi(result.stdout));
+  const hasDiff = (diffInfo?.files?.length ?? 0) > 0;
+  if (exitOk && (hasResultOk || hasDiff)) {
+    return {
+      verdict: 'OK',
+      reason: hasDiff ? 'agy exit 0 with git diff' : 'agy exit 0 with RESULT_OK sentinel',
+      reset_hint: null,
+    };
+  }
+
+  // 3. Narrow error-signal region to avoid false positives from agent content.
+  //    Use last ~40 lines, or text from the last RESULT_OK:: onward if present.
+  const lines = text.split('\n');
+  const lastResultOkIdx = text.lastIndexOf('RESULT_OK::');
+  const errorRegion = lastResultOkIdx !== -1
+    ? text.slice(lastResultOkIdx)
+    : lines.slice(-40).join('\n');
+
+  // 4. DEAD / TRANSIENT / QUOTA — applied only to bounded errorRegion.
+  if (DEAD_RE.test(errorRegion) || /login|sign.?in|auth|oauth|permission_denied|forbidden|\b403\b/i.test(errorRegion)) {
+    return { verdict: 'DEAD', reason: 'agy auth failed or login required', reset_hint: null };
+  }
+  if (/MODEL_CAPACITY_EXHAUSTED|\b503\b|overloaded|temporarily unavailable/i.test(errorRegion)) {
+    return { verdict: 'TRANSIENT', reason: 'agy transient service capacity failure', reset_hint: null };
+  }
+  if (QUOTA_RE.test(errorRegion) || /resource_exhausted|exhausted your capacity|limit reached/i.test(errorRegion)) {
+    const match = errorRegion.match(RESET_RE);
+    return {
+      verdict: 'QUOTA_EXHAUSTED',
+      reason: 'agy quota/capacity marker detected',
+      reset_hint: match ? match[1].trim() : null,
+    };
+  }
+  if (TRANSIENT_RE.test(errorRegion)) {
+    return { verdict: 'TRANSIENT', reason: 'agy transient service or network failure', reset_hint: null };
+  }
+
+  // 5. exit 0 but no success signal — silent bail.
+  if (exitOk) {
+    return {
+      verdict: 'SILENT_BAIL',
+      reason: 'agy exit 0 but no RESULT_OK sentinel and no diff (possible silent bail)',
+      reset_hint: null,
+    };
+  }
+
+  return { verdict: 'FAILED', reason: `agy exit ${result.code}`, reset_hint: null };
+}
+
+// ─── createWorktree ──────────────────────────────────────────────────────────
+export async function createWorktree(cwd, sessionId, tierId) {
+  const safeTier = tierId.replace(/[^a-zA-Z0-9_-]/g, '-');
+  const branch = `aa/${sessionId}/${safeTier}`;
+  const worktree = join(tmpdir(), 'aa-worktrees', sessionId, safeTier);
+
+  if (existsSync(worktree)) rmSync(worktree, { recursive: true, force: true });
+  mkdirSync(dirname(worktree), { recursive: true });
+
+  const result = await runProc('git', ['-C', cwd, 'worktree', 'add', '-b', branch, worktree, 'HEAD'], {
+    cwd,
+    env: process.env,
+    wallMs: 30_000,
+    idleMs: 30_000,
+  });
+
+  if (result.code !== 0) {
+    throw new Error(`failed to create worktree: ${stripAnsi(result.stderr || result.stdout)}`);
+  }
+
+  return { worktree, branch };
+}
+
+// ─── dispatchAgy ────────────────────────────────────────────────────────────
+// tier = { id, cliModel, ... }
+// computeDiff = async fn(worktree) => { diff, files }
+export async function dispatchAgy(tier, task, cwd, sessionId, computeDiff, options = {}) {
+  if (!existsSync(AGY_BIN)) {
+    return {
+      result: {
+        code: -1, stdout: '', stderr: `[spawn error] agy not found at ${AGY_BIN}`,
+        timedOut: false, idleTimedOut: false, ms: 0,
+      },
+      worktree: null,
+      branch: null,
+      verdict: { verdict: 'DEAD', reason: 'agy CLI not installed', reset_hint: null },
+      diffInfo: { diff: '', files: [] },
+      rawTail: '',
+    };
+  }
+
+  const { worktree, branch } = options.inPlace
+    ? { worktree: cwd, branch: null }
+    : await createWorktree(cwd, sessionId, tier.id);
+
+  // Inline prompt — agy -p does NOT support file paths.
+  const prompt = [
+    task,
+    '',
+    `Work only inside this workspace: ${worktree}`,
+    `When finished, include RESULT_OK::${sessionId} in your final response.`,
+  ].join('\n');
+
+  const args = [
+    '--dangerously-skip-permissions',
+    '--add-dir', worktree,
+    '--model', tier.cliModel,
+    '--print-timeout', AGY_PRINT_TIMEOUT,
+    '-p', prompt,
+  ];
+
+  log(`dispatch ${tier.id} via agy --model ${tier.cliModel}`);
+
+  const result = await runPty(AGY_BIN, args, {
+    cwd: worktree,
+    env: agyEnv(),
+    wallMs: options.wallMs || 900_000,
+    idleMs: options.idleMs || AGY_IDLE_MS,
+  });
+
+  let diffInfo = { diff: '', files: [] };
+  try { diffInfo = await computeDiff(worktree); } catch (err) { log(`diff failed: ${err.message}`); }
+
+  const verdict = classifyAgy(result, diffInfo);
+  const clean = stripAnsi(`${result.stdout}\n${result.stderr}`);
+
+  return {
+    result,
+    worktree,
+    branch,
+    verdict,
+    diffInfo,
+    rawTail: clean.split('\n').slice(-8).join('\n'),
+  };
+}
