@@ -6,7 +6,9 @@ import { spawn } from 'node:child_process';
 import {
   existsSync,
   mkdirSync,
+  readdirSync,
   rmSync,
+  statSync,
 } from 'node:fs';
 import { delimiter, dirname, join } from 'node:path';
 import { tmpdir, homedir } from 'node:os';
@@ -45,9 +47,52 @@ export function agyEnv() {
   };
 }
 
+function latestFileMtime(watchDir) {
+  let latest = 0;
+  let files = 0;
+
+  const scan = (dir, depth) => {
+    let entries;
+    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+
+    for (const entry of entries) {
+      if (files >= 5000) return;
+      if (entry.name === '.git' || entry.name === 'node_modules') continue;
+
+      const path = join(dir, entry.name);
+      const entryDepth = depth + 1;
+      if (entry.isDirectory()) {
+        if (entryDepth <= 6) scan(path, entryDepth);
+        continue;
+      }
+      if (entryDepth > 6 || !entry.isFile()) continue;
+
+      files += 1;
+      try { latest = Math.max(latest, statSync(path).mtimeMs); } catch { /* file changed during scan */ }
+    }
+  };
+
+  try { scan(watchDir, 0); } catch { /* best-effort heartbeat */ }
+  return latest;
+}
+
+function startWatchHeartbeat(watchDir, idleMs, bumpIdle) {
+  if (!watchDir) return null;
+
+  let previous = latestFileMtime(watchDir);
+  const interval = Math.min(15_000, idleMs / 4);
+  return setInterval(() => {
+    try {
+      const latest = latestFileMtime(watchDir);
+      if (latest > previous) bumpIdle();
+      previous = latest;
+    } catch { /* best-effort heartbeat */ }
+  }, interval);
+}
+
 // ─── runProc (pipe-based, fallback) ─────────────────────────────────────────
 // options.stdin: optional string written to child stdin then closed (for codex exec -).
-export function runProc(bin, args, { cwd, env, wallMs, idleMs, stdin }) {
+export function runProc(bin, args, { cwd, env, wallMs, idleMs, stdin, watchDir }) {
   return new Promise(resolve => {
     const started = Date.now();
     let stdout = '', stderr = '';
@@ -76,11 +121,12 @@ export function runProc(bin, args, { cwd, env, wallMs, idleMs, stdin }) {
       clearTimeout(idle);
       idle = setTimeout(() => { idleTimedOut = true; killTree(); }, idleMs);
     };
+    const heartbeat = startWatchHeartbeat(watchDir, idleMs, bumpIdle);
 
     const finish = code => {
       if (done) return;
       done = true;
-      clearTimeout(wall); clearTimeout(idle);
+      clearTimeout(wall); clearTimeout(idle); clearInterval(heartbeat);
       resolve({ code, stdout, stderr, timedOut, idleTimedOut, ms: Date.now() - started });
     };
 
@@ -92,14 +138,14 @@ export function runProc(bin, args, { cwd, env, wallMs, idleMs, stdin }) {
 }
 
 // ─── runPty (ConPTY — verified fix for Windows pipe-spawn silent failure) ────
-export async function runPty(bin, args, { cwd, env, wallMs, idleMs }) {
+export async function runPty(bin, args, { cwd, env, wallMs, idleMs, watchDir }) {
   let pty;
   try {
     const mod = await import('node-pty');
     pty = mod.default || mod;
   } catch (err) {
     log(`node-pty unavailable, falling back to pipe spawn: ${err.message}`);
-    return runProc(bin, args, { cwd, env, wallMs, idleMs });
+    return runProc(bin, args, { cwd, env, wallMs, idleMs, watchDir });
   }
 
   return new Promise(resolve => {
@@ -118,7 +164,7 @@ export async function runPty(bin, args, { cwd, env, wallMs, idleMs }) {
     const finish = code => {
       if (done) return;
       done = true;
-      clearTimeout(wall); clearTimeout(idle);
+      clearTimeout(wall); clearTimeout(idle); clearInterval(heartbeat);
       resolve({ code, stdout, stderr: '', timedOut, idleTimedOut, ms: Date.now() - started });
     };
 
@@ -130,6 +176,7 @@ export async function runPty(bin, args, { cwd, env, wallMs, idleMs }) {
       clearTimeout(idle);
       idle = setTimeout(() => { idleTimedOut = true; kill(); }, idleMs);
     };
+    const heartbeat = startWatchHeartbeat(watchDir, idleMs, bumpIdle);
 
     term.onData(data => { stdout += data; bumpIdle(); });
     term.onExit(event => finish(event.exitCode ?? 0));
@@ -272,6 +319,7 @@ export async function dispatchAgy(tier, task, cwd, sessionId, computeDiff, optio
     env: agyEnv(),
     wallMs: options.wallMs || 900_000,
     idleMs: options.idleMs || AGY_IDLE_MS,
+    watchDir: worktree,
   });
 
   let diffInfo = { diff: '', files: [] };
