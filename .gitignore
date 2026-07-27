@@ -8,3 +8,4 @@ state.json
 Thumbs.db
 aa.config.jsonc.bak-*
 .codex/
+.serena/
