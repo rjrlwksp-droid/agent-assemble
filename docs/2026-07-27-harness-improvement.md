@@ -12,7 +12,7 @@ PM: Claude (Opus 5) · 코더: codex gpt-5.6-terra / agy Gemini 3.6 Flash / agy 
 |---|---|---|---|
 | 1 | 머지 게이트 가드레일 | PM 직접 | ✅ |
 | 2 | 위임 계약 템플릿 | PM 직접 | ✅ |
-| 3 | 병렬 실행 원인 규명 | — | ⏸ 미착수 |
+| 3 | 병렬 실행 원인 규명 + 해결 | codex 위임 | ✅ (§8) |
 | 4 | 5티어 → 3슬롯 축소 | PM 직접 | ✅ |
 | 5 | idle 타이머 파일시스템 하트비트 | codex 위임 | ✅ |
 | 6 | 채점 하네스 자산화 | agy Gemini + agy Sonnet 위임 | ✅ |
@@ -168,7 +168,6 @@ f2b02bb heartbeat: reset idle timer on filesystem activity
 
 | 항목 | 왜 남았나 |
 |---|---|
-| **3. 병렬 실행 원인 규명** | AA 디스패치가 엄격히 순차 실행된다(타임스탬프 확인). 쿼터 3풀 분리의 이점이 절반만 실현 중. 원인이 AA인지 MCP 클라이언트인지 미확인. 이 하네스에서 **가장 큰 단일 개선 여지**. |
 | codex 온보딩 차단 | 프롬프트로는 안 막힌다는 것이 두 번 확인됐다. 어댑터 레벨 차단(`.serena` 생성 방지 또는 `-c` 설정)이 필요. |
 | `idle_ms` 상향 후 Gemini 재측정 | 기존 "디스패치 3/7"은 하네스 결함이 섞인 값이라 모델 신뢰성 근거로 못 쓴다. 하트비트 적용 후 Pass@3 재측정 필요. |
 | agy 토큰 미보고 | codex는 토큰을 보고하나 agy는 안 해서 비용 비교표에 빈칸이 남는다. |
@@ -181,3 +180,85 @@ f2b02bb heartbeat: reset idle timer on filesystem activity
 2. **자기 테스트는 종료조건이 될 수 없다.** 오늘만 세 번(luna, terra/medium, Sonnet) 자기 테스트를 통과한 오답이 나왔다. 마지막 건은 보안 스캐너의 침묵 실패였다.
 3. **에이전트는 계약이 다를 때만 나눈다.** 난이도로 5개를 나눴던 것은 라우팅·평가 표면만 늘렸다.
 4. **실패로 분류된 산출물을 먼저 열어봐야 한다.** 타임아웃 산출물 하나가 만점이었다. 상태 코드가 품질을 말해주지 않는다.
+
+---
+
+## 8. 항목 3 — 3에이전트 진짜 동시 실행 (추가 완료)
+
+### 8.1 원인은 AA가 아니라 MCP 클라이언트였다
+
+AA의 stdio 수신 루프는 이미 동시 처리가 가능하다:
+
+```js
+rl.on('line', line => {
+  handle(msg).catch(...);   // ← await 없음. fire-and-forget.
+});
+```
+
+`handle()`을 await 없이 호출하므로 서버는 여러 `tools/call`을 겹쳐 처리할 수 있다. 순차로 보였던 이유는 **MCP 클라이언트가 요청 하나를 보내고 응답을 기다린 뒤 다음을 보내기** 때문이다. 클라이언트는 AA가 제어할 수 없다.
+
+따라서 해법은 **한 번의 tool call 안에서 팬아웃**하는 것이다.
+
+### 8.2 동시성 안전성 사전 검증
+
+구현 전에 세 가지 위험을 확인했다.
+
+| 위험 | 판정 |
+|---|---|
+| `newTaskId()` 충돌 | **안전.** `TASK_SEQ += 1`이 await 없는 동기 증가라 동시 호출에도 id가 유일하다. worktree 경로가 task_id를 포함하므로 충돌 없음. |
+| `saveState` 경합 | **안전.** 공유 STATE 객체를 통째로 직렬화하므로 마지막 write가 모든 변경을 포함한다. |
+| `git worktree add` 락 경합 | **위험.** 같은 레포에 동시 실행 시 `.git/index.lock` 경합. → 뮤텍스로 직렬화 필요. |
+
+메모리에 기록된 "codex exec 2개 병렬 → 샌드박스 전역 고장" 사고는 **같은 worktree**에서 발생한 것이고, 3슬롯 설계상 ChatGPT 풀은 한 칸뿐이라 codex는 구조적으로 1개만 돈다.
+
+### 8.3 구현
+
+**`aa_delegate_many({ tasks: [...] })`** — codex gpt-5.6-terra/high 위임, 134s / 36,849 토큰.
+
+- `Promise.allSettled` 로 팬아웃, 입력 순서 보존 반환 `{ index, ok, result?, error? }`
+- 최대 4건, **같은 `agent` 중복 거부**(같은 쿼터 풀 이중 소모 방지)
+- 개별 실패가 나머지를 막지 않음
+- `createWorktree` 를 프라미스 체인 뮤텍스로 감싸 git 락 경합 제거 — **모델 실행만 병렬, worktree 생성은 직렬**
+
+### 8.4 PM 검증
+
+가장 큰 위험은 코더가 서버 기동을 `if (resolve(process.argv[1]) === fileURLToPath(import.meta.url))` 가드로 감싼 것이었다(테스트에서 import 가능하게 하려고). **Windows에서 경로 비교가 어긋나면 MCP 서버가 아예 안 뜬다.** 그래서 이것부터 확인했다.
+
+| 검증 | 결과 |
+|---|---|
+| 서버 기동 (`node aa-mcp.mjs`) | 배너 정상 출력 |
+| JSON-RPC 핸드셰이크 + `tools/list` | `aa_delegate_many` 노출 확인 |
+| `qa/parallel.test.mjs` | 3/3 pass |
+| import 시 서버 미기동 | 확인 (행 없이 즉시 종료) |
+| 기존 전체 회귀 | 27/27 → 머지 후 **30/30 pass** |
+
+### 8.5 실측 — 실제 3-way 디스패치
+
+실행 중인 MCP 서버는 옛 코드를 캐시하고 있으므로, 새 `aa-mcp.mjs`를 stdio JSON-RPC로 직접 구동해 측정했다.
+
+| 슬롯 | 모델 | 결과 | 개별 소요 |
+|---|---|---|---|
+| `coder-cx` | gpt-5.6-terra | SUCCESS | 20.5s |
+| `coder-gem` | Gemini 3.6 Flash (High) | SUCCESS | 15.1s |
+| `coder-cla` | Claude Sonnet 4.6 (Thinking) | SUCCESS | 20.4s |
+
+```
+개별 합계   : 56.1s   (순차라면 이만큼)
+개별 최댓값 : 20.5s   (완전 병렬이면 이만큼)
+실제 벽시계 : 20.6s
+→ 2.73배 단축, 벽시계 = 개별 최댓값 → 완전 병렬
+```
+
+세 벤더가 각자 다른 쿼터 풀에서 동시에 돌며 각자의 파일을 산출했다.
+
+### 8.6 PM의 사용법
+
+```js
+aa_delegate_many({ tasks: [
+  { agent:'coder-cx',  task:'...', cwd:'...', model:'gpt-5.6-sol', effort:'high' },  // 상
+  { agent:'coder-gem', task:'...', cwd:'...' },                                       // 중
+  { agent:'coder-cla', task:'...', cwd:'...' },                                       // 중
+]})
+```
+
+**작업을 슬롯 수만큼 쪼개는 것이 PM의 일이 됐다.** 파일 단위로 겹치지 않게 자르면 통합 시 충돌이 없다 — 이번 라운드의 청크 A/B/C가 그 사례다.
