@@ -9,7 +9,7 @@ import {
   readFileSync,
   writeFileSync,
 } from 'node:fs';
-import { dirname, isAbsolute, join } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
 import readline from 'node:readline';
@@ -502,6 +502,33 @@ async function delegateTask(args) {
   };
 }
 
+export function validateManyTasks(tasks) {
+  if (!Array.isArray(tasks) || tasks.length === 0) {
+    throw new Error('tasks must be a non-empty array');
+  }
+  if (tasks.length > 4) {
+    throw new Error('tasks may contain at most 4 items');
+  }
+
+  const agents = new Set();
+  for (const task of tasks) {
+    const agent = task?.agent;
+    if (agents.has(agent)) {
+      throw new Error(`Duplicate agent '${agent}' is not allowed in aa_delegate_many`);
+    }
+    agents.add(agent);
+  }
+}
+
+async function delegateManyTasks(args) {
+  const tasks = args?.tasks;
+  validateManyTasks(tasks);
+  const settled = await Promise.allSettled(tasks.map(task => delegateTask(task)));
+  return settled.map((outcome, index) => outcome.status === 'fulfilled'
+    ? { index, ok: true, result: outcome.value }
+    : { index, ok: false, error: String(outcome.reason?.message || outcome.reason) });
+}
+
 // ─── aa_review ────────────────────────────────────────────────────────────────
 // { agent?, cwd, worktree?, focus? }
 // agent defaults to first review_only:true node; error if none found.
@@ -692,6 +719,33 @@ const TOOLS = [
     },
   },
   {
+    name: 'aa_delegate_many',
+    description: 'Dispatch up to four coding tasks concurrently, with one distinct agent per task. Returns an input-ordered result for every task after all complete.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tasks: {
+          type: 'array',
+          description: 'One to four aa_delegate argument objects, each using a distinct agent.',
+          items: {
+            type: 'object',
+            properties: {
+              agent:  { type: 'string', description: 'Agent ID from config.' },
+              task:   { type: 'string', description: 'Precise task for the agent.' },
+              cwd:    { type: 'string', description: 'Absolute path to the git repository.' },
+              tier:   { type: 'integer', description: 'Optional chain start index (0-based).' },
+              vendor: { type: 'string', description: 'Optional start-tier vendor override.' },
+              model:  { type: 'string', description: 'Optional start-tier model override.' },
+              effort: { type: 'string', description: 'Optional start-tier effort override.' },
+            },
+            required: ['agent', 'task', 'cwd'],
+          },
+        },
+      },
+      required: ['tasks'],
+    },
+  },
+  {
     name: 'aa_review',
     description: 'Dispatch a code review to a review_only agent (or a specified agent). Returns severity findings and PASS/WARNING/FAIL verdict written to REVIEW.md. Supports vendor/model/effort override for the review tier.',
     inputSchema: {
@@ -746,6 +800,7 @@ async function handle(msg) {
       if      (name === 'aa_hierarchy') result = getHierarchy();
       else if (name === 'aa_agents')   result = getAgents();
       else if (name === 'aa_delegate') result = await delegateTask(args);
+      else if (name === 'aa_delegate_many') result = await delegateManyTasks(args);
       else if (name === 'aa_review')   result = await reviewTask(args);
       else if (name === 'aa_quota')    result = getQuotaStatus(args);
       else { replyErr(id, -32601, `unknown tool: ${name}`); return; }
@@ -758,13 +813,19 @@ async function handle(msg) {
   if (id !== undefined) replyErr(id, -32601, `unknown method: ${method}`);
 }
 
-const rl = readline.createInterface({ input: process.stdin });
-rl.on('line', line => {
-  const s = line.trim();
-  if (!s) return;
-  let msg;
-  try { msg = JSON.parse(s); } catch { log('bad json line'); return; }
-  handle(msg).catch(e => log('handler error: ' + e.message));
-});
+function startServer() {
+  const rl = readline.createInterface({ input: process.stdin });
+  rl.on('line', line => {
+    const s = line.trim();
+    if (!s) return;
+    let msg;
+    try { msg = JSON.parse(s); } catch { log('bad json line'); return; }
+    handle(msg).catch(e => log('handler error: ' + e.message));
+  });
 
-log(`Agent Assemble v0.4 up. config_version=${CONFIG?.version || 'n/a'} entry=${CONFIG?.entry || '(none)'} codex_dir=${CODEX_DIR || '(PATH only)'} agy=${AGY_BIN}`);
+  log(`Agent Assemble v0.4 up. config_version=${CONFIG?.version || 'n/a'} entry=${CONFIG?.entry || '(none)'} codex_dir=${CODEX_DIR || '(PATH only)'} agy=${AGY_BIN}`);
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  startServer();
+}

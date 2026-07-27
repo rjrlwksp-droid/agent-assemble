@@ -38,6 +38,16 @@ function log(...parts) {
   process.stderr.write(`[aa-agy] ${parts.join(' ')}\n`);
 }
 
+// git worktree add mutates the shared repository index and must not overlap.
+let worktreeMutex = Promise.resolve();
+
+function withWorktreeMutex(fn) {
+  const previous = worktreeMutex;
+  let release;
+  worktreeMutex = new Promise(resolve => { release = resolve; });
+  return previous.then(fn).finally(release);
+}
+
 
 
 export function agyEnv() {
@@ -253,25 +263,27 @@ export function classifyAgy(result, diffInfo) {
 
 // ─── createWorktree ──────────────────────────────────────────────────────────
 export async function createWorktree(cwd, sessionId, tierId) {
-  const safeTier = tierId.replace(/[^a-zA-Z0-9_-]/g, '-');
-  const branch = `aa/${sessionId}/${safeTier}`;
-  const worktree = join(tmpdir(), 'aa-worktrees', sessionId, safeTier);
+  return withWorktreeMutex(async () => {
+    const safeTier = tierId.replace(/[^a-zA-Z0-9_-]/g, '-');
+    const branch = `aa/${sessionId}/${safeTier}`;
+    const worktree = join(tmpdir(), 'aa-worktrees', sessionId, safeTier);
 
-  if (existsSync(worktree)) rmSync(worktree, { recursive: true, force: true });
-  mkdirSync(dirname(worktree), { recursive: true });
+    if (existsSync(worktree)) rmSync(worktree, { recursive: true, force: true });
+    mkdirSync(dirname(worktree), { recursive: true });
 
-  const result = await runProc('git', ['-C', cwd, 'worktree', 'add', '-b', branch, worktree, 'HEAD'], {
-    cwd,
-    env: process.env,
-    wallMs: 30_000,
-    idleMs: 30_000,
+    const result = await runProc('git', ['-C', cwd, 'worktree', 'add', '-b', branch, worktree, 'HEAD'], {
+      cwd,
+      env: process.env,
+      wallMs: 30_000,
+      idleMs: 30_000,
+    });
+
+    if (result.code !== 0) {
+      throw new Error(`failed to create worktree: ${stripAnsi(result.stderr || result.stdout)}`);
+    }
+
+    return { worktree, branch };
   });
-
-  if (result.code !== 0) {
-    throw new Error(`failed to create worktree: ${stripAnsi(result.stderr || result.stdout)}`);
-  }
-
-  return { worktree, branch };
 }
 
 // ─── dispatchAgy ────────────────────────────────────────────────────────────
