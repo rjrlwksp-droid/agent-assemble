@@ -62,14 +62,11 @@
   ],
   "slot_plan": {
     "strategy": "single",
-    "pin": {
-      "agent": "coder-gem",
-      "reason": "korean-law MCP가 Antigravity에만 등록됨(2026-08-19). codex 슬롯엔 없음"
-    },
     "hint": {
-      "coder-gem": "korean-law MCP가 등록된 Antigravity 전용 슬롯. 법령/판례 조회 실행 및 bulk_sink 저장 후 digest 요약 반환.",
-      "coder-cx": "배정 금지. codex 슬롯에는 korean-law MCP가 등록되어 있지 않음."
+      "pm-local": "기본 경로. PM이 bridge/bin/aa-run.mjs 로 로컬 CLI를 직접 실행한다. 에이전트 슬롯을 쓰지 않는다.",
+      "coder-gem": "Antigravity MCP 도구(mcp__korean-law__*)가 필요한 경우에만. CLI로 되는 일에는 쓰지 마라 — 40~270배 느리다.",
+      "coder-cx": "korean-law MCP 미등록. 단 CLI 실행은 가능하므로 대량 조회를 병렬화할 때는 배정 가능."
     }
   },
-  "notes": "1) korean-law MCP는 Claude Code에 등록되지 않으며 앞으로도 등록하지 않음(상시 컨텍스트 2.1~2.5k 토큰 오버헤드 및 호출당 최대 50,000자/35~60k 토큰 거대 응답 방지). 2) Antigravity 환경(~/.gemini/antigravity/mcp_config.json)에 서버명 'korean-law'로 등록되어 최신 npm 패키지(npx -y korean-law-mcp, 최신 4.12.0)로 실행됨. 3) C:/Users/허동호/src/korean-law-mcp에 로컬 포크(4.4.2)가 빌드되어 있으나 최신 대비 8버전 뒤처져 있어 사용하지 않음. 4) 모든 슬롯이 동일한 LAW_OC API 키를 공유하므로 429 축출 위험 방지를 위해 단일 슬롯(concurrency.max=1, coder-gem 고정)으로 실행하며 대용량 결과는 bulk_sink에 기록하고 digest(max_lines=30) 요약만 반환함."
+  "notes": "1) 이 스킬은 에이전트 디스패치가 필요 없다. 실측(2026-08-19): 로컬 CLI 직접 호출 2,495ms vs agy 디스패치 106,837~682,906ms — 40~270배 차이. 기본 실행 경로는 PM이 aa-run.mjs 로 감싼 로컬 CLI다. 2) 최초 매니페스트는 slot_plan.pin 으로 coder-gem 을 강제했으나 이는 오판이었다. 'MCP가 Antigravity에만 등록됨'은 MCP 도구 접근에 관한 사실일 뿐, 능력 자체는 MCP 없이 순수 CLI(node build/cli.js)로 로컬에서 동작한다. 오라클이 그 CLI를 쓰고 있었다는 사실이 이미 반증이었다. pin 제거(2026-08-19). 3) korean-law MCP는 Claude Code에 등록하지 않는다 — 상시 컨텍스트 2.1~2.5k 토큰 + 호출당 최대 50,000자(35~60k 토큰). 이 판단은 유효하다. 4) 동일 LAW_OC 키를 공유하므로 concurrency.max=1 은 유지한다(429 축출 방지). 5) 로컬 포크는 4.4.2, npm 최신은 4.12.0. 오라클은 포크 빌드를 쓰지만 Antigravity MCP는 npx 최신을 쓴다 — 버전이 갈리므로 결과 차이가 의심되면 먼저 이 점을 확인할 것."
 }
