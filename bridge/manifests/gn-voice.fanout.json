@@ -1,0 +1,61 @@
+{
+  "skill": "gn-voice",
+  "skill_root": "C:/Users/허동호/src/gn-voice",
+  "cwd_repo": null,
+  "unit": "pack",
+  "unit_enum": "references/packs/*.md",
+  "output_path": "_workspace/{run_id}/final_{unit_id}.md",
+  "frozen": [
+    "references/fingerprint-slim.json",
+    "references/ai-tells.json"
+  ],
+  "readonly": [
+    "SKILL.md",
+    "references/**",
+    "scripts/**",
+    "style-profile/**",
+    "agents/**"
+  ],
+  "brief": [
+    "references/voice-core.md#핵심-규칙",
+    "references/compose-core.md#볼륨2-작법",
+    "references/packs/{unit_id}.md",
+    "style-profile/axes-matrix.md#3축-체계"
+  ],
+  "oracle": {
+    "cmd": "python C:/Users/허동호/src/gn-voice/scripts/verify_style.py {output_path} C:/Users/허동호/src/gn-voice/references/fingerprint-slim.json {unit_id}",
+    "pass": "pass==true",
+    "authored_by_coder": false
+  },
+  "digest": {
+    "max_lines": 30,
+    "must": [
+      "unit_id",
+      "oracle_verdict",
+      "output_path",
+      "violations",
+      "metrics"
+    ]
+  },
+  "bulk_sink": "_workspace/{run_id}",
+  "global_state": [],
+  "concurrency": {
+    "max": 3,
+    "key": "run_id",
+    "harmful_reason": "단위별(장르팩/입력) 독립 윤문이므로 작업 간 데이터 오염은 없으나, 동일 run_id 내 파일명 충돌을 방지하기 위해 output_path를 단위별로 분리해야 함"
+  },
+  "non_delegable": [
+    "Phase 0 인자 파싱 및 실행 계획/스타일 확정",
+    "Phase 1.5 심사 게이트 판정 및 C/D 등급 재작업/중단 결정",
+    "Phase 2 최종 산출물(final.md) 검토 및 사용자 인도"
+  ],
+  "slot_plan": {
+    "strategy": "stride",
+    "hint": {
+      "coder-cx": "정량 지표(p10~p90 범위) 엄격 준수 및 제약 조건 검증",
+      "coder-gem": "대량 장르팩 기계적 변환 및 병렬 윤문",
+      "coder-cla": "AI 상투구(ai-tells) 및 미세 윤문티/부자연스러움 방어"
+    }
+  },
+  "notes": "gn-voice는 파이썬 표준 라이브러리(stdlib)만 사용하는 결정론적 검증기(scripts/verify_style.py)를 제공하며, 공유 캐시나 락파일 등 머신 전역 상태(global_state)가 일체 없음을 확인 완료함."
+}

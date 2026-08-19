@@ -1,0 +1,80 @@
+{
+  "skill": "bookforge",
+  "skill_root": "C:/Users/허동호/src/bookforge",
+  "cwd_repo": null,
+  "unit": "chapter",
+  "unit_enum": "chapters/ch-*.md",
+  "output_path": "chapters/{unit_id}.md",
+  "frozen": [
+    "outline.json",
+    "book.json",
+    "pageroles.json",
+    "styles/academic/theme.typ",
+    "styles/academic/tokens.json",
+    "styles/business/theme.typ",
+    "styles/business/tokens.json",
+    "styles/essay/theme.typ",
+    "styles/essay/tokens.json",
+    "styles/insight/theme.css",
+    "styles/insight/theme.html",
+    "styles/insight/tokens.json",
+    "styles/magazine/theme.css",
+    "styles/magazine/theme.html",
+    "styles/magazine/tokens.json",
+    "styles/practical/theme.typ",
+    "styles/practical/tokens.json",
+    "templates/base.typ"
+  ],
+  "readonly": [
+    "SKILL.md",
+    "modes/**",
+    "references/**",
+    "scripts/**",
+    "styles/**",
+    "templates/**",
+    "vendor/**"
+  ],
+  "brief": [
+    "outline.json#chapters[{unit_id}]",
+    "styles/{style}/STYLE.md#T2-본문-규칙",
+    "references/pagination.md#§1-기본-배치-원칙",
+    "references/diagrams.md#도해-작성-계약"
+  ],
+  "oracle": {
+    "cmd": "python C:/Users/허동호/src/bookforge/scripts/qc_gate.py {book_dir}",
+    "pass": "exit==0",
+    "authored_by_coder": false
+  },
+  "digest": {
+    "max_lines": 40,
+    "must": [
+      "unit_id",
+      "oracle_verdict",
+      "output_path",
+      "problems",
+      "gate_status"
+    ]
+  },
+  "bulk_sink": "draft",
+  "global_state": [],
+  "concurrency": {
+    "max": 3,
+    "key": "book_dir",
+    "harmful_reason": "G7/G8/G9 계열 밀도·리듬 게이트는 문서 전체 통계(판면 드리프트, 연속 순텍스트 drought 상한, 공기 채움 gap)를 검증하므로, 3슬롯에서 각 챕터를 국소적으로 최적화해 집필하더라도 전체 합산 지면 통계가 허용 범위를 벗어날 위험이 있음."
+  },
+  "non_delegable": [
+    "P0 계약: 책 스캐폴드(scaffold.py) 및 모드·스타일·분량·판형 확정",
+    "P2-3 빌드: typst/playwright 미설치 환경이므로 전체 PDF 빌드(build.py) 및 렌더링은 PM 호스트 직접 수행",
+    "P4 게이트: 전체 문서 통합 QC 게이트(qc_gate.py) 실행 및 final/<slug>.pdf 최종 조립",
+    "P5 시각 검수: contact_sheet.py 렌더링 결과(표지·차례·도비라·본문) 육안 검토"
+  ],
+  "slot_plan": {
+    "strategy": "stride",
+    "hint": {
+      "coder-cx": "수치 제약(G10 실재성, 단락 최대 8행, 캡션 정합) 준수 챕터 집필",
+      "coder-gem": "대량 챕터 본문 초안 병렬 작성 및 마크다운 포맷팅",
+      "coder-cla": "문맥 일관성, 적대적 패턴 방어 및 도해(diagrams SVG/JSON) 정밀 작성"
+    }
+  },
+  "notes": "1) Typst(0.14.x) 및 전역 Playwright 미설치 환경으로, 개별 코더 슬롯은 마크다운(chapters/ch-NN.md) 및 도해(diagrams/fig-NN.json) 작성에 집중하고 전체 렌더링/빌드는 PM이 비위임(non_delegable)으로 처리함. 2) 전역 상태(global_state)는 책 프로젝트 디렉터리 격리로 인해 존재하지 않음을 확인. 3) G7/G8/G9 전역 리듬 붕괴 방지를 위해 슬롯별 리듬 쿼터(예: 슬롯당 챕터별 시각 요소 1~2개 필수 배치, 단락 길이 4~8행 유지, 연속 순텍스트 2면 이하 제약)를 준수하도록 유도함."
+}

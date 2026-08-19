@@ -1,0 +1,75 @@
+{
+  "skill": "korean-law",
+  "skill_root": "C:/Users/허동호/src/korean-law-mcp",
+  "cwd_repo": null,
+  "unit": "law-query",
+  "unit_enum": "cat .aa-bridge/{session_id}/korean-law/queue.txt",
+  "output_path": ".aa-bridge/{session_id}/korean-law/{unit_id}.law.json",
+  "frozen": [
+    ".aa-bridge/{session_id}/korean-law/queue.txt"
+  ],
+  "readonly": [
+    "SKILL.md",
+    "src/**",
+    "build/**",
+    "package.json"
+  ],
+  "brief": [
+    "src/tool-registry.ts#L10-L30",
+    "src/lib/api-client.ts#L20-L40",
+    "src/tools/legal-research.ts#L1-L30",
+    "src/tools/legal-analysis.ts#L1-L30"
+  ],
+  "oracle": {
+    "cmd": "node C:/Users/허동호/src/korean-law-mcp/build/cli.js query \"민법 제1조\" --json",
+    "pass": "exit==0",
+    "authored_by_coder": false
+  },
+  "digest": {
+    "max_lines": 30,
+    "must": [
+      "unit_id",
+      "oracle_verdict",
+      "output_path",
+      "query",
+      "tool_used",
+      "result_count",
+      "is_error"
+    ]
+  },
+  "bulk_sink": ".aa-bridge/{session_id}/korean-law/{unit_id}.law.json",
+  "global_state": [
+    {
+      "path": "(remote API open.law.go.kr shared LAW_OC key)",
+      "redirect_env": "LAW_OC",
+      "failure_mode": "동일 API 키('mrdoun91') 다중 동시 요청 시 429 Too Many Requests 에러 및 일시적 요청 차단/축출 발생."
+    },
+    {
+      "path": "(process memory SimpleCache lawCache)",
+      "redirect_env": "NONE: process-global LRU cache singleton (cache.ts:116), no env redirect possible.",
+      "failure_mode": "프로세스 격리로 인해 슬롯 간 인메모리 LRU 캐시 미공유(단일 슬롯 실행 시 무관)."
+    }
+  ],
+  "concurrency": {
+    "max": 1,
+    "key": "open-law-api-key",
+    "harmful_reason": "모든 슬롯이 동일한 법제처 Open API 키(LAW_OC: 'mrdoun91')를 공유하므로, 과도한 동시 요청 시 open.law.go.kr 게이트웨이에서 429 Too Many Requests 레이트 리밋에 걸리거나 API 호출 할당량 소진 및 축출 위험이 발생함."
+  },
+  "non_delegable": [
+    "Claude Code(PM) 직접 MCP 등록 금지: 상시 컨텍스트 2.1~2.5k 토큰 소모 및 단일 호출당 최대 50,000자(35~60k 토큰) 컨텍스트 폭발 방지.",
+    "대용량 응답 인라인 반환 금지: get_law_text/legal_research/legal_analysis 등의 대용량 본문(최대 50KB/60k 토큰)은 bulk_sink에 격리 저장하고 digest 요약만 반환.",
+    "최종 법률 판단 및 사용자 자문 확정: MCP 조회 결과는 참고용 원천 데이터이며 최종 법률 해석 및 조언 확정은 PM/인간 전문가 영역."
+  ],
+  "slot_plan": {
+    "strategy": "single",
+    "pin": {
+      "agent": "coder-gem",
+      "reason": "korean-law MCP가 Antigravity에만 등록됨(2026-08-19). codex 슬롯엔 없음"
+    },
+    "hint": {
+      "coder-gem": "korean-law MCP가 등록된 Antigravity 전용 슬롯. 법령/판례 조회 실행 및 bulk_sink 저장 후 digest 요약 반환.",
+      "coder-cx": "배정 금지. codex 슬롯에는 korean-law MCP가 등록되어 있지 않음."
+    }
+  },
+  "notes": "1) korean-law MCP는 Claude Code에 등록되지 않으며 앞으로도 등록하지 않음(상시 컨텍스트 2.1~2.5k 토큰 오버헤드 및 호출당 최대 50,000자/35~60k 토큰 거대 응답 방지). 2) Antigravity 환경(~/.gemini/antigravity/mcp_config.json)에 서버명 'korean-law'로 등록되어 최신 npm 패키지(npx -y korean-law-mcp, 최신 4.12.0)로 실행됨. 3) C:/Users/허동호/src/korean-law-mcp에 로컬 포크(4.4.2)가 빌드되어 있으나 최신 대비 8버전 뒤처져 있어 사용하지 않음. 4) 모든 슬롯이 동일한 LAW_OC API 키를 공유하므로 429 축출 위험 방지를 위해 단일 슬롯(concurrency.max=1, coder-gem 고정)으로 실행하며 대용량 결과는 bulk_sink에 기록하고 digest(max_lines=30) 요약만 반환함."
+}

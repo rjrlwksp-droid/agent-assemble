@@ -1,0 +1,92 @@
+{
+  "skill": "insane-search",
+  "skill_root": "C:/Users/허동호/src/insane-search",
+  "cwd_repo": null,
+  "unit": "url",
+  "unit_enum": "cat .aa-bridge/{session_id}/insane-search/queue.txt",
+  "output_path": ".aa-bridge/{session_id}/insane-search/{unit_id}.fetch.json",
+  "frozen": [
+    ".aa-bridge/{session_id}/insane-search/queue.txt"
+  ],
+  "readonly": [
+    "SKILL.md",
+    "engine/**",
+    "fetch_chain.py",
+    "learning.py",
+    "transport.py",
+    "executor.py",
+    "validators.py"
+  ],
+  "brief": [
+    "fetch_chain.py#L83",
+    "learning.py#L32-L50",
+    "transport.py#L209",
+    "executor.py#L37-L49"
+  ],
+  "oracle": {
+    "cmd": "python3 -m engine URL --no-playwright --json | python3 -c import_check",
+    "pass": "exit==0",
+    "authored_by_coder": false
+  },
+  "digest": {
+    "max_lines": 40,
+    "must": [
+      "unit_id",
+      "oracle_verdict",
+      "output_path",
+      "ok",
+      "verdict",
+      "profile_used",
+      "stop_reason",
+      "executed_attempts",
+      "untried_routes",
+      "must_invoke_playwright_mcp"
+    ]
+  },
+  "bulk_sink": ".aa-bridge/{session_id}/insane-search/{unit_id}.fetch.json",
+  "global_state": [
+    {
+      "path": "~/.insane_search/learned.json",
+      "redirect_env": "INSANE_LEARNED_PATH",
+      "failure_mode": "last-write-wins silent: save() catches OSError silently (learning.py:110-119). EVICT_AFTER_FAILS=2 means 2 concurrent 429s silently delete valid WAF bypass routes (learning.py:168-172)."
+    },
+    {
+      "path": "%TEMP%\\.insane_pw\\host_sha1\\device",
+      "redirect_env": "NONE: derived from tempfile.gettempdir(), no env redirect possible. Chrome profile lock collision on same-host concurrent fallback (executor.py:184-188).",
+      "failure_mode": "Chrome profile lock collision. executor.py _profile_dir_for (lines 37-49) hashes host but does not guard same-host concurrency."
+    },
+    {
+      "path": "(process memory transport.py:POOL)",
+      "redirect_env": "NONE: process-global singleton, no env redirect possible.",
+      "failure_mode": "POOL is process-global (transport.py:209). Not shared across processes. Multi-slot: slot A learned routes invisible to slot B."
+    },
+    {
+      "path": "(env INSANE_LEARN toggle)",
+      "redirect_env": "NONE: read-only toggle, per-slot different values logically meaningless.",
+      "failure_mode": "INSANE_LEARN=0 disables self-learning for entire process (learning.py:41). Inconsistent values across slots cause behavioral mismatch."
+    }
+  ],
+  "concurrency": {
+    "max": 1,
+    "key": "host",
+    "harmful_reason": "Process-global SessionPool (transport.py:POOL line 209). Concurrent slots on same host multiply 429s (fetch_chain.py:601). Non-atomic read-modify-write in record_failure (learning.py:168-172): 2 concurrent failures trigger EVICT_AFTER_FAILS=2 (learning.py:32), silently deleting valid WAF bypass routes."
+  },
+  "non_delegable": [
+    "setup/setup.sh 실행 금지: ~/.claude/settings.json SessionStart hook array 덮어씀 (setup.sh:102-115). PM 레벨 훅 파괴 불가역.",
+    "INSANE_LEARNED_PATH 슬롯별 경로 주입: PM이 디스패치 전 세션별 경로 설정 필요. 교차 세션 learned.json 오염 방지.",
+    "result.content(전체 HTML) 인라인 금지: FetchResult.content(fetch_chain.py:83)는 수백 KB 가능. bulk_sink 경로로 라우팅 후 digest 필드만 반환."
+  ],
+  "slot_plan": {
+    "strategy": "single",
+    "pin": {
+      "agent": "coder-cx",
+      "model": "gpt-5.6-luna",
+      "effort": "max",
+      "reason": "사용자 명시 지정(2026-08-19)"
+    },
+    "hint": {
+      "coder-cx": "단일 슬롯 전용. per-host SessionPool 및 learned.json 동시성 위험으로 팬아웃 금지."
+    }
+  },
+  "notes": "1) bulk_sink+digest.max_lines=40 설계: result.content(전체 페이지 HTML, fetch_chain.py:83)가 PM 컨텍스트에 통째로 올라오는 것을 구조적으로 차단. 2) slot_plan.pin은 사용자 명시 지정(coder-cx / gpt-5.6-luna / effort:max)으로 AA 기본값보다 절대 우선. 3) INSANE_LEARNED_PATH: 동일 머신 여러 세션 실행 시 세션별 경로를 환경변수로 주입(learning.py:44-48). 4) 429는 TRANSIENT: untried_routes 확인 후 backoff+retry 사용. EVICT_AFTER_FAILS=2 초과 전 hammering 금지."
+}
