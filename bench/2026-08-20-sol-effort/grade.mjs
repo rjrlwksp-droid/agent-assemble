@@ -97,7 +97,12 @@ const ADV = [
 
 // ── 실행 ────────────────────────────────────────────────────────────
 const src = readFileSync(target, 'utf8');
-const banned = [/\bRegExp\b/, /\.match\s*\(/, /\.replace\s*\([^,]*\/[gimsuy]*\s*,/, /\.split\s*\(\s*\//, /=\s*\/[^/\n]+\/[gimsuy]*/];
+// 메서드명 충돌 주의: 응시자가 자기 객체에 .match() 를 정의할 수 있으므로
+// 메서드명만으로 판정하지 않는다. 생성자와 '값 위치의 정규식 리터럴'만 본다.
+const banned = [
+  /\bRegExp\b/,                                   // new RegExp / RegExp(
+  /[=(,[:]\s*\/(?![/*])[^\n/]+\/[gimsuy]*/,       // = /x/ , ( /x/ , [ /x/ 처럼 값으로 쓰인 리터럴
+];
 const srcHits = banned.filter(re => re.test(src)).length;
 
 const R = { file: target, srcHits, random: [0, cases.length], traps: [0, TRAPS.length],
