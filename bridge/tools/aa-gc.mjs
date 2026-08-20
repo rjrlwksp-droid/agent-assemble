@@ -4,9 +4,9 @@
 // Zero-dependency Node.js CLI tool with fail-safe preservation guarantees.
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 /**
@@ -99,6 +99,52 @@ export function getDirectorySize(dirPath) {
 }
 
 /**
+ * Inspects a directory to compute file count, total byte size, and maximum modification time.
+ */
+export function inspectDirectory(dirPath) {
+  let files = 0;
+  let bytes = 0;
+  let maxMtime = 0;
+  let readError = false;
+
+  function walk(p) {
+    let entries;
+    try {
+      entries = readdirSync(p, { withFileTypes: true });
+    } catch {
+      readError = true;
+      return;
+    }
+    for (const entry of entries) {
+      const full = join(p, entry.name);
+      try {
+        const st = statSync(full);
+        if (st.mtimeMs > maxMtime) maxMtime = st.mtimeMs;
+        if (entry.isDirectory()) {
+          walk(full);
+        } else {
+          files++;
+          bytes += st.size;
+        }
+      } catch {
+        readError = true;
+      }
+    }
+  }
+
+  try {
+    const rootSt = statSync(dirPath);
+    maxMtime = rootSt.mtimeMs;
+    walk(dirPath);
+  } catch {
+    readError = true;
+  }
+
+  const mb = Math.round((bytes / (1024 * 1024)) * 100) / 100;
+  return { files, bytes, mb, maxMtime, readError };
+}
+
+/**
  * Finds the base branch for the repository (main, master, or HEAD).
  */
 export function getBaseBranch(repoRoot) {
@@ -158,6 +204,7 @@ export function findOrphanDirs(worktreeRootDir, registeredWorktreePaths) {
  * @param {object} options
  * @param {string} [options.repo] - Path to AA repository root
  * @param {number} [options.keepDays=3] - Days to preserve
+ * @param {boolean} [options.includeOrphans=false] - Whether to evaluate and sweep orphan directories
  * @param {boolean} [options.apply=false] - Whether to execute cleanup
  * @returns {object} GC result object
  */
@@ -168,6 +215,7 @@ export function gc(options = {}) {
   const keepDays = typeof keepDaysRaw === 'number'
     ? keepDaysRaw
     : (keepDaysRaw !== undefined && keepDaysRaw !== null && !isNaN(Number(keepDaysRaw)) ? Number(keepDaysRaw) : 3);
+  const includeOrphans = Boolean(options.includeOrphans ?? options['include-orphans']);
   const apply = Boolean(options.apply);
 
   if (!existsSync(repoRoot)) {
@@ -188,6 +236,7 @@ export function gc(options = {}) {
 
   const keep = [];
   const sweep = [];
+  const recovered_swept = [];
   const prunable = [];
 
   const registeredPaths = [];
@@ -235,8 +284,85 @@ export function gc(options = {}) {
       continue;
     }
 
-    // Condition 1: Uncommitted changes in worktree
-    if (statusRes.stdout.trim().length > 0) {
+    // Check .aa-recovered marker (Incident N5)
+    let isRecovered = false;
+    let recoveryReason = null;
+    const markerPath = join(wtPath, '.aa-recovered');
+    if (existsSync(markerPath)) {
+      try {
+        const markerRaw = readFileSync(markerPath, 'utf8');
+        const marker = JSON.parse(markerRaw.trim());
+        const recoveredAt = marker.recovered_at;
+        const recoveredAtMs = new Date(recoveredAt).getTime();
+        if (!isNaN(recoveredAtMs)) {
+          let hasChangesAfter = false;
+          const lines = statusRes.stdout.split(/\r?\n/);
+          for (const line of lines) {
+            if (!line || !line.trim()) continue;
+            let filePath = line.slice(3).trim();
+            if (!filePath) continue;
+            if (filePath.includes(' -> ')) {
+              const parts = filePath.split(' -> ');
+              filePath = parts[parts.length - 1].trim();
+            }
+            if (filePath.startsWith('"') && filePath.endsWith('"')) {
+              filePath = filePath.slice(1, -1);
+            }
+            filePath = filePath.replace(/\\/g, '/');
+            if (filePath === '.aa-recovered' || filePath.endsWith('/.aa-recovered')) {
+              continue;
+            }
+            const fullFp = join(wtPath, filePath);
+            try {
+              if (existsSync(fullFp)) {
+                const st = statSync(fullFp);
+                if (st.mtimeMs > recoveredAtMs) {
+                  hasChangesAfter = true;
+                  break;
+                }
+              }
+            } catch {
+              hasChangesAfter = true;
+              break;
+            }
+          }
+
+          if (!hasChangesAfter) {
+            const logRes = runGit(['-C', wtPath, 'log', '-1', '--format=%ct'], repoRoot);
+            if (logRes.ok && logRes.stdout.trim()) {
+              const sec = parseInt(logRes.stdout.trim(), 10);
+              if (!isNaN(sec) && sec > 0) {
+                if (sec * 1000 > recoveredAtMs) {
+                  hasChangesAfter = true;
+                }
+              }
+            }
+          }
+
+          if (!hasChangesAfter) {
+            isRecovered = true;
+            recoveryReason = `Recovered at ${recoveredAt}, no changes since`;
+          }
+        }
+      } catch {
+        // invalid marker -> fail safe
+      }
+    }
+
+    // Condition 1: Uncommitted changes in worktree (excluding .aa-recovered)
+    const uncommittedLines = statusRes.stdout.split(/\r?\n/).filter(line => {
+      if (!line.trim()) return false;
+      let fp = line.slice(3).trim();
+      if (fp.includes(' -> ')) {
+        const parts = fp.split(' -> ');
+        fp = parts[parts.length - 1].trim();
+      }
+      if (fp.startsWith('"') && fp.endsWith('"')) fp = fp.slice(1, -1);
+      fp = fp.replace(/\\/g, '/');
+      return fp !== '.aa-recovered' && !fp.endsWith('/.aa-recovered');
+    });
+
+    if (uncommittedLines.length > 0 && !isRecovered) {
       keep.push({ path: wtPath, reason: 'Uncommitted changes present' });
       if (branchName) keptWorktreeBranches.add(branchName);
       continue;
@@ -273,6 +399,12 @@ export function gc(options = {}) {
       continue;
     }
 
+    if (isRecovered) {
+      sweep.push(wtPath);
+      recovered_swept.push({ path: wtPath, reason: recoveryReason });
+      continue;
+    }
+
     // Condition 4: Modified more recently than keepDays
     let dirMtime = 0;
     try {
@@ -301,9 +433,71 @@ export function gc(options = {}) {
     sweep.push(wtPath);
   }
 
-  // 2. Orphan directories scan in %TEMP%/aa-worktrees
+  // 2. Orphan directories scan & evaluation
   const defaultWorktreeRoot = join(tmpdir(), 'aa-worktrees');
   const orphan_dirs = findOrphanDirs(defaultWorktreeRoot, registeredPaths);
+
+  const orphans_swept = [];
+  const orphans_kept = [];
+  let orphanSweepBytes = 0;
+
+  if (includeOrphans) {
+    for (const orphanPath of orphan_dirs) {
+      if (!existsSync(orphanPath)) {
+        orphans_kept.push({ path: orphanPath, reason: 'Directory not found on disk' });
+        continue;
+      }
+
+      const dirInfo = inspectDirectory(orphanPath);
+      if (dirInfo.readError) {
+        orphans_kept.push({ path: orphanPath, reason: 'Read error during directory inspection (inconclusive)' });
+        continue;
+      }
+
+      // (a) Must be older than keepDays
+      if (dirInfo.maxMtime >= keepThresholdMs) {
+        orphans_kept.push({ path: orphanPath, reason: `Recently modified (< ${keepDays} days)` });
+        continue;
+      }
+
+      // (b) & (c) .git check
+      const dotGit = join(orphanPath, '.git');
+      if (!existsSync(dotGit)) {
+        // (c) .git does not exist -> git never managed or completely removed
+        orphans_swept.push({ path: orphanPath, files: dirInfo.files, mb: dirInfo.mb });
+        orphanSweepBytes += dirInfo.bytes;
+      } else {
+        try {
+          const st = statSync(dotGit);
+          if (st.isDirectory()) {
+            orphans_kept.push({ path: orphanPath, reason: 'Contains standalone .git directory' });
+            continue;
+          }
+          const content = readFileSync(dotGit, 'utf8').trim();
+          if (!content.startsWith('gitdir:')) {
+            orphans_kept.push({ path: orphanPath, reason: 'Unrecognized .git file format' });
+            continue;
+          }
+          let gitdir = content.slice(7).trim();
+          if (!isAbsolute(gitdir)) {
+            gitdir = resolve(orphanPath, gitdir);
+          } else {
+            gitdir = resolve(gitdir);
+          }
+          if (existsSync(gitdir)) {
+            orphans_kept.push({ path: orphanPath, reason: 'Git worktree admin directory still exists' });
+            continue;
+          }
+          // (b) gitdir does not exist -> git abandoned worktree
+          orphans_swept.push({ path: orphanPath, files: dirInfo.files, mb: dirInfo.mb });
+          orphanSweepBytes += dirInfo.bytes;
+        } catch (err) {
+          orphans_kept.push({ path: orphanPath, reason: `Failed to inspect .git: ${err.message}` });
+          continue;
+        }
+      }
+    }
+  }
 
   // 3. Branch evaluation: local aa/ branches
   const branches_to_delete = [];
@@ -361,7 +555,7 @@ export function gc(options = {}) {
   for (const p of sweep) {
     sweepBytes += getDirectorySize(p);
   }
-  const freed_mb = Math.round((sweepBytes / (1024 * 1024)) * 100) / 100;
+  const freed_mb = Math.round(((sweepBytes + orphanSweepBytes) / (1024 * 1024)) * 100) / 100;
 
   // 5. Execution (--apply)
   if (apply) {
@@ -389,13 +583,35 @@ export function gc(options = {}) {
         // skip and continue
       }
     }
+
+    // Step 4: orphan directories deletion
+    if (includeOrphans) {
+      for (const orphan of orphans_swept) {
+        try {
+          rmSync(orphan.path, { recursive: true, force: true });
+          const parentDir = dirname(orphan.path);
+          if (existsSync(parentDir)) {
+            const remaining = readdirSync(parentDir);
+            if (remaining.length === 0) {
+              rmSync(parentDir, { recursive: true, force: true });
+            }
+          }
+        } catch {
+          // skip and continue
+        }
+      }
+    }
   }
 
   const result = {
     total: registeredWorktrees.length,
     keep,
     sweep,
+    recovered_swept,
     orphan_dirs,
+    orphans_swept,
+    orphans_kept,
+    include_orphans: includeOrphans,
     prunable,
     branches_to_delete,
     branches_kept,
@@ -413,6 +629,7 @@ export function parseArgs(argv) {
   const args = {
     repo: null,
     keepDays: 3,
+    includeOrphans: false,
     apply: false,
     json: false,
     help: false,
@@ -426,6 +643,10 @@ export function parseArgs(argv) {
       args.apply = true;
     } else if (arg === '--json') {
       args.json = true;
+    } else if (arg === '--include-orphans') {
+      args.includeOrphans = true;
+    } else if (arg.startsWith('--include-orphans=')) {
+      args.includeOrphans = arg.slice('--include-orphans='.length).toLowerCase() !== 'false';
     } else if (arg.startsWith('--repo=')) {
       args.repo = arg.slice('--repo='.length);
     } else if (arg === '--repo') {
@@ -449,9 +670,16 @@ export function formatHumanOutput(result, options) {
   lines.push(`Mode: ${result.applied ? 'APPLY (executed)' : 'DRY-RUN (specify --apply to execute)'}`);
   lines.push(`Total worktrees evaluated: ${result.total}`);
   lines.push(`  - Keep: ${result.keep.length}`);
-  lines.push(`  - Sweep: ${result.sweep.length}`);
+  lines.push(`  - Sweep: ${result.sweep.length}${result.recovered_swept.length > 0 ? ` (${result.recovered_swept.length} recovered)` : ''}`);
   lines.push(`  - Prunable: ${result.prunable.length}`);
-  lines.push(`  - Orphan directories: ${result.orphan_dirs.length}`);
+  lines.push(`Orphans (include_orphans: ${result.include_orphans}):`);
+  lines.push(`  - Total detected: ${result.orphan_dirs.length}`);
+  if (result.include_orphans) {
+    lines.push(`  - Sweep: ${result.orphans_swept.length}`);
+    lines.push(`  - Keep: ${result.orphans_kept.length}`);
+  } else {
+    lines.push(`  - (pass --include-orphans to evaluate for sweep)`);
+  }
   lines.push(`Branches:`);
   lines.push(`  - To delete: ${result.branches_to_delete.length}`);
   lines.push(`  - Kept: ${result.branches_kept.length}`);
@@ -467,7 +695,26 @@ export function formatHumanOutput(result, options) {
   if (result.sweep.length > 0) {
     lines.push(`\nWorktrees to Sweep (${result.sweep.length}):`);
     for (const p of result.sweep) {
-      lines.push(`  [SWEEP] ${p}`);
+      const rec = result.recovered_swept.find(r => r.path === p);
+      if (rec) {
+        lines.push(`  [SWEEP (RECOVERED)] ${p} — ${rec.reason}`);
+      } else {
+        lines.push(`  [SWEEP] ${p}`);
+      }
+    }
+  }
+
+  if (result.include_orphans && result.orphans_swept.length > 0) {
+    lines.push(`\nOrphan Directories to Sweep (${result.orphans_swept.length}):`);
+    for (const item of result.orphans_swept) {
+      lines.push(`  [SWEEP ORPHAN] ${item.path} (${item.files} files, ${item.mb} MB)`);
+    }
+  }
+
+  if (result.include_orphans && result.orphans_kept.length > 0) {
+    lines.push(`\nOrphan Directories Kept (${result.orphans_kept.length}):`);
+    for (const item of result.orphans_kept) {
+      lines.push(`  [KEEP ORPHAN] ${item.path} — ${item.reason}`);
     }
   }
 
@@ -495,14 +742,15 @@ export async function main(argv = process.argv.slice(2)) {
   const args = parseArgs(argv);
 
   if (args.help) {
-    console.log(`Usage: node bridge/tools/aa-gc.mjs [--repo <path>] [--keep-days N] [--apply] [--json]
+    console.log(`Usage: node bridge/tools/aa-gc.mjs [--repo <path>] [--keep-days N] [--include-orphans] [--apply] [--json]
 
 Options:
-  --repo <path>     Absolute path to AA repository root (default: auto-detected)
-  --keep-days <N>   Preserve worktrees modified within N days (default: 3)
-  --apply           Execute garbage collection (default: dry-run)
-  --json            Output structured JSON
-  -h, --help        Show help`);
+  --repo <path>       Absolute path to AA repository root (default: auto-detected)
+  --keep-days <N>     Preserve worktrees modified within N days (default: 3)
+  --include-orphans   Evaluate and sweep orphan worktree directories (default: false)
+  --apply             Execute garbage collection (default: dry-run)
+  --json              Output structured JSON
+  -h, --help          Show help`);
     return;
   }
 

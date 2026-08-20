@@ -2,7 +2,7 @@
 
 // bridge/tools/aa-recover.mjs — Single recovery path with multi-point validation (G3)
 import { execFileSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, rmSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, normalize, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -95,7 +95,7 @@ export function getWorktreeArtifacts(worktreePath, destPath) {
   if (!statusRes.ok) {
     return { ok: false, error: 'GIT_ERROR', detail: statusRes.stderr };
   }
-  const uncommitted = parsePorcelainLines(statusRes.stdout);
+  const uncommitted = parsePorcelainLines(statusRes.stdout).filter(f => f !== '.aa-recovered');
 
   let committed = [];
   const wtHeadRes = runGit(['-C', worktreePath, 'rev-parse', 'HEAD'], worktreePath);
@@ -135,7 +135,7 @@ export function getWorktreeArtifacts(worktreePath, destPath) {
     }
   }
 
-  const allFiles = Array.from(new Set([...uncommitted, ...committed])).sort();
+  const allFiles = Array.from(new Set([...uncommitted, ...committed])).filter(f => f !== '.aa-recovered').sort();
   const worktree_committed = (uncommitted.length === 0 && committed.length > 0);
 
   return {
@@ -277,6 +277,19 @@ export function recover(options = {}) {
       } else if (existsSync(destPath)) {
         rmSync(destPath, { force: true });
       }
+    }
+
+    // Write .aa-recovered marker file in worktree root (Incident N5)
+    try {
+      const markerPath = resolve(worktree, '.aa-recovered');
+      const markerData = {
+        recovered_at: new Date().toISOString(),
+        dest: resolve(dest),
+        files: allFiles,
+      };
+      writeFileSync(markerPath, JSON.stringify(markerData) + '\n', 'utf8');
+    } catch (err) {
+      console.error(`[aa-recover] Warning: Failed to write .aa-recovered marker: ${err.message}`);
     }
   }
 
