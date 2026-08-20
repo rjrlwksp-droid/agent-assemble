@@ -26,20 +26,21 @@
       "when": "자원 한계·최악의 경우 입력 방어·성능 특성이 명세에 있음",
       "agent": "coder-cx",
       "vendor": "codex",
-      "model": "gpt-5.6-sol",
-      "effort": "high",
-      "evidence": "적대적 패턴 3건 전부 3ms. 단 n=2 중 1회만 전차원 PASS — 재시도 1회를 기본으로 둔다. | 2026-08-20 2차: effort 4종(high/xhigh/max/proactive) 비교에서 high 만 collab wait 오용 0회. xhigh·max 금지 확정.",
+      "model": "gpt-5.6-luna",
+      "effort": "xhigh",
+      "evidence": "2026-08-20 6종 비교: luna/xhigh 가 sol/xhigh 대비 input 2.47배 저렴, 빈 wait 0, 품질 동일. sol/high 는 유일하게 mod1 통찰을 놓쳤다.",
+      "confidence": "중간 — n=1",
       "retry": 1
     },
     "T2": {
       "name": "상",
-      "when": "알고리즘·크로스파일 리팩터·미묘한 순서/타이브레이크 규칙",
+      "when": "알고리즘·크로스파일 리팩터·정확도 최우선",
       "agent": "coder-cx",
       "vendor": "codex",
       "model": "gpt-5.6-luna",
       "effort": "max",
-      "evidence": "미측정. 사용자 판단(2026-08-20): 루나가 기존 대비 80% 저렴해 가성비 최상. 다음 벤치 1순위 대상.",
-      "confidence": "낮음"
+      "evidence": "2026-08-20: input 356,683 로 xhigh 와 거의 동일하나 cmd 26회로 더 많이 시도. 빈 wait 0.",
+      "confidence": "중간 — n=1"
     },
     "T3": {
       "name": "중상",
@@ -84,7 +85,8 @@
       "raw": "C:/Users/허동호/AppData/Local/Temp/solfan/{high,max,proactive}.jsonl",
       "output_tokens": "high 6,456 -> max 12,731 (1.97배). input_tokens 는 299,562 -> 779,136 (2.60배).",
       "반대증거": "mod1 개선 제안에서 max 는 high 보다 나았다. high 는 무의미한 `% 1` 필터를 그대로 둔 `sum(x for x in xs if x % 1 == 0)` 를 제안했고, max 는 '정수 입력 계약이라면 조건과 곱셈이 불필요' 하다며 `return sum(xs)` 로 단순화했다. 6개 중 1개 항목에서 우위. 3배 비용을 정당화하지는 못하나 이득이 0은 아니다.",
-      "판정_성격": "결함 근거가 아니라 비용효율 판단이다. 난이도 상 과제에서 재검토 여지가 있다."
+      "판정_성격": "결함 근거가 아니라 비용효율 판단이다. 난이도 상 과제에서 재검토 여지가 있다.",
+      "scope": "gpt-5.6-sol 한정. luna/max 는 356,683 input · 빈wait 0 으로 정상이며 금지 대상이 아니다."
     },
     "claude_ultracode": {
       "banned": true,
@@ -100,9 +102,10 @@
     },
     "effort_xhigh_codex": {
       "banned": true,
-      "reason": "2026-08-20 실측: input 867,792 (high 대비 2.90배, max 보다도 높음), output 9,910 (1.53배). 빈 collab wait 6회로 max(2회)보다 많다. 커버리지는 high 와 동일. mod1 개선 제안은 max 와 동일하게 high 보다 나았다.",
-      "measured_at": "2026-08-20",
-      "판정_성격": "결함 근거가 아니라 비용효율 판단이다."
+      "scope": "gpt-5.6-sol 한정",
+      "reason": "sol/xhigh 는 input 867,792 로 전 조합 중 최고이면서 빈 collab wait 6회. 같은 effort 의 luna 가 351,770 에 빈 wait 0 으로 완전히 지배한다.",
+      "note": "루나의 xhigh 는 금지 대상이 아니다. 오히려 권장 후보다.",
+      "measured_at": "2026-08-20"
     }
   },
   "pools": {
@@ -135,55 +138,83 @@
     "T2(luna/max)가 미측정이다. 다음 벤치 1순위.",
     "Gemini 3.7 이 sol/high 보다 빠르고 정확했다(n=1). 사실이면 T1·T3 순서를 바꿔야 한다 — Pass@3 로 확인 필요.",
     "sol/high 가 같은 과제·같은 설정에서 2회 중 1회만 통과했다. 재시도 1회로 덮을 문제인지, 모델 선택을 바꿀 문제인지 미결.",
-    "코더가 커밋하지 않는 문제(N13)를 codex 의 SubagentStop/Stop 훅으로 강제할 수 있는지. 2026-08-20 실측에서 sol high/max/proactive 3/3 모두 커밋 없음."
+    "코더가 커밋하지 않는 문제(N13)를 codex 의 SubagentStop/Stop 훅으로 강제할 수 있는지. 2026-08-20 실측에서 sol high/max/proactive 3/3 모두 커밋 없음.",
+    "루나 우위가 n=1 이다. Pass@3 로 재측정 전까지 T1/T2 는 잠정이다.",
+    "sol/high 만 mod1 통찰을 놓친 것이 재현되는지. multi_agent_v2+proactive 를 켠 sol/high 는 포착했다(n=1) — 플래그가 사고 폭을 넓히는지 우연인지 미확인."
   ],
   "bench_sol_effort_2026_08_20": {
     "과제": "독립 모듈 6개 분석 후 report.md 작성 + 커밋. 프롬프트에 '병렬로 처리할 수 있으면 병렬로 처리하라' 명시",
     "측정일": "2026-08-20",
-    "n": 1,
+    "n": "각 조합 1회. 방향은 일관되나 확정 전 Pass@3 필요",
     "표": [
       {
+        "model": "gpt-5.6-sol",
         "effort": "high",
-        "input_tokens": 299562,
-        "output_tokens": 6456,
-        "reasoning_tokens": 2423,
+        "input": 299562,
+        "output": 6456,
+        "reasoning": 2423,
         "cmd": 7,
-        "collab_wait_빈호출": 0,
-        "report_bytes": 3665,
+        "빈wait": 0,
+        "mod1통찰": "놓침",
         "완주": true
       },
       {
+        "model": "gpt-5.6-sol",
         "effort": "high+multi_agent_v2+proactive",
-        "input_tokens": 317901,
-        "output_tokens": 5295,
-        "reasoning_tokens": 1490,
+        "input": 317901,
+        "output": 5295,
+        "reasoning": 1490,
         "cmd": 8,
-        "collab_wait_빈호출": 0,
-        "report_bytes": 4523,
+        "빈wait": 0,
+        "mod1통찰": "포착",
         "완주": true
       },
       {
+        "model": "gpt-5.6-luna",
         "effort": "xhigh",
-        "input_tokens": 867792,
-        "output_tokens": 9910,
-        "reasoning_tokens": 3810,
-        "cmd": 12,
-        "collab_wait_빈호출": 6,
-        "report_bytes": 4989,
+        "input": 351770,
+        "output": 12384,
+        "reasoning": 7020,
+        "cmd": 16,
+        "빈wait": 0,
+        "mod1통찰": "포착",
         "완주": true
       },
       {
+        "model": "gpt-5.6-luna",
         "effort": "max",
-        "input_tokens": 779136,
-        "output_tokens": 12731,
-        "reasoning_tokens": 6825,
+        "input": 356683,
+        "output": 13754,
+        "reasoning": 8378,
+        "cmd": 26,
+        "빈wait": 0,
+        "mod1통찰": "포착",
+        "완주": true
+      },
+      {
+        "model": "gpt-5.6-sol",
+        "effort": "max",
+        "input": 779136,
+        "output": 12731,
+        "reasoning": 6825,
         "cmd": 18,
-        "collab_wait_빈호출": 2,
-        "report_bytes": 5216,
+        "빈wait": 2,
+        "mod1통찰": "포착",
+        "완주": true
+      },
+      {
+        "model": "gpt-5.6-sol",
+        "effort": "xhigh",
+        "input": 867792,
+        "output": 9910,
+        "reasoning": 3810,
+        "cmd": 12,
+        "빈wait": 6,
+        "mod1통찰": "포착",
         "완주": true
       }
     ],
-    "결론": "high 가 유일하게 결함이 없다. xhigh·max 는 둘 다 에이전트를 spawn 하지 않은 상태로 collab wait 를 호출한다(receiver_thread_ids=[] agents_states={}). 결함 빈도는 effort 에 단조롭지 않다 — xhigh 6회 > max 2회 > high 0회.",
+    "결론": "루나가 솔을 지배한다. 같은 xhigh 에서 luna 351,770 vs sol 867,792 (2.47배 저렴), 품질 동일, 빈 wait 0 vs 6. 품질 변별점은 mod1 의 `x % 1 == 0` 필터가 모든 정수에 참이라 무의미하다는 포착 여부인데, 6종 중 sol/high 만 놓쳤다. 빈 collab wait 은 sol 계열에서만 나타났다(xhigh 6, max 2). 루나는 어느 effort 에서도 0.",
     "원자료": "C:/Users/허동호/AppData/Local/Temp/solfan/{high,xhigh,proactive,max}.jsonl",
     "정성평가": {
       "커버리지": "4종 모두 6/6 모듈, (a)(b)(c) 완비. 차이 없음",
