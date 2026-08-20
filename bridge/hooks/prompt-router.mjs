@@ -1,0 +1,134 @@
+#!/usr/bin/env node
+
+import { readFile } from 'node:fs/promises';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const MAX_OUTPUT_LINES = 40;
+const TIE_BREAK_ORDER = ['implement', 'deploy', 'review', 'explore', 'chat'];
+const hookDirectory = dirname(fileURLToPath(import.meta.url));
+const rulesPath = resolve(hookDirectory, 'prompt-rules.json');
+
+function writeRulesLoadFailure() {
+  process.stdout.write('[prompt-router] rules unavailable: bridge/hooks/prompt-rules.json could not be read; continuing without routing.\n');
+}
+
+async function readStdin() {
+  let input = '';
+  for await (const chunk of process.stdin) input += chunk;
+  return input;
+}
+
+function matchMode(prompt, modes) {
+  const normalizedPrompt = prompt.toLocaleLowerCase();
+  const candidates = [];
+
+  for (const [name, rule] of Object.entries(modes)) {
+    if (name === 'chat') continue;
+
+    const matchedKeywords = (Array.isArray(rule.keywords) ? rule.keywords : [])
+      .filter((keyword) => typeof keyword === 'string' && normalizedPrompt.includes(keyword.toLocaleLowerCase()));
+    let matchedPatternCount = 0;
+
+    for (const pattern of Array.isArray(rule.patterns) ? rule.patterns : []) {
+      if (typeof pattern !== 'string') continue;
+      try {
+        if (new RegExp(pattern, 'iu').test(prompt)) matchedPatternCount += 1;
+      } catch {
+        // A malformed individual pattern is ignored so routing remains fail-open.
+      }
+    }
+
+    const matchCount = matchedKeywords.length + matchedPatternCount;
+    if (matchCount > 0) {
+      candidates.push({
+        name,
+        priority: Number.isFinite(rule.priority) ? rule.priority : 0,
+        matchCount,
+        matchedKeywords
+      });
+    }
+  }
+
+  if (candidates.length === 0) return { name: 'chat', matchedKeywords: [] };
+
+  candidates.sort((left, right) => {
+    if (right.priority !== left.priority) return right.priority - left.priority;
+    if (right.matchCount !== left.matchCount) return right.matchCount - left.matchCount;
+    return TIE_BREAK_ORDER.indexOf(left.name) - TIE_BREAK_ORDER.indexOf(right.name);
+  });
+
+  return candidates[0];
+}
+
+async function renderInjection(key, injection) {
+  if (!injection || typeof injection !== 'object') return '';
+  if (injection.type === 'text') return typeof injection.text === 'string' ? injection.text : '';
+
+  if (injection.type === 'file') {
+    try {
+      const filePath = resolve(hookDirectory, injection.path);
+      return await readFile(filePath, 'utf8');
+    } catch {
+      return typeof injection.missing === 'string'
+        ? injection.missing
+        : `[prompt-router] injection unavailable: ${key} could not be read.`;
+    }
+  }
+
+  return '';
+}
+
+function capOutput(lines) {
+  if (lines.length <= MAX_OUTPUT_LINES) return lines;
+  const omittedCount = lines.length - (MAX_OUTPUT_LINES - 1);
+  return [
+    ...lines.slice(0, MAX_OUTPUT_LINES - 1),
+    `[prompt-router] truncated ${omittedCount} line(s).`
+  ];
+}
+
+async function main() {
+  if (process.env.PROMPT_ROUTER_OFF === '1') return;
+
+  let rules;
+  try {
+    rules = JSON.parse(await readFile(rulesPath, 'utf8'));
+  } catch {
+    writeRulesLoadFailure();
+    return;
+  }
+
+  let payload;
+  try {
+    payload = JSON.parse(await readStdin());
+  } catch {
+    return;
+  }
+
+  if (!payload || typeof payload.prompt !== 'string') return;
+
+  const selected = matchMode(payload.prompt, rules.modes ?? {});
+  if (selected.name === 'chat') return;
+
+  const matchedLabel = selected.matchedKeywords.slice(0, 3).join(', ') || 'pattern';
+  const outputParts = [`[prompt-router] mode=${selected.name} (matched: ${matchedLabel})`];
+  const modeRule = rules.modes?.[selected.name];
+
+  for (const injectionKey of Array.isArray(modeRule?.inject) ? modeRule.inject : []) {
+    const rendered = await renderInjection(injectionKey, rules.injections?.[injectionKey]);
+    if (rendered) outputParts.push(rendered);
+  }
+
+  const lines = outputParts
+    .join('\n')
+    .replace(/\r\n?/g, '\n')
+    .split('\n');
+  while (lines.at(-1) === '') lines.pop();
+
+  process.stdout.write(`${capOutput(lines).join('\n')}\n`);
+}
+
+main().catch(() => {
+  process.exitCode = 0;
+});

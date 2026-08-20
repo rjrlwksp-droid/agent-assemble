@@ -1,0 +1,140 @@
+{
+  "version": 1,
+  "modes": {
+    "explore": {
+      "keywords": [
+        "찾아",
+        "조사",
+        "분석",
+        "알아봐",
+        "살펴봐",
+        "어디",
+        "왜",
+        "원인",
+        "파악",
+        "탐색",
+        "explore",
+        "investigate",
+        "analyze",
+        "inspect",
+        "trace",
+        "locate"
+      ],
+      "patterns": [
+        "(어디|왜|원인).*(쓰이|사용|발생|있는)",
+        "(찾|조사|분석|파악|탐색).*(아|어|해|줘|주세요)",
+        "\\b(explore|investigate|analy[sz]e|inspect|trace|locate)\\b"
+      ],
+      "inject": [
+        "delegation_contract",
+        "charter"
+      ],
+      "priority": 100
+    },
+    "implement": {
+      "keywords": [
+        "구현",
+        "만들어",
+        "작성",
+        "고쳐",
+        "수정",
+        "추가",
+        "리팩터",
+        "버그",
+        "패치",
+        "개선",
+        "implement",
+        "fix",
+        "refactor",
+        "build",
+        "create",
+        "patch"
+      ],
+      "patterns": [
+        "(구현|작성|수정|추가|리팩터|패치|개선).*(해|줘|주세요|하라)",
+        "(버그|오류|에러).*(고쳐|수정|해결)",
+        "\\b(implement|fix|refactor|build|create|patch)\\b"
+      ],
+      "inject": [
+        "worktree_paths",
+        "delegation_contract",
+        "charter"
+      ],
+      "priority": 100
+    },
+    "review": {
+      "keywords": [
+        "리뷰",
+        "검토",
+        "확인해",
+        "점검",
+        "감사",
+        "진단",
+        "평가",
+        "검증",
+        "review",
+        "audit",
+        "check",
+        "verify",
+        "assess"
+      ],
+      "patterns": [
+        "(코드|변경|설계|문서).*(리뷰|검토|점검|검증)",
+        "(리뷰|검토|점검|감사|진단).*(해|줘|주세요|하라)",
+        "\\b(review|audit|check|verify|assess)\\b"
+      ],
+      "inject": [
+        "charter"
+      ],
+      "priority": 100
+    },
+    "deploy": {
+      "keywords": [
+        "배포",
+        "커밋",
+        "푸시",
+        "머지",
+        "릴리즈",
+        "출시",
+        "프로덕션",
+        "deploy",
+        "commit",
+        "push",
+        "merge",
+        "release",
+        "publish"
+      ],
+      "patterns": [
+        "(배포|커밋|푸시|머지|릴리즈|출시).*(해|줘|주세요|하라)",
+        "(운영|프로덕션).*(반영|배포)",
+        "\\b(deploy|commit|push|merge|release|publish)\\b"
+      ],
+      "inject": [
+        "worktree_paths",
+        "charter"
+      ],
+      "priority": 100
+    },
+    "chat": {
+      "keywords": [],
+      "patterns": [],
+      "inject": [],
+      "priority": 0
+    }
+  },
+  "injections": {
+    "charter": {
+      "type": "file",
+      "path": "../charter/coder-charter.md",
+      "missing": "[prompt-router] charter unavailable: bridge/charter/coder-charter.md could not be read."
+    },
+    "delegation_contract": {
+      "type": "text",
+      "text": "[prompt-router] 위임할 때는 [전제][범위][입력][기대출력][종료조건] 다섯 칸을 모두 채워라."
+    },
+    "worktree_paths": {
+      "type": "text",
+      "text": "[prompt-router] 코더에게 주는 출력 경로는 worktree 상대경로만 사용하라. 메인 레포 절대경로를 주면 격리가 깨진다(G2)."
+    }
+  }
+}
