@@ -93,50 +93,62 @@ export function parseDiffLines(output) {
 export function getWorktreeArtifacts(worktreePath, destPath) {
   const statusRes = runGit(['-C', worktreePath, 'status', '--porcelain', '-u'], worktreePath);
   if (!statusRes.ok) {
-    return { ok: false, error: 'GIT_ERROR', detail: statusRes.stderr };
+    return {
+      ok: false,
+      error: 'GIT_ERROR',
+      detail: statusRes.stderr,
+      base_sha: null,
+      worktree_sha: null,
+      merge_base: null,
+      commit_detection: 'unavailable',
+    };
   }
-  const uncommitted = parsePorcelainLines(statusRes.stdout).filter(f => f !== '.aa-recovered');
+  const uncommitted = parsePorcelainLines(statusRes.stdout).filter(file => file !== '.aa-recovered');
 
   let committed = [];
+  let base_sha = null;
+  let worktree_sha = null;
+  let merge_base = null;
+  let commit_detection = 'unavailable';
+  let worktree_committed = false;
+
+  let destIsGit = false;
+  if (destPath && existsSync(destPath)) {
+    const destHeadRes = runGit(['-C', destPath, 'rev-parse', 'HEAD'], destPath);
+    if (destHeadRes.ok) {
+      base_sha = destHeadRes.stdout.trim();
+      destIsGit = true;
+    } else {
+      const destGitDirRes = runGit(['-C', destPath, 'rev-parse', '--git-dir'], destPath);
+      commit_detection = destGitDirRes.ok ? 'unavailable' : 'dest-not-git';
+    }
+  } else {
+    commit_detection = 'dest-not-git';
+  }
+
   const wtHeadRes = runGit(['-C', worktreePath, 'rev-parse', 'HEAD'], worktreePath);
   if (wtHeadRes.ok) {
-    const wtHead = wtHeadRes.stdout.trim();
-    let destHead = null;
-    if (destPath && existsSync(destPath)) {
-      const destHeadRes = runGit(['-C', destPath, 'rev-parse', 'HEAD'], destPath);
-      if (destHeadRes.ok) {
-        destHead = destHeadRes.stdout.trim();
-      }
-    }
+    worktree_sha = wtHeadRes.stdout.trim();
+  }
 
-    if (destHead && destHead === wtHead) {
-      committed = [];
-    } else if (destHead && destHead !== wtHead) {
-      const diffDestRes = runGit(['-C', worktreePath, 'diff', '--name-only', `${destHead}..${wtHead}`], worktreePath);
-      if (diffDestRes.ok) {
-        committed = parseDiffLines(diffDestRes.stdout);
-      } else {
-        const diffHeadRes = runGit(['-C', worktreePath, 'diff', '--name-only', 'HEAD~1..HEAD'], worktreePath);
-        if (diffHeadRes.ok) {
-          committed = parseDiffLines(diffHeadRes.stdout);
-        } else {
-          const rootDiff = runGit(['-C', worktreePath, 'diff-tree', '--no-commit-id', '--name-only', '--root', '-r', 'HEAD'], worktreePath);
-          if (rootDiff.ok) committed = parseDiffLines(rootDiff.stdout);
-        }
-      }
+  if (destIsGit && wtHeadRes.ok) {
+    if (base_sha === worktree_sha) {
+      commit_detection = 'same-head';
     } else {
-      const diffHeadRes = runGit(['-C', worktreePath, 'diff', '--name-only', 'HEAD~1..HEAD'], worktreePath);
-      if (diffHeadRes.ok) {
-        committed = parseDiffLines(diffHeadRes.stdout);
-      } else {
-        const rootDiff = runGit(['-C', worktreePath, 'diff-tree', '--no-commit-id', '--name-only', '--root', '-r', 'HEAD'], worktreePath);
-        if (rootDiff.ok) committed = parseDiffLines(rootDiff.stdout);
+      const mergeBaseRes = runGit(['-C', worktreePath, 'merge-base', base_sha, 'HEAD'], worktreePath);
+      if (mergeBaseRes.ok) {
+        merge_base = mergeBaseRes.stdout.trim();
+        const diffRes = runGit(['-C', worktreePath, 'diff', '--name-only', `${merge_base}..HEAD`], worktreePath);
+        if (diffRes.ok) {
+          committed = parseDiffLines(diffRes.stdout).filter(file => file !== '.aa-recovered');
+          commit_detection = 'merge-base';
+          worktree_committed = true;
+        }
       }
     }
   }
 
-  const allFiles = Array.from(new Set([...uncommitted, ...committed])).filter(f => f !== '.aa-recovered').sort();
-  const worktree_committed = (uncommitted.length === 0 && committed.length > 0);
+  const allFiles = Array.from(new Set([...uncommitted, ...committed])).sort();
 
   return {
     ok: true,
@@ -144,6 +156,10 @@ export function getWorktreeArtifacts(worktreePath, destPath) {
     uncommitted,
     committed,
     worktree_committed,
+    base_sha,
+    worktree_sha,
+    merge_base,
+    commit_detection,
   };
 }
 
@@ -155,13 +171,19 @@ export function getWorktreeArtifacts(worktreePath, destPath) {
  * @param {string} options.dest - Path to destination directory / repo
  * @param {string|string[]} [options.scope] - Allowed scope relative path patterns (comma-separated or array)
  * @param {boolean} [options.apply=false] - Whether to copy files (default dry-run)
- * @returns {object} Result object with { ok, reason, files, out_of_scope, dest_dirty, applied, worktree_committed }
+ * @returns {object} Recovery result including artifact, validation, and commit-detection fields
  */
 export function recover(options = {}) {
   const worktree = options.worktree ? resolve(options.worktree) : null;
   const dest = options.dest ? resolve(options.dest) : null;
   const apply = Boolean(options.apply);
   const rawScope = options.scope;
+  const unavailableCommitMetadata = {
+    base_sha: null,
+    worktree_sha: null,
+    merge_base: null,
+    commit_detection: 'unavailable',
+  };
 
   if (!worktree || !dest) {
     return {
@@ -172,6 +194,7 @@ export function recover(options = {}) {
       dest_dirty: [],
       applied: false,
       worktree_committed: false,
+      ...unavailableCommitMetadata,
     };
   }
 
@@ -184,6 +207,7 @@ export function recover(options = {}) {
       dest_dirty: [],
       applied: false,
       worktree_committed: false,
+      ...unavailableCommitMetadata,
     };
   }
 
@@ -198,11 +222,21 @@ export function recover(options = {}) {
       dest_dirty: [],
       applied: false,
       worktree_committed: false,
+      base_sha: artifactsRes.base_sha,
+      worktree_sha: artifactsRes.worktree_sha,
+      merge_base: artifactsRes.merge_base,
+      commit_detection: artifactsRes.commit_detection,
     };
   }
 
   const allFiles = artifactsRes.files;
   const worktree_committed = artifactsRes.worktree_committed;
+  const commitMetadata = {
+    base_sha: artifactsRes.base_sha,
+    worktree_sha: artifactsRes.worktree_sha,
+    merge_base: artifactsRes.merge_base,
+    commit_detection: artifactsRes.commit_detection,
+  };
 
   // 2. Empty artifacts check (silent-bail signature)
   if (allFiles.length === 0) {
@@ -213,7 +247,8 @@ export function recover(options = {}) {
       out_of_scope: [],
       dest_dirty: [],
       applied: false,
-      worktree_committed: false,
+      worktree_committed,
+      ...commitMetadata,
     };
   }
 
@@ -240,6 +275,7 @@ export function recover(options = {}) {
           dest_dirty: [],
           applied: false,
           worktree_committed,
+          ...commitMetadata,
         };
       }
     }
@@ -261,6 +297,7 @@ export function recover(options = {}) {
           dest_dirty,
           applied: false,
           worktree_committed,
+          ...commitMetadata,
         };
       }
     }
@@ -268,18 +305,30 @@ export function recover(options = {}) {
 
   // 5. Copy artifacts only if all checks pass and --apply is present
   if (apply) {
-    for (const file of allFiles) {
-      const srcPath = resolve(worktree, file);
-      const destPath = resolve(dest, file);
-      if (existsSync(srcPath)) {
-        mkdirSync(dirname(destPath), { recursive: true });
-        copyFileSync(srcPath, destPath);
-      } else if (existsSync(destPath)) {
-        rmSync(destPath, { force: true });
+    try {
+      for (const file of allFiles) {
+        const srcPath = resolve(worktree, file);
+        const destPath = resolve(dest, file);
+        if (existsSync(srcPath)) {
+          mkdirSync(dirname(destPath), { recursive: true });
+          copyFileSync(srcPath, destPath);
+        } else if (existsSync(destPath)) {
+          rmSync(destPath, { force: true });
+        }
       }
+    } catch (err) {
+      return {
+        ok: false,
+        reason: 'APPLY_ERROR',
+        files: allFiles,
+        out_of_scope: [],
+        dest_dirty: [],
+        applied: false,
+        worktree_committed,
+        ...commitMetadata,
+      };
     }
 
-    // Write .aa-recovered marker file in worktree root (Incident N5)
     try {
       const markerPath = resolve(worktree, '.aa-recovered');
       const markerData = {
@@ -287,7 +336,7 @@ export function recover(options = {}) {
         dest: resolve(dest),
         files: allFiles,
       };
-      writeFileSync(markerPath, JSON.stringify(markerData) + '\n', 'utf8');
+      writeFileSync(markerPath, `${JSON.stringify(markerData)}\n`, 'utf8');
     } catch (err) {
       console.error(`[aa-recover] Warning: Failed to write .aa-recovered marker: ${err.message}`);
     }
@@ -301,6 +350,7 @@ export function recover(options = {}) {
     dest_dirty: [],
     applied: apply,
     worktree_committed,
+    ...commitMetadata,
   };
 }
 
@@ -351,6 +401,10 @@ export function formatHumanOutput(result, options) {
   if (result.ok) {
     lines.push(`[aa-recover] OK (${result.applied ? 'applied' : 'dry-run'})`);
     lines.push(`Worktree committed: ${result.worktree_committed}`);
+    lines.push(`Commit detection: ${result.commit_detection}`);
+    lines.push(`Base SHA: ${result.base_sha ?? 'null'}`);
+    lines.push(`Worktree SHA: ${result.worktree_sha ?? 'null'}`);
+    lines.push(`Merge base: ${result.merge_base ?? 'null'}`);
     lines.push(`Artifacts (${result.files.length}):`);
     for (const f of result.files) {
       lines.push(`  - ${f}`);
@@ -363,6 +417,10 @@ export function formatHumanOutput(result, options) {
   } else {
     lines.push(`[aa-recover] REJECTED: ${result.reason}`);
     lines.push(`Worktree committed: ${result.worktree_committed}`);
+    lines.push(`Commit detection: ${result.commit_detection}`);
+    lines.push(`Base SHA: ${result.base_sha ?? 'null'}`);
+    lines.push(`Worktree SHA: ${result.worktree_sha ?? 'null'}`);
+    lines.push(`Merge base: ${result.merge_base ?? 'null'}`);
     if (result.reason === 'EMPTY') {
       lines.push(`No committed or uncommitted artifacts found in worktree (silent-bail signature).`);
     } else if (result.reason === 'OUT_OF_SCOPE') {
