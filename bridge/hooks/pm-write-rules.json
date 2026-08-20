@@ -1,0 +1,51 @@
+{
+  "source_extensions": [
+    ".c",
+    ".cc",
+    ".cpp",
+    ".cs",
+    ".css",
+    ".go",
+    ".h",
+    ".hpp",
+    ".html",
+    ".ipynb",
+    ".java",
+    ".js",
+    ".jsx",
+    ".kt",
+    ".kts",
+    ".lua",
+    ".mjs",
+    ".mts",
+    ".php",
+    ".ps1",
+    ".py",
+    ".rb",
+    ".rs",
+    ".sh",
+    ".sql",
+    ".svelte",
+    ".swift",
+    ".ts",
+    ".tsx",
+    ".vue"
+  ],
+  "nonsource_extensions": [
+    ".md",
+    ".json",
+    ".jsonc",
+    ".yaml",
+    ".yml",
+    ".toml",
+    ".txt",
+    ".csv",
+    ".jsonl"
+  ],
+  "allowed_paths": [
+    "scratch/",
+    "bridge/tools/",
+    "<os-temp>/"
+  ],
+  "max_source_lines": 5
+}
