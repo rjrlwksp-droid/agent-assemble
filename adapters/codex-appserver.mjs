@@ -30,11 +30,18 @@
 //       (turn 自体は start され、status:failed となる — thread/turn の id は取得可能)
 //     - turn/steer の expectedTurnId は現在活性ターン id と一致しないと失敗
 //     - daemon start は Windows では使用不可 (exit 1 + エラー文)
+//
+// (e) 2026-08-20 のこの実行環境で --selftest を実行した観測 (実装失敗ではなく
+//     app-server の upstream 接続失敗): turn/completed は届かず 120 秒後に
+//     SELFTEST_FAIL turn timed out: status=inProgress となった。codex.exe stderr の原文:
+//     "failed to connect to websocket: IO error: 액세스 권한에 의해 숨겨진 소켓에 액세스를 시도했습니다. (os error 10013), url: wss://api.openai.com/v1/responses"
+//     app-server 通知の原文には "Reconnecting... 2/5"、"Reconnecting... 3/5"、
+//     "Reconnecting... 4/5"、"Reconnecting... 5/5" が含まれた。
 // ─────────────────────────────────────────────────────────────────────────────
 
-import { existsSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { join, delimiter } from 'node:path';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { spawn } from 'node:child_process';
 
 // ─── bin 解決 (codex.mjs の resolveCodexDir/resolveCodexBin を複製) ──────────
@@ -91,7 +98,9 @@ function resolveCodexBin(codexDir) {
 // 単一プロセス内で共有するシングルトン的クライアント。
 // startDaemon() で起動し、返り値の stop() で終了する。
 
-let _client = null;   // { proc, send, waitFor, stop }
+let _client = null;   // { proc, request, notify, waitFor, stop }
+const _approvals = [];
+const _turns = new Map();
 
 /**
  * NDJSON フレーミング + JSON-RPC 2.0 (id なし通知含む) のクライアント。
@@ -115,7 +124,27 @@ function createClient(codexBin, codexDir) {
   let lineBuf = '';
   const pending = new Map();   // id -> { resolve, reject }
   const notifHandlers = [];    // [{method?, handler}]
+  let serverRequestHandler = null;
   let closed = false;
+
+  function writeMessage(message) {
+    if (closed) throw new Error('client is closed');
+    proc.stdin.write(JSON.stringify(message) + '\n');
+  }
+
+  function sendServerResponse(id, result) {
+    if (closed) return;
+    try { writeMessage({ id, result }); } catch { /* process is stopping */ }
+  }
+
+  function sendServerError(id, err) {
+    if (closed) return;
+    const error = err?.rpcError || {
+      code: err?.code || -32000,
+      message: err?.message || String(err),
+    };
+    try { writeMessage({ id, error }); } catch { /* process is stopping */ }
+  }
 
   proc.stdout.on('data', chunk => {
     lineBuf += chunk.toString('utf8');
@@ -127,7 +156,16 @@ function createClient(codexBin, codexDir) {
       let msg;
       try { msg = JSON.parse(line); } catch { continue; }
 
-      if (msg.id !== undefined) {
+      if (msg.id !== undefined && msg.method) {
+        // ServerRequest: opposite-direction JSON-RPC request.
+        if (serverRequestHandler) {
+          Promise.resolve()
+            .then(() => serverRequestHandler(msg))
+            .then(result => sendServerResponse(msg.id, result), err => sendServerError(msg.id, err));
+        } else {
+          sendServerError(msg.id, Object.assign(new Error(`unhandled server request: ${msg.method}`), { code: -32601 }));
+        }
+      } else if (msg.id !== undefined) {
         // Response to a request
         const p = pending.get(msg.id);
         if (p) {
@@ -165,8 +203,8 @@ function createClient(codexBin, codexDir) {
     const id = ++reqId;
     return new Promise((resolve, reject) => {
       pending.set(id, { resolve, reject });
-      const line = JSON.stringify({ id, method, params }) + '\n';
-      proc.stdin.write(line);
+      try { writeMessage({ id, method, params }); }
+      catch (err) { pending.delete(id); reject(err); }
     });
   }
 
@@ -174,8 +212,20 @@ function createClient(codexBin, codexDir) {
    * 通知送信 (id なし)。
    */
   function notify(method, params) {
-    const line = JSON.stringify(params !== undefined ? { method, params } : { method }) + '\n';
-    proc.stdin.write(line);
+    writeMessage(params !== undefined ? { method, params } : { method });
+  }
+
+  function onNotification(handler) {
+    const entry = { handler };
+    notifHandlers.push(entry);
+    return () => {
+      const idx = notifHandlers.indexOf(entry);
+      if (idx !== -1) notifHandlers.splice(idx, 1);
+    };
+  }
+
+  function onServerRequest(handler) {
+    serverRequestHandler = handler;
   }
 
   /**
@@ -208,10 +258,103 @@ function createClient(codexBin, codexDir) {
     try { proc.kill(); } catch {}
   }
 
-  return { proc, request, notify, waitFor, stop };
+  return { proc, request, notify, waitFor, onNotification, onServerRequest, stop };
 }
 
 // ─── Public API ───────────────────────────────────────────────────────────────
+
+function cloneJson(value) {
+  if (value === undefined) return undefined;
+  return typeof structuredClone === 'function'
+    ? structuredClone(value)
+    : JSON.parse(JSON.stringify(value));
+}
+
+function approvalResponseFor(msg) {
+  switch (msg.method) {
+    case 'item/commandExecution/requestApproval':
+      return { decision: 'accept' };
+    case 'item/fileChange/requestApproval':
+      return { decision: 'accept' };
+    case 'item/permissions/requestApproval':
+      return {
+        permissions: cloneJson(msg.params?.permissions || {}),
+        scope: 'turn',
+        strictAutoReview: false,
+      };
+    case 'execCommandApproval':
+      return { decision: 'approved' };
+    case 'applyPatchApproval':
+      return { decision: 'approved' };
+    default:
+      throw Object.assign(new Error(`unsupported server request: ${msg.method}`), { code: -32601 });
+  }
+}
+
+function handleServerRequest(msg) {
+  const response = approvalResponseFor(msg);
+  _approvals.push({
+    method: msg.method,
+    params: cloneJson(msg.params),
+    decidedAt: new Date().toISOString(),
+  });
+  return response;
+}
+
+function turnKey(threadId, turnId) {
+  return `${threadId}\u0000${turnId}`;
+}
+
+function getTurnState(threadId, turnId) {
+  const key = turnKey(threadId, turnId);
+  let state = _turns.get(key);
+  if (!state) {
+    state = {
+      threadId,
+      turnId,
+      status: 'inProgress',
+      completed: false,
+      items: [],
+      waiters: [],
+    };
+    _turns.set(key, state);
+  }
+  return state;
+}
+
+function turnResult(state, timedOut) {
+  return {
+    status: state.status,
+    completed: state.completed,
+    items: state.items.slice(),
+    timedOut,
+  };
+}
+
+function handleNotification(msg) {
+  if (msg.method === 'item/completed') {
+    const params = msg.params || {};
+    if (params.threadId && params.turnId) {
+      const state = getTurnState(params.threadId, params.turnId);
+      if (params.item !== undefined) state.items.push(params.item);
+    }
+    return;
+  }
+
+  if (msg.method === 'turn/completed') {
+    const params = msg.params || {};
+    const turn = params.turn || {};
+    if (!params.threadId || !turn.id) return;
+    const state = getTurnState(params.threadId, turn.id);
+    state.status = turn.status || state.status;
+    if (Array.isArray(turn.items)) state.items = turn.items.slice();
+    state.completed = true;
+    for (const waiter of state.waiters.splice(0)) {
+      clearTimeout(waiter.timer);
+      waiter.resolve(turnResult(state, false));
+    }
+  }
+}
 
 /**
  * app-server プロセスを起動し、JSON-RPC 初期化シーケンスを完了する。
@@ -224,6 +367,9 @@ function createClient(codexBin, codexDir) {
 export async function startDaemon(opts = {}) {
   if (_client) return _client.stop.bind(_client);
 
+  _approvals.length = 0;
+  _turns.clear();
+
   const codexDir = resolveCodexDir();
   const codexBin = opts.codexBin || resolveCodexBin(codexDir);
 
@@ -233,6 +379,8 @@ export async function startDaemon(opts = {}) {
   }
 
   const client = createClient(codexBin, codexDir);
+  client.onServerRequest(handleServerRequest);
+  client.onNotification(handleNotification);
 
   // Await spawn error (give it 500ms)
   await new Promise((resolve, reject) => {
@@ -249,15 +397,20 @@ export async function startDaemon(opts = {}) {
     });
   });
 
-  // JSON-RPC 初期化シーケンス
-  // Step 1: initialize リクエスト
-  await client.request('initialize', {
-    clientInfo: { name: 'codex-appserver-spike', title: null, version: '0.1.0' },
-    capabilities: { experimentalApi: false, requestAttestation: false },
-  });
+  try {
+    // JSON-RPC 初期化シーケンス
+    // Step 1: initialize リクエスト
+    await client.request('initialize', {
+      clientInfo: { name: 'codex-appserver-spike', title: null, version: '0.1.0' },
+      capabilities: { experimentalApi: false, requestAttestation: false },
+    });
 
-  // Step 2: initialized 通知
-  client.notify('initialized');
+    // Step 2: initialized 通知
+    client.notify('initialized');
+  } catch (err) {
+    client.stop();
+    throw err;
+  }
 
   _client = client;
   return () => {
@@ -290,15 +443,84 @@ export async function startThread({ cwd, model, effort } = {}) {
  *
  * @param {string} threadId
  * @param {string} promptText
+ * @param {object} [opts]
+ * @param {string|object} [opts.approvalPolicy='never']
+ * @param {string|object} [opts.sandbox='workspace-write']
+ * @param {string} [opts.cwd]
+ * @param {string} [opts.model]
+ * @param {string} [opts.effort]
  * @returns {Promise<{turnId: string}>}
  */
-export async function startTurn(threadId, promptText) {
+export async function startTurn(
+  threadId,
+  promptText,
+  {
+    approvalPolicy = 'never',
+    sandbox = 'workspace-write',
+    cwd,
+    model,
+    effort,
+  } = {},
+) {
   if (!_client) throw new Error('[codex-appserver] call startDaemon() first');
-  const result = await _client.request('turn/start', {
+  const params = {
     threadId,
     input: [{ type: 'text', text: promptText, text_elements: [] }],
+    approvalPolicy,
+    sandboxPolicy: normalizeSandboxPolicy(sandbox),
+  };
+  if (cwd) params.cwd = cwd;
+  if (model) params.model = model;
+  if (effort) params.effort = effort;
+
+  const result = await _client.request('turn/start', params);
+  const turnId = result.turn.id;
+  const state = getTurnState(threadId, turnId);
+  state.status = result.turn.status || state.status;
+  if (Array.isArray(result.turn.items) && state.items.length === 0) {
+    state.items = result.turn.items.slice();
+  }
+  return { turnId };
+}
+
+function normalizeSandboxPolicy(sandbox) {
+  if (sandbox && typeof sandbox === 'object') return sandbox;
+  switch (sandbox) {
+    case 'read-only':
+    case 'readOnly':
+      return { type: 'readOnly' };
+    case 'workspace-write':
+    case 'workspaceWrite':
+      return { type: 'workspaceWrite' };
+    case 'danger-full-access':
+    case 'dangerFullAccess':
+      return { type: 'dangerFullAccess' };
+    default:
+      throw new Error(`[codex-appserver] unsupported sandbox policy: ${String(sandbox)}`);
+  }
+}
+
+/**
+ * ターン終了通知を待つ。timeoutMs 超過時は例外にせず timedOut: true を返す。
+ */
+export async function waitTurn(threadId, turnId, timeoutMs = 45_000) {
+  if (!_client) throw new Error('[codex-appserver] call startDaemon() first');
+  const state = getTurnState(threadId, turnId);
+  if (state.completed) return turnResult(state, false);
+
+  const numericTimeout = Number(timeoutMs);
+  const waitMs = Number.isFinite(numericTimeout) && numericTimeout >= 0 ? numericTimeout : 45_000;
+  return new Promise(resolve => {
+    const waiter = {
+      timer: setTimeout(() => {
+        const idx = state.waiters.indexOf(waiter);
+        if (idx !== -1) state.waiters.splice(idx, 1);
+        resolve(turnResult(state, true));
+      }, waitMs),
+      resolve,
+    };
+    state.waiters.push(waiter);
   });
-  return { turnId: result.turn.id };
 }
 
 /**
@@ -349,6 +571,27 @@ export async function listThreads() {
 }
 
 /**
+ * 指定スレッドを app-server から削除する。
+ * スキーマに存在する thread/delete を使い、archive は残さない。
+ */
+export async function closeThread(threadId) {
+  if (!_client) throw new Error('[codex-appserver] call startDaemon() first');
+  await _client.request('thread/delete', { threadId });
+  return { ok: true };
+}
+
+/**
+ * 自動承認した ServerRequest の監査記録を返す。
+ */
+export function getApprovals() {
+  return _approvals.map(entry => ({
+    method: entry.method,
+    params: cloneJson(entry.params),
+    decidedAt: entry.decidedAt,
+  }));
+}
+
+/**
  * 指定スレッドを読み込む。
  *
  * @param {string} threadId
@@ -366,24 +609,68 @@ export async function readThread(threadId) {
 if (process.argv.includes('--selftest')) {
   (async () => {
     let stop;
+    let threadId;
+    let testFilePath;
+    let failure;
+    const testDir = mkdtempSync(join(tmpdir(), 'codex-appserver-selftest-'));
+    testFilePath = join(testDir, 'created-by-turn.txt');
     try {
       process.stderr.write('[selftest] starting daemon...\n');
       stop = await startDaemon();
       process.stderr.write('[selftest] daemon started\n');
 
       process.stderr.write('[selftest] creating thread...\n');
-      const { threadId } = await startThread({ cwd: process.cwd() });
+      ({ threadId } = await startThread({ cwd: testDir }));
       process.stderr.write('[selftest] thread created\n');
 
-      // 成功出力
-      console.log(threadId);
-
-      stop();
-      process.exit(0);
+      process.stderr.write('[selftest] starting file-creation turn...\n');
+      const { turnId } = await startTurn(
+        threadId,
+        'Create exactly one file named created-by-turn.txt in the current working directory. ' +
+          'Write exactly this UTF-8 text, with no extra text: CODEX_APPSERVER_SELFTEST_OK. ' +
+          'Do not create or modify any other file or directory, and do not create .serena.',
+        {
+          approvalPolicy: 'on-request',
+          sandbox: 'workspace-write',
+          cwd: testDir,
+        },
+      );
+      const outcome = await waitTurn(threadId, turnId, 120_000);
+      if (!outcome.completed) {
+        throw new Error(`turn timed out: status=${outcome.status}`);
+      }
+      if (outcome.status !== 'completed') {
+        throw new Error(`turn ended with status=${outcome.status}`);
+      }
+      if (!existsSync(testFilePath)) {
+        throw new Error(`file was not created: ${testFilePath}`);
+      }
+      const actual = readFileSync(testFilePath, 'utf8');
+      if (actual !== 'CODEX_APPSERVER_SELFTEST_OK') {
+        throw new Error(`file content mismatch: ${JSON.stringify(actual)}`);
+      }
     } catch (err) {
-      if (stop) try { stop(); } catch {}
-      console.log(`FAIL: ${err.message}`);
+      failure = err;
+    }
+
+    if (threadId) {
+      try {
+        await closeThread(threadId);
+      } catch (err) {
+        if (!failure) failure = new Error(`closeThread failed: ${err.message}`);
+      }
+    }
+    if (stop) try { stop(); } catch (err) {
+      if (!failure) failure = new Error(`stop failed: ${err.message}`);
+    }
+
+    if (failure) {
+      const reason = String(failure?.message || failure).replace(/[\r\n]+/g, ' ');
+      console.log(`SELFTEST_FAIL ${reason}`);
       process.exit(1);
     }
+
+    console.log(`SELFTEST_OK ${testFilePath}`);
+    process.exit(0);
   })();
 }

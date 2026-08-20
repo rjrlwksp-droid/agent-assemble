@@ -2,6 +2,16 @@
 // aa-mcp.mjs — Agent Assemble MCP server v0.4
 // Protocol: newline-delimited JSON-RPC 2.0 over stdio. Zero external deps in core.
 // Adapters (agy.mjs, codex.mjs, claude.mjs) may use node-pty (soft, dynamic import).
+//
+// Assumptions: adapters/codex-appserver.mjs interface:
+//   startDaemon(opts) -> stopFn
+//   startThread({cwd, model, effort}) -> {threadId}
+//   startTurn(threadId, promptText, opts?) -> {turnId}
+//   waitTurn(threadId, turnId, timeoutMs) -> {status, completed, items, timedOut}
+//   steerTurn(threadId, turnId, messageText) -> {ok, reason?}
+//   interruptTurn(threadId, turnId) -> {ok}
+//   listThreads() -> [{threadId, ...}]
+//   closeThread(threadId) -> {ok}
 
 import {
   existsSync,
@@ -676,12 +686,208 @@ function startBackgroundTask(args) {
   return { task_id: taskId, agent: args.agent, status: 'RUNNING' };
 }
 
+// ─── Codex App-Server Adapter Dynamic Loader ──────────────────────────────────
+async function loadCodexAppServerAdapter() {
+  try {
+    const mod = await import('./adapters/codex-appserver.mjs');
+    return { ok: true, adapter: mod };
+  } catch (e) {
+    return { ok: false, error: `Failed to load codex-appserver adapter: ${e.message}` };
+  }
+}
+
+function getStartTierVendor(task) {
+  if (task.vendor) return normalizeVendor(task.vendor);
+  const def = CONFIG?.agents?.[task.agent];
+  if (!def) return null;
+  const tierIdx = Number(task.tier ?? 0);
+  const startEntry = (def.chain || [])[tierIdx];
+  return startEntry ? normalizeVendor(startEntry.vendor) : null;
+}
+
+async function startSteerableTask(task) {
+  const { ok, adapter, error } = await loadCodexAppServerAdapter();
+  if (!ok) throw new Error(error);
+  if (typeof adapter.startThread !== 'function' || typeof adapter.startTurn !== 'function') {
+    throw new Error('Adapter missing startThread or startTurn export');
+  }
+
+  const def = CONFIG.agents[task.agent];
+  const tierIdx = Number(task.tier ?? 0);
+  const startEntry = (def.chain || [])[tierIdx] || {};
+
+  const threadRes = await adapter.startThread({
+    cwd: task.cwd,
+    model: task.model || startEntry.model,
+    effort: task.effort || startEntry.effort,
+  });
+  const threadId = threadRes?.threadId || threadRes?.thread_id;
+  if (!threadId) throw new Error('startThread failed to return threadId');
+
+  const turnRes = await adapter.startTurn(threadId, task.task);
+  const turnId = turnRes?.turnId || turnRes?.turn_id;
+  if (!turnId) throw new Error('startTurn failed to return turnId');
+
+  const taskId = `${newTaskId()}_${process.pid}`;
+  updateTaskState(taskId, {
+    status: 'RUNNING',
+    cwd: task.cwd,
+    agent: task.agent,
+    created_ts: new Date().toISOString(),
+    attempts: 0,
+    chain_attempts: [],
+    dispatch_args: task,
+    steerable: true,
+    thread_id: threadId,
+    turn_id: turnId,
+  });
+
+  let child;
+  try {
+    child = spawn(process.execPath, [fileURLToPath(import.meta.url), '--aa-background', taskId], {
+      cwd: HERE,
+      env: process.env,
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+    });
+    child.unref();
+  } catch (e) {
+    const result = { error: `Failed to start background process: ${e.message}` };
+    updateTaskState(taskId, { status: 'FAILED', ended_ts: new Date().toISOString(), result });
+    throw e;
+  }
+
+  if (!child.pid) {
+    const result = { error: 'Failed to start background process: no pid returned' };
+    updateTaskState(taskId, { status: 'FAILED', ended_ts: new Date().toISOString(), result });
+    throw new Error(result.error);
+  }
+  updateTaskState(taskId, { pid: child.pid });
+
+  return {
+    task_id: taskId,
+    agent: task.agent,
+    status: 'RUNNING',
+    steerable: true,
+    thread_id: threadId,
+    turn_id: turnId,
+  };
+}
+
+async function steerTask(args) {
+  const { task_id: taskId, message } = args || {};
+  if (!taskId || !message) {
+    return { ok: false, reason: 'Missing required task_id or message' };
+  }
+  const state = loadState();
+  const task = state.tasks?.[taskId];
+  if (!task) {
+    return { ok: false, reason: `Unknown task_id: ${taskId}` };
+  }
+  if (!task.steerable || !task.thread_id || !task.turn_id) {
+    return { ok: false, reason: 'not steerable' };
+  }
+
+  const { ok, adapter, error } = await loadCodexAppServerAdapter();
+  if (!ok) {
+    return { ok: false, reason: error };
+  }
+  if (typeof adapter.steerTurn !== 'function') {
+    return { ok: false, reason: 'Adapter does not export steerTurn' };
+  }
+
+  try {
+    const res = await adapter.steerTurn(task.thread_id, task.turn_id, message);
+    if (res && res.ok) {
+      return { ok: true };
+    }
+    return { ok: false, reason: res?.reason || 'steerTurn failed' };
+  } catch (e) {
+    return { ok: false, reason: e.message };
+  }
+}
+
+async function interruptTask(args) {
+  const { task_id: taskId } = args || {};
+  if (!taskId) {
+    return { ok: false, reason: 'Missing required task_id' };
+  }
+  const state = loadState();
+  const task = state.tasks?.[taskId];
+  if (!task) {
+    return { ok: false, reason: `Unknown task_id: ${taskId}` };
+  }
+  if (!task.steerable || !task.thread_id || !task.turn_id) {
+    return { ok: false, reason: 'not steerable' };
+  }
+
+  const { ok, adapter, error } = await loadCodexAppServerAdapter();
+  if (!ok) {
+    return { ok: false, reason: error };
+  }
+  if (typeof adapter.interruptTurn !== 'function') {
+    return { ok: false, reason: 'Adapter does not export interruptTurn' };
+  }
+
+  try {
+    const res = await adapter.interruptTurn(task.thread_id, task.turn_id);
+    updateTaskState(taskId, {
+      status: 'INTERRUPTED',
+      ended_ts: new Date().toISOString(),
+    });
+    return { ok: res?.ok !== false };
+  } catch (e) {
+    return { ok: false, reason: e.message };
+  }
+}
+
+async function listThreadsTask() {
+  const { ok, adapter, error } = await loadCodexAppServerAdapter();
+  if (!ok) {
+    return { error };
+  }
+  if (typeof adapter.listThreads !== 'function') {
+    return { error: 'Adapter does not export listThreads' };
+  }
+
+  try {
+    const threads = await adapter.listThreads();
+    return threads;
+  } catch (e) {
+    return { error: e.message };
+  }
+}
+
 async function dispatchTasks(args) {
   const many = Array.isArray(args) ? args : args?.tasks;
   const tasks = Array.isArray(many) ? many : [args];
   if (Array.isArray(many)) validateManyTasks(tasks);
   for (const task of tasks) validateDispatchTaskArgs(task);
-  const dispatched = tasks.map(startBackgroundTask);
+
+  const dispatched = [];
+  for (const task of tasks) {
+    const wantSteerable = Boolean(task.steerable ?? args?.steerable);
+    const startVendor = getStartTierVendor(task);
+
+    if (wantSteerable) {
+      if (startVendor !== 'codex') {
+        const bg = startBackgroundTask(task);
+        dispatched.push({
+          ...bg,
+          steerable: false,
+          reason: `Vendor '${startVendor}' does not support steerable dispatch (codex app-server required).`,
+        });
+      } else {
+        const steerableItem = await startSteerableTask(task);
+        dispatched.push(steerableItem);
+      }
+    } else {
+      const bg = startBackgroundTask(task);
+      dispatched.push(bg);
+    }
+  }
+
   const response = { task_ids: dispatched.map(item => item.task_id) };
   if (dispatched.length === 1) Object.assign(response, dispatched[0]);
   else response.tasks = dispatched;
@@ -797,7 +1003,44 @@ function killTask(args = {}) {
 async function runBackgroundTask(taskId) {
   const task = loadState().tasks?.[taskId];
   if (!task) throw new Error(`Unknown background task_id: ${taskId}`);
-  if (task.status === 'KILLED') return;
+  if (task.status === 'KILLED' || task.status === 'INTERRUPTED') return;
+
+  if (task.steerable && task.thread_id && task.turn_id) {
+    const { ok, adapter, error } = await loadCodexAppServerAdapter();
+    if (!ok) {
+      updateTaskState(taskId, current => (current.status === 'KILLED' || current.status === 'INTERRUPTED')
+        ? current
+        : { ...current, status: 'FAILED', ended_ts: new Date().toISOString(), result: { error } });
+      return;
+    }
+    if (typeof adapter.waitTurn !== 'function') {
+      updateTaskState(taskId, current => (current.status === 'KILLED' || current.status === 'INTERRUPTED')
+        ? current
+        : { ...current, status: 'FAILED', ended_ts: new Date().toISOString(), result: { error: 'Adapter missing waitTurn export' } });
+      return;
+    }
+    const cfgTimeouts = CONFIG?.timeouts || {};
+    const wallMs = Number(cfgTimeouts.hard_ms || MAX_WALL_MS);
+    let waitRes;
+    try {
+      waitRes = await adapter.waitTurn(task.thread_id, task.turn_id, wallMs);
+    } catch (e) {
+      waitRes = { error: e.message };
+    }
+
+    updateTaskState(taskId, current => {
+      if (current.status === 'KILLED' || current.status === 'INTERRUPTED') return current;
+      const status = waitRes.completed ? 'SUCCESS' : (waitRes.timedOut ? 'TIMEOUT' : 'FAILED');
+      return {
+        ...current,
+        status: waitRes.error ? 'FAILED' : status,
+        ended_ts: new Date().toISOString(),
+        result: waitRes,
+      };
+    });
+    return;
+  }
+
   let result;
   try {
     result = await delegateTask({ ...task.dispatch_args, __task_id: taskId });
@@ -805,7 +1048,7 @@ async function runBackgroundTask(taskId) {
     result = { error: e.message };
   }
   if (result?.error) {
-    updateTaskState(taskId, current => current.status === 'KILLED'
+    updateTaskState(taskId, current => (current.status === 'KILLED' || current.status === 'INTERRUPTED')
       ? current
       : { ...current, status: 'FAILED', ended_ts: new Date().toISOString(), result });
   }
@@ -1029,30 +1272,32 @@ const TOOLS = [
   },
   {
     name: 'aa_dispatch',
-    description: 'Start one coding task, or up to four tasks using distinct agents, in detached background processes. Returns task IDs immediately without waiting for completion.',
+    description: 'Start one coding task, or up to four tasks using distinct agents, in detached background processes. Returns task IDs immediately without waiting for completion. Supports optional steerable:true for codex app-server tasks.',
     inputSchema: {
       type: 'object',
       properties: {
-        agent:  { type: 'string', description: 'Agent ID from config (single-task form).' },
-        task:   { type: 'string', description: 'Precise task for the agent (single-task form).' },
-        cwd:    { type: 'string', description: 'Absolute path to the git repository (single-task form).' },
-        tier:   { type: 'integer', description: 'Optional chain start index (single-task form).' },
-        vendor: { type: 'string', description: 'Optional start-tier vendor override (single-task form).' },
-        model:  { type: 'string', description: 'Optional start-tier model override (single-task form).' },
-        effort: { type: 'string', description: 'Optional start-tier effort override (single-task form).' },
+        agent:     { type: 'string', description: 'Agent ID from config (single-task form).' },
+        task:      { type: 'string', description: 'Precise task for the agent (single-task form).' },
+        cwd:       { type: 'string', description: 'Absolute path to the git repository (single-task form).' },
+        tier:      { type: 'integer', description: 'Optional chain start index (single-task form).' },
+        vendor:    { type: 'string', description: 'Optional start-tier vendor override (single-task form).' },
+        model:     { type: 'string', description: 'Optional start-tier model override (single-task form).' },
+        effort:    { type: 'string', description: 'Optional start-tier effort override (single-task form).' },
+        steerable: { type: 'boolean', description: 'Optional flag to launch via codex app-server steerable path (single-task form).' },
         tasks: {
           type: 'array', minItems: 1, maxItems: 4,
           description: 'Array form: one to four task objects, each using a distinct agent.',
           items: {
             type: 'object',
             properties: {
-              agent:  { type: 'string' },
-              task:   { type: 'string' },
-              cwd:    { type: 'string' },
-              tier:   { type: 'integer' },
-              vendor: { type: 'string' },
-              model:  { type: 'string' },
-              effort: { type: 'string' },
+              agent:     { type: 'string' },
+              task:      { type: 'string' },
+              cwd:       { type: 'string' },
+              tier:      { type: 'integer' },
+              vendor:    { type: 'string' },
+              model:     { type: 'string' },
+              effort:    { type: 'string' },
+              steerable: { type: 'boolean' },
             },
             required: ['agent', 'task', 'cwd'],
           },
@@ -1124,6 +1369,37 @@ const TOOLS = [
       },
     },
   },
+  {
+    name: 'aa_steer',
+    description: 'Steer an active steerable codex app-server task by sending a message.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        task_id: { type: 'string', description: 'Task ID of the steerable task.' },
+        message: { type: 'string', description: 'Steering instruction or message text.' },
+      },
+      required: ['task_id', 'message'],
+    },
+  },
+  {
+    name: 'aa_interrupt',
+    description: 'Interrupt an active steerable codex app-server task and mark status as INTERRUPTED.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        task_id: { type: 'string', description: 'Task ID of the steerable task.' },
+      },
+      required: ['task_id'],
+    },
+  },
+  {
+    name: 'aa_threads',
+    description: 'List active codex app-server threads.',
+    inputSchema: {
+      type: 'object',
+      properties: {},
+    },
+  },
 ];
 
 // ─── MCP STDIO server ─────────────────────────────────────────────────────────
@@ -1159,6 +1435,9 @@ async function handle(msg) {
       else if (name === 'aa_kill')     result = killTask(args);
       else if (name === 'aa_review')   result = await reviewTask(args);
       else if (name === 'aa_quota')    result = getQuotaStatus(args);
+      else if (name === 'aa_steer')    result = await steerTask(args);
+      else if (name === 'aa_interrupt') result = await interruptTask(args);
+      else if (name === 'aa_threads')  result = await listThreadsTask(args);
       else { replyErr(id, -32601, `unknown tool: ${name}`); return; }
       reply(id, { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] });
     } catch (e) {
