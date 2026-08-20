@@ -1,54 +1,73 @@
 {
   "$comment": "PM이 난이도를 판정하면 이 표가 슬롯·모델·effort를 결정한다. 산문이 아니라 데이터다 — 재측정하면 이 파일만 바꾼다. aa_delegate 인자를 이 표에 대조해 검증할 수 있다.",
-
   "measured_at": "2026-08-20",
   "status": "잠정",
   "status_reason": "표본이 작다(sol/high n=2, 나머지 n=1). Pass@3 재측정 전까지 확정하지 않는다.",
   "bench": "docs/2026-08-20-sol-effort-bench.md — 정규식 엔진, 오라클=네이티브 RegExp, 시드 고정",
   "stale_after_days": 30,
-
   "aliases": {
     "$comment": "@로 시작하는 model 값은 디스패치 전에 resolve-models.mjs 가 `agy models` 실측 목록으로 해석한다. 모델이 올라가도 이 파일을 고칠 필요가 없다.",
-    "@gemini-flash-latest-high": { "vendor": "antigravity", "family": "gemini", "variant": "flash", "level": "high" },
-    "@claude-latest-thinking": { "vendor": "antigravity", "family": "claude", "variant": "sonnet", "level": "thinking" }
+    "@gemini-flash-latest-high": {
+      "vendor": "antigravity",
+      "family": "gemini",
+      "variant": "flash",
+      "level": "high"
+    },
+    "@claude-latest-thinking": {
+      "vendor": "antigravity",
+      "family": "claude",
+      "variant": "sonnet",
+      "level": "thinking"
+    }
   },
-
   "tiers": {
     "T1": {
       "name": "최상",
       "when": "자원 한계·최악의 경우 입력 방어·성능 특성이 명세에 있음",
-      "agent": "coder-cx", "vendor": "codex", "model": "gpt-5.6-sol", "effort": "high",
+      "agent": "coder-cx",
+      "vendor": "codex",
+      "model": "gpt-5.6-sol",
+      "effort": "high",
       "evidence": "적대적 패턴 3건 전부 3ms. 단 n=2 중 1회만 전차원 PASS — 재시도 1회를 기본으로 둔다.",
       "retry": 1
     },
     "T2": {
       "name": "상",
       "when": "알고리즘·크로스파일 리팩터·미묘한 순서/타이브레이크 규칙",
-      "agent": "coder-cx", "vendor": "codex", "model": "gpt-5.6-luna", "effort": "max",
+      "agent": "coder-cx",
+      "vendor": "codex",
+      "model": "gpt-5.6-luna",
+      "effort": "max",
       "evidence": "미측정. 사용자 판단(2026-08-20): 루나가 기존 대비 80% 저렴해 가성비 최상. 다음 벤치 1순위 대상.",
       "confidence": "낮음"
     },
     "T3": {
       "name": "중상",
       "when": "일반 구현 중 정확도 우선",
-      "agent": "coder-gem", "vendor": "antigravity", "model": "@gemini-flash-latest-high",
+      "agent": "coder-gem",
+      "vendor": "antigravity",
+      "model": "@gemini-flash-latest-high",
       "evidence": "Gemini 3.7 Flash High: 전차원 PASS, 176s — sol/high(326s)의 절반. sol이 2/3회 틀린 `[]]` 코너를 3.6·3.7 모두 정답."
     },
     "T4": {
       "name": "중",
       "when": "일반 구현·버그픽스·조사",
-      "agent": "coder-cla", "vendor": "antigravity", "model": "@claude-latest-thinking",
+      "agent": "coder-cla",
+      "vendor": "antigravity",
+      "model": "@claude-latest-thinking",
       "evidence": "2026-07-27 R1~R3에서 Gemini와 동률. 적대적 패턴 방어 1~4ms로 최상.",
       "caution": "AG-Claude 풀이 가장 먼저 마른다 — 2026-08-19 QUOTA_EXHAUSTED(리셋 13m50s) 실측. 폴백을 두텁게."
     },
     "T5": {
       "name": "하",
       "when": "기계적 변경·rename·설정·문서",
-      "agent": "coder-cx", "vendor": "codex", "model": "gpt-5.6-terra", "effort": "medium",
+      "agent": "coder-cx",
+      "vendor": "codex",
+      "model": "gpt-5.6-terra",
+      "effort": "medium",
       "evidence": "2026-07-27 실측: terra/medium 랜덤 98.18% (high는 99.96%). 기계적 변경에는 충분."
     }
   },
-
   "banned": {
     "effort_ultra_codex": {
       "banned": true,
@@ -57,31 +76,56 @@
       "supersedes": "2026-07-15의 'GPT Plus 요금제라 ultra 곤란' — 그 근거는 소멸했고 이제 실측 근거로 대체됨"
     },
     "effort_max_codex": {
-      "banned": false,
-      "caution": "2026-08-20 실측: max 가 high 대비 토큰 61%·시간 70% 더 쓰고 점수는 하락(함정 19/20). 상향해야 할 근거가 나오기 전까지 T1 은 high 로 둔다."
+      "banned": true,
+      "reason": "2026-08-20 2차 실측(팬아웃 유도 과제, 독립 모듈 6개, 동일 프롬프트): sol/max 가 토큰 779,136 을 써서 sol/high 의 299,562 대비 2.6배. 산출물 증가분은 report.md 3,665B -> 5,216B 에 그침.",
+      "mechanism": "max 는 멀티에이전트 도구에 손을 뻗지만 잘못 쓴다. collab_tool_call 'wait' 를 2회 호출했는데 두 번 다 receiver_thread_ids=[] / agents_states={} — 에이전트를 하나도 spawn 하지 않은 상태로 빈 집합을 기다렸다. high 와 proactive 는 collab_tool_call 0회.",
+      "corroboration": "2026-08-20 1차 벤치와 독립적으로 같은 방향: max 가 high 대비 토큰 61%·시간 70% 더 쓰고 함정 19/20 으로 하락.",
+      "measured_at": "2026-08-20",
+      "raw": "C:/Users/허동호/AppData/Local/Temp/solfan/{high,max,proactive}.jsonl"
     },
     "claude_ultracode": {
       "banned": true,
       "reason": "ultracode 는 Claude 서브에이전트(Workflow)를 띄워 AA 코더 슬롯을 통째로 우회한다. 2026-08-19 실제 위반 1회. 사용자 토글이므로 끄면 되지만 켜져 있어도 PM은 무시한다."
+    },
+    "multi_agent_fanout_codex": {
+      "banned": false,
+      "status": "무효과 — 켜도 팬아웃이 일어나지 않는다",
+      "finding": "spawn_agent/send_message/wait_agent/list_agents 4종은 --enable 없이 이미 노출된다. --enable multi_agent_v2 는 interrupt_agent 하나를 추가할 뿐이다.",
+      "why_no_fanout": "MultiAgentMode 기본값이 explicitRequestOnly 로 보인다(app-server 스키마). --enable multi_agent_v2 + -c multi_agent_mode=\"proactive\" 로 sol/high 를 돌려도 spawn_agent 0회.",
+      "measured_at": "2026-08-20",
+      "note": "CLAUDE.md:68 의 '자체 서브에이전트 30개 이하' 는 근거 없는 수치다. 실제 제어 키는 max_concurrent_threads_per_session / max_depth."
     }
   },
-
   "pools": {
     "$comment": "슬롯 1개 = 쿼터 풀 1개가 원칙이나, 사용자 판단으로 ChatGPT 풀 이중 사용을 허용한다(루나 80% 할인). 충돌은 차단하지 않고 경고 후 원장에 기록한다.",
-    "chatgpt": { "agents": ["coder-cx"], "observed_exhaustion": "없음 (2026-08-19~20)" },
-    "ag-gemini": { "agents": ["coder-gem"], "observed_exhaustion": "없음" },
-    "ag-claude": { "agents": ["coder-cla"], "observed_exhaustion": "2026-08-19 QUOTA_EXHAUSTED, 리셋 13m50s" }
+    "chatgpt": {
+      "agents": [
+        "coder-cx"
+      ],
+      "observed_exhaustion": "없음 (2026-08-19~20)"
+    },
+    "ag-gemini": {
+      "agents": [
+        "coder-gem"
+      ],
+      "observed_exhaustion": "없음"
+    },
+    "ag-claude": {
+      "agents": [
+        "coder-cla"
+      ],
+      "observed_exhaustion": "2026-08-19 QUOTA_EXHAUSTED, 리셋 13m50s"
+    }
   },
-
   "escalation_triggers": [
     "성능·자원 한계가 명세에 있다",
     "'동률이면 사전순' 같은 미묘한 순서 규칙이 있다",
     "최악의 경우 입력을 방어해야 한다"
   ],
-
   "open_questions": [
     "T2(luna/max)가 미측정이다. 다음 벤치 1순위.",
     "Gemini 3.7 이 sol/high 보다 빠르고 정확했다(n=1). 사실이면 T1·T3 순서를 바꿔야 한다 — Pass@3 로 확인 필요.",
-    "sol/high 가 같은 과제·같은 설정에서 2회 중 1회만 통과했다. 재시도 1회로 덮을 문제인지, 모델 선택을 바꿀 문제인지 미결."
+    "sol/high 가 같은 과제·같은 설정에서 2회 중 1회만 통과했다. 재시도 1회로 덮을 문제인지, 모델 선택을 바꿀 문제인지 미결.",
+    "코더가 커밋하지 않는 문제(N13)를 codex 의 SubagentStop/Stop 훅으로 강제할 수 있는지. 2026-08-20 실측에서 sol high/max/proactive 3/3 모두 커밋 없음."
   ]
 }
