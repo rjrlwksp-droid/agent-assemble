@@ -594,6 +594,18 @@ async function delegateTask(args) {
   return result;
 }
 
+// aa_dispatch 는 비블로킹이라 같은 에이전트를 겹쳐 띄워도 PM 턴이 묶이지 않는다.
+// task_id 가 TASK_SEQ + pid 로 유일하므로 worktree 도 충돌하지 않는다(500회 실측).
+// 반면 aa_delegate_many 는 블로킹이라 같은 쿼터 풀을 이중 소모하며 대기하므로 중복을 계속 금지한다.
+export function validateDispatchBatch(tasks) {
+  if (!Array.isArray(tasks) || tasks.length === 0) {
+    throw new Error('tasks must be a non-empty array');
+  }
+  if (tasks.length > 4) {
+    throw new Error('tasks may contain at most 4 items');
+  }
+}
+
 export function validateManyTasks(tasks) {
   if (!Array.isArray(tasks) || tasks.length === 0) {
     throw new Error('tasks must be a non-empty array');
@@ -862,7 +874,7 @@ async function listThreadsTask() {
 async function dispatchTasks(args) {
   const many = Array.isArray(args) ? args : args?.tasks;
   const tasks = Array.isArray(many) ? many : [args];
-  if (Array.isArray(many)) validateManyTasks(tasks);
+  if (Array.isArray(many)) validateDispatchBatch(tasks);
   for (const task of tasks) validateDispatchTaskArgs(task);
 
   const dispatched = [];
