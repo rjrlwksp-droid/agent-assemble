@@ -1,3 +1,11 @@
+/**
+ * @file ledger.mjs
+ * @assumption
+ * 1. 기존 이벤트에 kind 필드가 없으면 fold 시 'incident'로 간주한다 (하위호환성 유지).
+ * 2. kind 축은 'incident' | 'success' | 'artifact' 3가지를 지원한다.
+ * 3. 기존 수치 필드(total, unconsumed, consumed, rejected, consumption_rate, alarm)는 incident만을 집계하며, by_kind에 종류별 카운트를 추가한다.
+ */
+
 import { mkdir, open, readFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -58,15 +66,42 @@ export async function fold() {
     const id = typeof event.id === 'string' ? event.id : '';
     if (!id) continue;
 
-    if (event.op === 'add') {
+    const kind = typeof event.kind === 'string'
+      ? event.kind
+      : (event.op === 'success' ? 'success' : event.op === 'artifact' ? 'artifact' : 'incident');
+
+    if (event.op === 'add' || kind === 'incident') {
+      if (event.op === 'add') {
+        if (incidents.has(id)) continue;
+        const { op: _op, ...firstAdd } = event;
+        incidents.set(id, {
+          kind: 'incident',
+          ...firstAdd,
+          occurrences: 1,
+          consumed_at: null,
+          consumed_by_rule: null,
+          status: 'unconsumed',
+        });
+        continue;
+      }
+    }
+
+    if (kind === 'success' || event.op === 'success') {
       if (incidents.has(id)) continue;
-      const { op: _op, ...firstAdd } = event;
+      const { op: _op, ...firstData } = event;
       incidents.set(id, {
-        ...firstAdd,
-        occurrences: 1,
-        consumed_at: null,
-        consumed_by_rule: null,
-        status: 'unconsumed',
+        kind: 'success',
+        ...firstData,
+      });
+      continue;
+    }
+
+    if (kind === 'artifact' || event.op === 'artifact') {
+      if (incidents.has(id)) continue;
+      const { op: _op, ...firstData } = event;
+      incidents.set(id, {
+        kind: 'artifact',
+        ...firstData,
       });
       continue;
     }
@@ -91,13 +126,30 @@ export async function fold() {
     }
   }
 
-  return { incidents, malformed, total: incidents.size };
+  let incidentCount = 0;
+  let successCount = 0;
+  let artifactCount = 0;
+
+  for (const item of incidents.values()) {
+    const k = item.kind || 'incident';
+    if (k === 'success') successCount += 1;
+    else if (k === 'artifact') artifactCount += 1;
+    else incidentCount += 1;
+  }
+
+  const by_kind = {
+    incident: incidentCount,
+    success: successCount,
+    artifact: artifactCount,
+  };
+
+  return { incidents, malformed, total: incidentCount, by_kind };
 }
 
 export async function promotable(snapshot) {
   const current = snapshot ?? await fold();
   return [...current.incidents.values()]
-    .filter((incident) => incident.occurrences >= 2 && incident.status === 'unconsumed')
+    .filter((incident) => (incident.kind || 'incident') === 'incident' && incident.occurrences >= 2 && incident.status === 'unconsumed')
     .sort((a, b) => b.occurrences - a.occurrences || a.id.localeCompare(b.id));
 }
 
@@ -110,16 +162,17 @@ function ageInDays(ts, now) {
 export async function status(now = Date.now()) {
   const snapshot = await fold();
   const states = [...snapshot.incidents.values()];
-  const unconsumedStates = states.filter((state) => state.status === 'unconsumed');
-  const consumed = states.filter((state) => state.status === 'consumed').length;
-  const rejected = states.filter((state) => state.status === 'rejected').length;
+  const incidentStates = states.filter((state) => (state.kind || 'incident') === 'incident');
+  const unconsumedStates = incidentStates.filter((state) => state.status === 'unconsumed');
+  const consumed = incidentStates.filter((state) => state.status === 'consumed').length;
+  const rejected = incidentStates.filter((state) => state.status === 'rejected').length;
   const promotableStates = await promotable(snapshot);
   const ages = unconsumedStates
     .map((state) => ageInDays(state.ts, now))
     .filter((age) => age !== null);
   const oldestUnconsumedDays = ages.length ? Math.max(...ages) : null;
   const cutoff = now - 30 * DAY_MS;
-  const recentConsumeCount = states.filter((state) => {
+  const recentConsumeCount = incidentStates.filter((state) => {
     if (!state.consumed_at) return false;
     const time = Date.parse(state.consumed_at);
     return Number.isFinite(time) && time >= cutoff;
@@ -138,7 +191,7 @@ export async function status(now = Date.now()) {
 
   const denominator = consumed + rejected + unconsumedStates.length;
   return {
-    total: snapshot.total,
+    total: snapshot.by_kind.incident,
     unconsumed: unconsumedStates.length,
     consumed,
     rejected,
@@ -148,7 +201,8 @@ export async function status(now = Date.now()) {
     consumption_rate: denominator === 0 ? 0 : consumed / denominator,
     alarm: reasons.length > 0,
     alarm_reasons: reasons,
-    incidents: states.sort((a, b) => a.id.localeCompare(b.id)),
+    by_kind: snapshot.by_kind,
+    incidents: incidentStates.sort((a, b) => a.id.localeCompare(b.id)),
   };
 }
 
@@ -161,7 +215,6 @@ export async function brief(now = Date.now()) {
   const unconsumedStates = report.incidents
     .filter((incident) => incident.status === 'unconsumed')
     .sort((a, b) => b.occurrences - a.occurrences || a.id.localeCompare(b.id));
-  if (unconsumedStates.length === 0) return '';
 
   const lines = [];
   if (report.alarm) lines.push(`사고 원장 알람: ${report.alarm_reasons.join('; ')}`);
@@ -172,6 +225,7 @@ export async function brief(now = Date.now()) {
     const candidate = oneLine(incident.rule_candidate);
     lines.push(`${marker}${oneLine(incident.id)} (${incident.occurrences}회) ${detail}${candidate ? ` | 규칙 후보: ${candidate}` : ''}`);
   }
+  lines.push(`성공: ${report.by_kind?.success ?? 0}건, 산출물: ${report.by_kind?.artifact ?? 0}건`);
   return `${lines.join('\n')}\n`;
 }
 

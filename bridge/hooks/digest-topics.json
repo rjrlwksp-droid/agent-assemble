@@ -1,0 +1,57 @@
+{
+  "topics": {
+    "harness": {
+      "patterns": [
+        "\\b(?:harness|test[-\\s]?harness|fixture|fixtures|golden[-\\s]?test|characterization[-\\s]?test)\\b"
+      ],
+      "paths": ["harness", "fixtures", "test-fixtures"]
+    },
+    "routing": {
+      "patterns": [
+        "(?:\\b(?:routing|router|dispatch(?:er|ing)?|delegate(?:d|s|ing)?|fallback)\\b|라우팅)"
+      ],
+      "paths": ["routing", "router", "dispatch", "delegate"]
+    },
+    "memory": {
+      "patterns": [
+        "\\b(?:memory(?:-bank)?|memories|recall|retriev(?:e|al)|context\\s+window)\\b",
+        "메모리"
+      ],
+      "paths": ["memory-bank", ".codex/memories", ".claude/memory"]
+    },
+    "worktree": {
+      "patterns": [
+        "(?:\\b(?:worktree|work\\s+tree|git\\s+worktree)\\b|워크트리)"
+      ],
+      "paths": ["worktree", "worktrees", ".git/worktrees"]
+    },
+    "hooks": {
+      "patterns": [
+        "(?:\\b(?:hook|hooks|stop\\s+hook|pretool|posttool)\\b|훅)"
+      ],
+      "paths": ["bridge/hooks", ".claude/hooks", "hooks"]
+    },
+    "skills": {
+      "patterns": [
+        "(?:\\b(?:skill|skills|skill\\.md|plugin)\\b|스킬)"
+      ],
+      "paths": ["SKILL.md", ".codex/skills", ".agents/skills"]
+    },
+    "manus": {
+      "patterns": ["\\bmanus\\b", "마누스"],
+      "paths": ["manus"]
+    },
+    "mcp": {
+      "patterns": [
+        "\\b(?:mcp|mcp__[\\w-]+|model\\s+context\\s+protocol|stdio)\\b"
+      ],
+      "paths": ["mcp__", "aa-mcp", "/mcp/"]
+    },
+    "benchmark": {
+      "patterns": [
+        "(?:\\b(?:benchmark|benchmarks|performance|latency|throughput|load\\s+test)\\b|벤치마크)"
+      ],
+      "paths": ["benchmark", "benchmarks"]
+    }
+  }
+}

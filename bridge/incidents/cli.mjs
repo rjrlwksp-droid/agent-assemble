@@ -1,8 +1,17 @@
 #!/usr/bin/env node
 
+/**
+ * @file cli.mjs
+ * @assumption
+ * 1. success 명령은 --id, --what, --evidence, --topic 4개 필수를 받는다.
+ * 2. artifact 명령은 --id, --path, --kind-of, --why, --topic 5개 필수를 받으며 --kind-of는 commit|tool|doc|config 중 하나이다.
+ * 3. 두 명령 모두 --topic을 필수 옵션으로 요구한다.
+ */
+
 import { appendEvent, brief, fold, isValidLanding, status } from './ledger.mjs';
 
-const COMMANDS = new Set(['add', 'recur', 'consume', 'reject', 'status', 'brief']);
+const COMMANDS = new Set(['add', 'recur', 'consume', 'reject', 'status', 'brief', 'success', 'artifact']);
+const VALID_KINDS_OF = new Set(['commit', 'tool', 'doc', 'config']);
 
 function parseOptions(args) {
   const options = {};
@@ -35,15 +44,20 @@ function requireLanding(value) {
   if (!isValidLanding(value)) throw new Error('--landing은 판단층 또는 강제층이어야 합니다.');
 }
 
+function requireKindOf(value) {
+  if (!VALID_KINDS_OF.has(value)) throw new Error('--kind-of는 commit, tool, doc, config 중 하나여야 합니다.');
+}
+
 async function requireIncident(id) {
   const snapshot = await fold();
-  if (!snapshot.incidents.has(id)) throw new Error(`존재하지 않는 사고 ID: ${id}`);
+  const item = snapshot.incidents.get(id);
+  if (!item || (item.kind && item.kind !== 'incident')) throw new Error(`존재하지 않는 사고 ID: ${id}`);
 }
 
 export async function run(argv = process.argv.slice(2)) {
   const [command, ...rest] = argv;
   if (!COMMANDS.has(command)) {
-    throw new Error('명령: add | recur | consume | reject | status | brief');
+    throw new Error('명령: add | recur | consume | reject | status | brief | success | artifact');
   }
 
   if (command === 'status') {
@@ -69,6 +83,7 @@ export async function run(argv = process.argv.slice(2)) {
     if (snapshot.incidents.has(options.id)) throw new Error(`이미 존재하는 사고 ID: ${options.id}`);
     await appendEvent({
       op: 'add',
+      kind: 'incident',
       id: options.id,
       ts,
       stage: options.stage,
@@ -78,6 +93,44 @@ export async function run(argv = process.argv.slice(2)) {
       damage: options.damage,
       rule_candidate: options.rule,
       landing: options.landing,
+    });
+    return;
+  }
+
+  if (command === 'success') {
+    const names = ['id', 'what', 'evidence', 'topic'];
+    requireOnly(options, names);
+    requireOptions(options, names);
+    const snapshot = await fold();
+    if (snapshot.incidents.has(options.id)) throw new Error(`이미 존재하는 ID: ${options.id}`);
+    await appendEvent({
+      op: 'success',
+      kind: 'success',
+      id: options.id,
+      ts,
+      what: options.what,
+      evidence: options.evidence,
+      topic: options.topic,
+    });
+    return;
+  }
+
+  if (command === 'artifact') {
+    const names = ['id', 'path', 'kind-of', 'why', 'topic'];
+    requireOnly(options, names);
+    requireOptions(options, names);
+    requireKindOf(options['kind-of']);
+    const snapshot = await fold();
+    if (snapshot.incidents.has(options.id)) throw new Error(`이미 존재하는 ID: ${options.id}`);
+    await appendEvent({
+      op: 'artifact',
+      kind: 'artifact',
+      id: options.id,
+      ts,
+      path: options.path,
+      kind_of: options['kind-of'],
+      why: options.why,
+      topic: options.topic,
     });
     return;
   }
