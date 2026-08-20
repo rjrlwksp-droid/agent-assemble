@@ -142,7 +142,9 @@ export function getWorktreeArtifacts(worktreePath, destPath) {
         if (diffRes.ok) {
           committed = parseDiffLines(diffRes.stdout).filter(file => file !== '.aa-recovered');
           commit_detection = 'merge-base';
-          worktree_committed = true;
+          // merge-base 경로를 탔다는 것과 코더가 실제로 커밋했다는 것은 다르다.
+          // worktree HEAD 가 dest 보다 뒤처져 있어도(오래된 worktree) SHA 는 달라진다.
+          worktree_committed = committed.length > 0;
         }
       }
     }
