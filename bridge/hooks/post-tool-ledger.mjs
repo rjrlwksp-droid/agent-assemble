@@ -74,6 +74,10 @@ function exitCodeFrom(input) {
       if (typeof value === "string" && /^-?\d+$/.test(value.trim())) return Number(value);
     }
     if (candidate.success === true || candidate.ok === true) return 0;
+    // is_error 는 양방향으로 읽어야 한다. false 를 빼두면 성공한 명령이 전부
+    // exit=null 로 떨어져 검증 기록에서 사라진다 — 실측 63건 중 56건(89%)이
+    // 이 구멍으로 유실됐고 done-gate 가 증거의 11%만 보고 판정했다. (사고 G5)
+    if (candidate.is_error === false) return 0;
     if (candidate.success === false || candidate.ok === false || candidate.is_error === true) return 1;
     if (typeof candidate.status === "number") return Math.trunc(candidate.status);
     if (typeof candidate.status === "string") {
