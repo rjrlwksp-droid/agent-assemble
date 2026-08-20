@@ -17,8 +17,9 @@
 // SAFETY: 모든 예외는 exit 0 (fail-open)
 
 import { readFileSync, readdirSync, existsSync } from "node:fs";
-import { resolve, basename, join } from "node:path";
+import { resolve, basename, dirname, join } from "node:path";
 import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 
 if (process.env.FROZEN_GUARD_OFF === "1") process.exit(0);
 
@@ -36,6 +37,24 @@ const deny = (reason) => {
 
 const git = (args, cwd = process.cwd()) =>
   execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 8000 }).trim();
+
+function findAaRoot() {
+  if (process.env.AA_REPO_ROOT) return normalizePath(resolve(process.env.AA_REPO_ROOT));
+
+  const hookRepoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+  try {
+    const commonDir = execFileSync(
+      "git",
+      ["-C", hookRepoRoot, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 3000 }
+    ).trim();
+    return normalizePath(resolve(commonDir, ".."));
+  } catch {
+    return normalizePath(hookRepoRoot);
+  }
+}
+
+const aaRootAbs = findAaRoot();
 
 function normalizePath(p) {
   if (!p) return "";
@@ -82,9 +101,7 @@ function globToRegex(globPattern) {
 
 function checkMatch(targetPath, rule, cwd = process.cwd()) {
   if (!targetPath) return false;
-  const targetNorm = normalizePath(targetPath);
   const targetAbs = normalizePath(resolve(cwd, targetPath));
-  const targetBase = normalizePath(basename(targetPath));
   const patNorm = normalizePath(rule.pattern);
 
   // 1. Direct absolute pattern match (e.g. C:/Users/.../models/**)
@@ -94,45 +111,22 @@ function checkMatch(targetPath, rule, cwd = process.cwd()) {
     return false;
   }
 
-  // 2. Relative pattern against skillRoot
-  if (rule.skillRoot) {
-    const skillRootAbs = normalizePath(resolve(rule.skillRoot));
-    const fullPatAbs = normalizePath(join(skillRootAbs, patNorm));
-    if (globToRegex(fullPatAbs).test(targetAbs)) return true;
+  // 2. Relative patterns apply only within the manifest's declared scope.
+  //    Fallback order: skill_root -> cwd_repo -> this guard's AA repo root.
+  const scopeRoot = rule.skillRoot || rule.cwdRepo || aaRootAbs;
+  const scopeRootAbs = normalizePath(resolve(scopeRoot));
+  const isInScope = targetAbs === scopeRootAbs || targetAbs.startsWith(scopeRootAbs + "/");
+  if (!isInScope) return false;
 
-    if (targetAbs.startsWith(skillRootAbs + "/") || targetAbs === skillRootAbs) {
-      const relToSkill = targetAbs.slice(skillRootAbs.length + 1);
-      if (globToRegex(patNorm).test(relToSkill)) return true;
-    }
-  }
+  const fullPatAbs = normalizePath(join(scopeRootAbs, patNorm));
+  if (globToRegex(fullPatAbs).test(targetAbs)) return true;
 
-  // 3. Relative pattern against AA repo root
-  const aaRootAbs = "c:/users/허동호/aa";
-  const aaFullPatAbs = normalizePath(join(aaRootAbs, patNorm));
-  if (globToRegex(aaFullPatAbs).test(targetAbs)) return true;
-  if (targetAbs.startsWith(aaRootAbs + "/")) {
-    const relToAa = targetAbs.slice(aaRootAbs.length + 1);
-    if (globToRegex(patNorm).test(relToAa)) return true;
-  }
+  const relToScope = targetAbs === scopeRootAbs ? "" : targetAbs.slice(scopeRootAbs.length + 1);
+  if (globToRegex(patNorm).test(relToScope)) return true;
 
-  // 4. Relative pattern against cwd
-  const cwdAbs = normalizePath(resolve(cwd));
-  const cwdFullPatAbs = normalizePath(join(cwdAbs, patNorm));
-  if (globToRegex(cwdFullPatAbs).test(targetAbs)) return true;
-
-  // 5. Relative string match
-  if (globToRegex(patNorm).test(targetNorm)) return true;
-  if (targetNorm.endsWith("/" + patNorm)) return true;
-
-  // 6. Basename match for plain filename patterns
-  if (!patNorm.includes("/") && !patNorm.includes("*") && targetBase === patNorm) {
-    if (rule.skillRoot) {
-      const skillRootAbs = normalizePath(resolve(rule.skillRoot));
-      if (targetAbs.startsWith(skillRootAbs + "/")) return true;
-    }
-    if (targetAbs.startsWith(aaRootAbs + "/") || targetAbs.startsWith(cwdAbs + "/")) {
-      return true;
-    }
+  // 3. Basename fallback for plain filenames, still constrained to scope.
+  if (!patNorm.includes("/") && !patNorm.includes("*") && normalizePath(basename(targetAbs)) === patNorm) {
+    return true;
   }
 
   return false;
@@ -146,17 +140,17 @@ function loadRules() {
     manifest: "builtin (fanout.schema.json)",
     field: "frozen",
     pattern: "bridge/fanout.schema.json",
-    skillRoot: "C:/Users/허동호/AA",
+    skillRoot: aaRootAbs,
   });
   rules.push({
     manifest: "builtin (manifests)",
     field: "frozen",
     pattern: "bridge/manifests/**",
-    skillRoot: "C:/Users/허동호/AA",
+    skillRoot: aaRootAbs,
   });
 
   const searchDirs = [
-    "C:/Users/허동호/AA/bridge/manifests",
+    resolve(aaRootAbs, "bridge/manifests"),
     resolve(process.cwd(), "bridge/manifests"),
   ];
 
@@ -481,6 +475,23 @@ function checkInplaceEditAndStream(command, tokens, rules) {
   }
 }
 
+function checkFileWriteTool(tool, toolInput, rules) {
+  const target = toolInput.file_path || toolInput.notebook_path || "";
+  if (!target) return;
+
+  for (const rule of rules) {
+    if (checkMatch(target, rule, process.cwd())) {
+      deny(
+        `[frozen-guard] ${tool} targets protected path: ${target}\n` +
+        `  Manifest: ${rule.manifest}\n` +
+        `  Field: ${rule.field}\n` +
+        `  Pattern: ${rule.pattern}\n` +
+        `To intentionally bypass, set FROZEN_GUARD_OFF=1`
+      );
+    }
+  }
+}
+
 function main() {
   let input;
   try {
@@ -490,16 +501,23 @@ function main() {
   }
 
   const tool = input.tool_name || "";
-  if (tool !== "Bash" && tool !== "PowerShell") return pass();
-
-  const cmd = (input.tool_input && input.tool_input.command) || "";
-  if (!cmd.trim()) return pass();
+  const shellTools = new Set(["Bash", "PowerShell"]);
+  const fileWriteTools = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
+  if (!shellTools.has(tool) && !fileWriteTools.has(tool)) return pass();
 
   const rules = loadRules();
   if (rules.length === 0) return pass();
 
+  if (fileWriteTools.has(tool)) {
+    checkFileWriteTool(tool, input.tool_input || {}, rules);
+    return pass();
+  }
+
+  const cmd = (input.tool_input && input.tool_input.command) || "";
+  if (!cmd.trim()) return pass();
+
   for (const command of splitCommands(cmd)) {
-    if (/(?:^|\s)#\s*FROZEN-OK\b/.test(command)) continue;
+    if (tool === "Bash" && /(?:^|\s)#\s*FROZEN-OK\b/.test(command)) continue;
 
     const tokens = tokenize(command);
     if (tokens.length === 0) continue;

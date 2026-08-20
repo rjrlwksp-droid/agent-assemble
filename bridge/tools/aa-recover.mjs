@@ -1,0 +1,415 @@
+#!/usr/bin/env node
+
+// bridge/tools/aa-recover.mjs — Single recovery path with multi-point validation (G3)
+import { execFileSync } from 'node:child_process';
+import { copyFileSync, existsSync, mkdirSync, rmSync } from 'node:fs';
+import { dirname, isAbsolute, normalize, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+/**
+ * Runs a git command safely with fail-closed error handling.
+ * Quotepath is disabled to support non-ASCII (Korean) paths without octal escaping.
+ */
+export function runGit(args, cwd) {
+  try {
+    return {
+      ok: true,
+      stdout: execFileSync('git', ['-c', 'core.quotepath=false', ...args], {
+        cwd,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+      }),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      stderr: err.stderr ? err.stderr.toString() : err.message,
+      stdout: err.stdout ? err.stdout.toString() : '',
+    };
+  }
+}
+
+/**
+ * Parses git status --porcelain v1 output into a list of relative file paths.
+ */
+export function parsePorcelainLines(output) {
+  if (!output || typeof output !== 'string') return [];
+  const lines = output.split(/\r?\n/);
+  const files = [];
+  for (const line of lines) {
+    if (!line || line.trim().length === 0) continue;
+    let filePath = line.slice(3).trim();
+    if (!filePath) continue;
+
+    // Handle rename/copy format: "orig -> dest"
+    if (filePath.includes(' -> ')) {
+      const parts = filePath.split(' -> ');
+      filePath = parts[parts.length - 1].trim();
+    }
+
+    // Strip surrounding quotes if present
+    if (filePath.startsWith('"') && filePath.endsWith('"')) {
+      filePath = filePath.slice(1, -1);
+    }
+
+    // Normalize separators to forward slash
+    filePath = filePath.replace(/\\/g, '/');
+    if (filePath.startsWith('./')) {
+      filePath = filePath.slice(2);
+    }
+    files.push(filePath);
+  }
+  return files;
+}
+
+/**
+ * Parses git diff --name-only output into a list of relative file paths.
+ */
+export function parseDiffLines(output) {
+  if (!output || typeof output !== 'string') return [];
+  const lines = output.split(/\r?\n/);
+  const files = [];
+  for (const line of lines) {
+    let filePath = line.trim();
+    if (!filePath) continue;
+
+    if (filePath.startsWith('"') && filePath.endsWith('"')) {
+      filePath = filePath.slice(1, -1);
+    }
+
+    filePath = filePath.replace(/\\/g, '/');
+    if (filePath.startsWith('./')) {
+      filePath = filePath.slice(2);
+    }
+    files.push(filePath);
+  }
+  return files;
+}
+
+/**
+ * Enumerates all worktree artifacts combining uncommitted changes and commit diffs.
+ */
+export function getWorktreeArtifacts(worktreePath, destPath) {
+  const statusRes = runGit(['-C', worktreePath, 'status', '--porcelain', '-u'], worktreePath);
+  if (!statusRes.ok) {
+    return { ok: false, error: 'GIT_ERROR', detail: statusRes.stderr };
+  }
+  const uncommitted = parsePorcelainLines(statusRes.stdout);
+
+  let committed = [];
+  const wtHeadRes = runGit(['-C', worktreePath, 'rev-parse', 'HEAD'], worktreePath);
+  if (wtHeadRes.ok) {
+    const wtHead = wtHeadRes.stdout.trim();
+    let destHead = null;
+    if (destPath && existsSync(destPath)) {
+      const destHeadRes = runGit(['-C', destPath, 'rev-parse', 'HEAD'], destPath);
+      if (destHeadRes.ok) {
+        destHead = destHeadRes.stdout.trim();
+      }
+    }
+
+    if (destHead && destHead === wtHead) {
+      committed = [];
+    } else if (destHead && destHead !== wtHead) {
+      const diffDestRes = runGit(['-C', worktreePath, 'diff', '--name-only', `${destHead}..${wtHead}`], worktreePath);
+      if (diffDestRes.ok) {
+        committed = parseDiffLines(diffDestRes.stdout);
+      } else {
+        const diffHeadRes = runGit(['-C', worktreePath, 'diff', '--name-only', 'HEAD~1..HEAD'], worktreePath);
+        if (diffHeadRes.ok) {
+          committed = parseDiffLines(diffHeadRes.stdout);
+        } else {
+          const rootDiff = runGit(['-C', worktreePath, 'diff-tree', '--no-commit-id', '--name-only', '--root', '-r', 'HEAD'], worktreePath);
+          if (rootDiff.ok) committed = parseDiffLines(rootDiff.stdout);
+        }
+      }
+    } else {
+      const diffHeadRes = runGit(['-C', worktreePath, 'diff', '--name-only', 'HEAD~1..HEAD'], worktreePath);
+      if (diffHeadRes.ok) {
+        committed = parseDiffLines(diffHeadRes.stdout);
+      } else {
+        const rootDiff = runGit(['-C', worktreePath, 'diff-tree', '--no-commit-id', '--name-only', '--root', '-r', 'HEAD'], worktreePath);
+        if (rootDiff.ok) committed = parseDiffLines(rootDiff.stdout);
+      }
+    }
+  }
+
+  const allFiles = Array.from(new Set([...uncommitted, ...committed])).sort();
+  const worktree_committed = (uncommitted.length === 0 && committed.length > 0);
+
+  return {
+    ok: true,
+    files: allFiles,
+    uncommitted,
+    committed,
+    worktree_committed,
+  };
+}
+
+/**
+ * Recovers worktree artifacts to destination after performing 5 verification gates.
+ *
+ * @param {object} options
+ * @param {string} options.worktree - Path to worktree
+ * @param {string} options.dest - Path to destination directory / repo
+ * @param {string|string[]} [options.scope] - Allowed scope relative path patterns (comma-separated or array)
+ * @param {boolean} [options.apply=false] - Whether to copy files (default dry-run)
+ * @returns {object} Result object with { ok, reason, files, out_of_scope, dest_dirty, applied, worktree_committed }
+ */
+export function recover(options = {}) {
+  const worktree = options.worktree ? resolve(options.worktree) : null;
+  const dest = options.dest ? resolve(options.dest) : null;
+  const apply = Boolean(options.apply);
+  const rawScope = options.scope;
+
+  if (!worktree || !dest) {
+    return {
+      ok: false,
+      reason: 'MISSING_ARGS',
+      files: [],
+      out_of_scope: [],
+      dest_dirty: [],
+      applied: false,
+      worktree_committed: false,
+    };
+  }
+
+  if (!existsSync(worktree)) {
+    return {
+      ok: false,
+      reason: 'WORKTREE_NOT_FOUND',
+      files: [],
+      out_of_scope: [],
+      dest_dirty: [],
+      applied: false,
+      worktree_committed: false,
+    };
+  }
+
+  // 1. Worktree artifacts enumeration
+  const artifactsRes = getWorktreeArtifacts(worktree, dest);
+  if (!artifactsRes.ok) {
+    return {
+      ok: false,
+      reason: artifactsRes.error || 'GIT_ERROR',
+      files: [],
+      out_of_scope: [],
+      dest_dirty: [],
+      applied: false,
+      worktree_committed: false,
+    };
+  }
+
+  const allFiles = artifactsRes.files;
+  const worktree_committed = artifactsRes.worktree_committed;
+
+  // 2. Empty artifacts check (silent-bail signature)
+  if (allFiles.length === 0) {
+    return {
+      ok: false,
+      reason: 'EMPTY',
+      files: [],
+      out_of_scope: [],
+      dest_dirty: [],
+      applied: false,
+      worktree_committed: false,
+    };
+  }
+
+  // 3. Scope validation
+  let out_of_scope = [];
+  if (rawScope) {
+    const scopeItems = (Array.isArray(rawScope) ? rawScope : String(rawScope).split(','))
+      .map(s => s.trim().replace(/^["']|["']$/g, '').replace(/\\/g, '/').replace(/^\.\//, ''))
+      .filter(Boolean);
+
+    if (scopeItems.length > 0) {
+      out_of_scope = allFiles.filter(file => {
+        return !scopeItems.some(scopeItem => {
+          return scopeItem === file || file.startsWith(scopeItem.endsWith('/') ? scopeItem : `${scopeItem}/`);
+        });
+      });
+
+      if (out_of_scope.length > 0) {
+        return {
+          ok: false,
+          reason: 'OUT_OF_SCOPE',
+          files: allFiles,
+          out_of_scope,
+          dest_dirty: [],
+          applied: false,
+          worktree_committed,
+        };
+      }
+    }
+  }
+
+  // 4. Main repo intrusion detection (DEST_DIRTY / G2)
+  let dest_dirty = [];
+  if (existsSync(dest)) {
+    const destStatusRes = runGit(['-C', dest, 'status', '--porcelain', '-u'], dest);
+    if (destStatusRes.ok) {
+      const destUncommitted = new Set(parsePorcelainLines(destStatusRes.stdout));
+      dest_dirty = allFiles.filter(f => destUncommitted.has(f));
+      if (dest_dirty.length > 0) {
+        return {
+          ok: false,
+          reason: 'DEST_DIRTY',
+          files: allFiles,
+          out_of_scope: [],
+          dest_dirty,
+          applied: false,
+          worktree_committed,
+        };
+      }
+    }
+  }
+
+  // 5. Copy artifacts only if all checks pass and --apply is present
+  if (apply) {
+    for (const file of allFiles) {
+      const srcPath = resolve(worktree, file);
+      const destPath = resolve(dest, file);
+      if (existsSync(srcPath)) {
+        mkdirSync(dirname(destPath), { recursive: true });
+        copyFileSync(srcPath, destPath);
+      } else if (existsSync(destPath)) {
+        rmSync(destPath, { force: true });
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    reason: null,
+    files: allFiles,
+    out_of_scope: [],
+    dest_dirty: [],
+    applied: apply,
+    worktree_committed,
+  };
+}
+
+/**
+ * Parses CLI arguments.
+ */
+export function parseArgs(argv) {
+  const args = {
+    worktree: null,
+    dest: null,
+    scope: null,
+    apply: false,
+    json: false,
+    help: false,
+  };
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--help' || arg === '-h') {
+      args.help = true;
+    } else if (arg === '--apply') {
+      args.apply = true;
+    } else if (arg === '--json') {
+      args.json = true;
+    } else if (arg.startsWith('--worktree=')) {
+      args.worktree = arg.slice('--worktree='.length);
+    } else if (arg === '--worktree' || arg === '-w') {
+      args.worktree = argv[++i];
+    } else if (arg.startsWith('--dest=')) {
+      args.dest = arg.slice('--dest='.length);
+    } else if (arg === '--dest' || arg === '-d') {
+      args.dest = argv[++i];
+    } else if (arg.startsWith('--scope=')) {
+      args.scope = arg.slice('--scope='.length);
+    } else if (arg === '--scope' || arg === '-s') {
+      args.scope = argv[++i];
+    }
+  }
+
+  return args;
+}
+
+/**
+ * Formats result for human-readable output.
+ */
+export function formatHumanOutput(result, options) {
+  const lines = [];
+  if (result.ok) {
+    lines.push(`[aa-recover] OK (${result.applied ? 'applied' : 'dry-run'})`);
+    lines.push(`Worktree committed: ${result.worktree_committed}`);
+    lines.push(`Artifacts (${result.files.length}):`);
+    for (const f of result.files) {
+      lines.push(`  - ${f}`);
+    }
+    if (result.applied) {
+      lines.push(`Applied: true (copied to ${options.dest})`);
+    } else {
+      lines.push(`Applied: false (dry-run mode, specify --apply to copy)`);
+    }
+  } else {
+    lines.push(`[aa-recover] REJECTED: ${result.reason}`);
+    lines.push(`Worktree committed: ${result.worktree_committed}`);
+    if (result.reason === 'EMPTY') {
+      lines.push(`No committed or uncommitted artifacts found in worktree (silent-bail signature).`);
+    } else if (result.reason === 'OUT_OF_SCOPE') {
+      lines.push(`Artifacts contain files outside allowed scope (${result.out_of_scope.length}):`);
+      for (const f of result.out_of_scope) {
+        lines.push(`  - ${f}`);
+      }
+      lines.push(`Total artifacts (${result.files.length}):`);
+      for (const f of result.files) {
+        lines.push(`  - ${f}`);
+      }
+    } else if (result.reason === 'DEST_DIRTY') {
+      lines.push(`Uncommitted changes already exist in dest for artifact files (potential G2 leak):`);
+      for (const f of result.dest_dirty) {
+        lines.push(`  - ${f}`);
+      }
+    } else if (result.reason === 'WORKTREE_NOT_FOUND') {
+      lines.push(`Worktree directory not found: ${options.worktree}`);
+    } else if (result.reason === 'MISSING_ARGS') {
+      lines.push(`Usage: node bridge/tools/aa-recover.mjs --worktree <path> --dest <path> [--scope "a,b,c"] [--apply] [--json]`);
+    } else if (result.reason === 'GIT_ERROR') {
+      lines.push(`Git command failed in worktree or destination.`);
+    }
+  }
+  return lines.join('\n');
+}
+
+/**
+ * Main CLI execution entrypoint.
+ */
+export async function main(argv = process.argv.slice(2)) {
+  const args = parseArgs(argv);
+
+  if (args.help) {
+    console.log(`Usage: node bridge/tools/aa-recover.mjs --worktree <path> --dest <path> [--scope "a,b,c"] [--apply] [--json]
+
+Options:
+  --worktree <path>  Absolute path to the worktree directory
+  --dest <path>      Absolute path to the destination directory
+  --scope <list>     Allowed files/dirs relative paths (comma-separated)
+  --apply            Execute file copying (default: dry-run)
+  --json             Output structured JSON
+  -h, --help         Show help`);
+    return;
+  }
+
+  const result = recover(args);
+
+  if (args.json) {
+    console.log(JSON.stringify(result, null, 2));
+  } else {
+    console.log(formatHumanOutput(result, args));
+  }
+
+  if (!result.ok && !args.json) {
+    process.exitCode = 1;
+  }
+}
+
+const isDirectRun = process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1]);
+if (isDirectRun) {
+  await main();
+}
