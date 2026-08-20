@@ -9,6 +9,8 @@ import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+export const MAX_VERIFY_FILE_SIZE = 20 * 1024 * 1024; // 20MB guard
+
 /**
  * Runs a git command safely with core.quotepath=false and fail-closed error handling.
  */
@@ -71,6 +73,134 @@ export function parseWorktreeListPorcelain(output) {
     }
   }
   return entries;
+}
+
+/**
+ * Parses git status --porcelain v1 output into relative file paths, excluding .aa-recovered.
+ */
+export function parsePorcelainLines(output) {
+  if (!output || typeof output !== 'string') return [];
+  const lines = output.split(/\r?\n/);
+  const files = [];
+  for (const line of lines) {
+    if (!line || line.trim().length === 0) continue;
+    let filePath = line.slice(3).trim();
+    if (!filePath) continue;
+
+    // Handle rename/copy format: "orig -> dest"
+    if (filePath.includes(' -> ')) {
+      const parts = filePath.split(' -> ');
+      filePath = parts[parts.length - 1].trim();
+    }
+
+    // Strip surrounding quotes if present
+    if (filePath.startsWith('"') && filePath.endsWith('"')) {
+      filePath = filePath.slice(1, -1);
+    }
+
+    // Normalize separators to forward slash
+    filePath = filePath.replace(/\\/g, '/');
+    if (filePath.startsWith('./')) {
+      filePath = filePath.slice(2);
+    }
+
+    if (filePath === '.aa-recovered' || filePath.endsWith('/.aa-recovered')) {
+      continue;
+    }
+
+    files.push(filePath);
+  }
+  return Array.from(new Set(files));
+}
+
+/**
+ * Verifies uncommitted files in a worktree against the destination repository.
+ * Byte-by-byte comparison with 20MB file size guard and fail-closed error handling.
+ *
+ * @param {string} wtPath - Absolute path to worktree
+ * @param {string} destRepo - Absolute path to destination repository root
+ * @param {string[]} uncommittedFiles - Relative file paths from git status
+ * @returns {{ identical: boolean, mismatchCount: number, totalCount: number, oversizedFile: string|null, reason: string }}
+ */
+export function verifyWorktreeContent(wtPath, destRepo, uncommittedFiles) {
+  if (!uncommittedFiles || uncommittedFiles.length === 0) {
+    return {
+      identical: true,
+      mismatchCount: 0,
+      totalCount: 0,
+      oversizedFile: null,
+      reason: 'No uncommitted files',
+    };
+  }
+
+  let mismatchCount = 0;
+  const totalCount = uncommittedFiles.length;
+
+  for (const relFile of uncommittedFiles) {
+    const srcPath = resolve(wtPath, relFile);
+    const destPath = resolve(destRepo, relFile);
+
+    // Fail-closed checks: file existence in both worktree and dest repo
+    if (!existsSync(srcPath) || !existsSync(destPath)) {
+      mismatchCount++;
+      continue;
+    }
+
+    // Stat checks
+    let srcStat, destStat;
+    try {
+      srcStat = statSync(srcPath);
+      destStat = statSync(destPath);
+    } catch {
+      mismatchCount++;
+      continue;
+    }
+
+    if (srcStat.isDirectory() || destStat.isDirectory()) {
+      mismatchCount++;
+      continue;
+    }
+
+    // 20MB file size guard: skip comparison and preserve worktree
+    if (srcStat.size > MAX_VERIFY_FILE_SIZE || destStat.size > MAX_VERIFY_FILE_SIZE) {
+      return {
+        identical: false,
+        mismatchCount,
+        totalCount,
+        oversizedFile: relFile,
+        reason: `File exceeds 20MB verification limit: ${relFile}`,
+      };
+    }
+
+    // Byte-by-byte content comparison
+    try {
+      const srcBuf = readFileSync(srcPath);
+      const destBuf = readFileSync(destPath);
+      if (!srcBuf.equals(destBuf)) {
+        mismatchCount++;
+      }
+    } catch {
+      mismatchCount++;
+    }
+  }
+
+  if (mismatchCount > 0) {
+    return {
+      identical: false,
+      mismatchCount,
+      totalCount,
+      oversizedFile: null,
+      reason: `Content differs from dest (${mismatchCount} of ${totalCount} files)`,
+    };
+  }
+
+  return {
+    identical: true,
+    mismatchCount: 0,
+    totalCount,
+    oversizedFile: null,
+    reason: `Content verified identical in dest (${totalCount} files)`,
+  };
 }
 
 /**
@@ -205,6 +335,7 @@ export function findOrphanDirs(worktreeRootDir, registeredWorktreePaths) {
  * @param {string} [options.repo] - Path to AA repository root
  * @param {number} [options.keepDays=3] - Days to preserve
  * @param {boolean} [options.includeOrphans=false] - Whether to evaluate and sweep orphan directories
+ * @param {boolean} [options.verifyDest=false] - Whether to byte-verify uncommitted files against destination repo
  * @param {boolean} [options.apply=false] - Whether to execute cleanup
  * @returns {object} GC result object
  */
@@ -216,6 +347,7 @@ export function gc(options = {}) {
     ? keepDaysRaw
     : (keepDaysRaw !== undefined && keepDaysRaw !== null && !isNaN(Number(keepDaysRaw)) ? Number(keepDaysRaw) : 3);
   const includeOrphans = Boolean(options.includeOrphans ?? options['include-orphans']);
+  const verifyDest = Boolean(options.verifyDest ?? options['verify-dest']);
   const apply = Boolean(options.apply);
 
   if (!existsSync(repoRoot)) {
@@ -237,6 +369,8 @@ export function gc(options = {}) {
   const keep = [];
   const sweep = [];
   const recovered_swept = [];
+  const content_verified = [];
+  const content_mismatch = [];
   const prunable = [];
 
   const registeredPaths = [];
@@ -276,7 +410,7 @@ export function gc(options = {}) {
       continue;
     }
 
-    // Condition 3: Directory exists but git cannot inspect it (fail-safe)
+    // D. Git status inspection check (fail-safe)
     const statusRes = runGit(['-C', wtPath, 'status', '--porcelain', '-u'], repoRoot);
     if (!statusRes.ok) {
       keep.push({ path: wtPath, reason: 'Git status check failed (inconclusive)' });
@@ -284,7 +418,41 @@ export function gc(options = {}) {
       continue;
     }
 
-    // Check .aa-recovered marker (Incident N5)
+    // E. Unmerged commits ahead of base check
+    const targetRef = branchName || entry.head;
+    let hasUnmergedCommits = false;
+    let aheadCount = 0;
+    if (targetRef) {
+      const revRes = runGit(['rev-list', '--count', `${baseBranch}..${targetRef}`], repoRoot);
+      if (revRes.ok) {
+        aheadCount = parseInt(revRes.stdout.trim(), 10) || 0;
+        if (aheadCount > 0) {
+          // Check if commit is merged into any other branch in the repo
+          const containsRes = runGit(['branch', '--contains', targetRef], repoRoot);
+          const containing = containsRes.ok
+            ? containsRes.stdout.split(/\r?\n/).map(s => s.trim().replace(/^[*+]\s*/, '')).filter(Boolean)
+            : [];
+          const otherBranches = containing.filter(b => b !== branchName && b !== targetRef);
+          if (otherBranches.length === 0) {
+            hasUnmergedCommits = true;
+          }
+        }
+      }
+    }
+
+    if (hasUnmergedCommits) {
+      keep.push({
+        path: wtPath,
+        reason: `Unmerged commits ahead of ${baseBranch} (${aheadCount} commit${aheadCount > 1 ? 's' : ''})`,
+      });
+      if (branchName) keptWorktreeBranches.add(branchName);
+      continue;
+    }
+
+    // F. Parse uncommitted changed files
+    const uncommittedFiles = parsePorcelainLines(statusRes.stdout);
+
+    // G. Check .aa-recovered marker (Incident N5)
     let isRecovered = false;
     let recoveryReason = null;
     const markerPath = join(wtPath, '.aa-recovered');
@@ -296,22 +464,7 @@ export function gc(options = {}) {
         const recoveredAtMs = new Date(recoveredAt).getTime();
         if (!isNaN(recoveredAtMs)) {
           let hasChangesAfter = false;
-          const lines = statusRes.stdout.split(/\r?\n/);
-          for (const line of lines) {
-            if (!line || !line.trim()) continue;
-            let filePath = line.slice(3).trim();
-            if (!filePath) continue;
-            if (filePath.includes(' -> ')) {
-              const parts = filePath.split(' -> ');
-              filePath = parts[parts.length - 1].trim();
-            }
-            if (filePath.startsWith('"') && filePath.endsWith('"')) {
-              filePath = filePath.slice(1, -1);
-            }
-            filePath = filePath.replace(/\\/g, '/');
-            if (filePath === '.aa-recovered' || filePath.endsWith('/.aa-recovered')) {
-              continue;
-            }
+          for (const filePath of uncommittedFiles) {
             const fullFp = join(wtPath, filePath);
             try {
               if (existsSync(fullFp)) {
@@ -349,63 +502,53 @@ export function gc(options = {}) {
       }
     }
 
-    // Condition 1: Uncommitted changes in worktree (excluding .aa-recovered)
-    const uncommittedLines = statusRes.stdout.split(/\r?\n/).filter(line => {
-      if (!line.trim()) return false;
-      let fp = line.slice(3).trim();
-      if (fp.includes(' -> ')) {
-        const parts = fp.split(' -> ');
-        fp = parts[parts.length - 1].trim();
-      }
-      if (fp.startsWith('"') && fp.endsWith('"')) fp = fp.slice(1, -1);
-      fp = fp.replace(/\\/g, '/');
-      return fp !== '.aa-recovered' && !fp.endsWith('/.aa-recovered');
-    });
+    // H. Uncommitted changes evaluation
+    if (uncommittedFiles.length > 0 && !isRecovered) {
+      if (verifyDest) {
+        const destRepo = mainWorktreePath || repoRoot;
+        const verifyRes = verifyWorktreeContent(wtPath, destRepo, uncommittedFiles);
 
-    if (uncommittedLines.length > 0 && !isRecovered) {
-      keep.push({ path: wtPath, reason: 'Uncommitted changes present' });
-      if (branchName) keptWorktreeBranches.add(branchName);
-      continue;
-    }
-
-    // Condition 2: Unmerged commits ahead of base
-    const targetRef = branchName || entry.head;
-    let hasUnmergedCommits = false;
-    let aheadCount = 0;
-    if (targetRef) {
-      const revRes = runGit(['rev-list', '--count', `${baseBranch}..${targetRef}`], repoRoot);
-      if (revRes.ok) {
-        aheadCount = parseInt(revRes.stdout.trim(), 10) || 0;
-        if (aheadCount > 0) {
-          // Check if commit is merged into any other branch in the repo
-          const containsRes = runGit(['branch', '--contains', targetRef], repoRoot);
-          const containing = containsRes.ok
-            ? containsRes.stdout.split(/\r?\n/).map(s => s.trim().replace(/^[*+]\s*/, '')).filter(Boolean)
-            : [];
-          const otherBranches = containing.filter(b => b !== branchName && b !== targetRef);
-          if (otherBranches.length === 0) {
-            hasUnmergedCommits = true;
-          }
+        if (verifyRes.oversizedFile) {
+          keep.push({
+            path: wtPath,
+            reason: verifyRes.reason,
+          });
+          if (branchName) keptWorktreeBranches.add(branchName);
+          continue;
         }
+
+        if (verifyRes.identical) {
+          sweep.push(wtPath);
+          content_verified.push({ path: wtPath, files: verifyRes.totalCount });
+          continue;
+        } else {
+          keep.push({
+            path: wtPath,
+            reason: verifyRes.reason,
+          });
+          content_mismatch.push({
+            path: wtPath,
+            mismatched: verifyRes.mismatchCount,
+            total: verifyRes.totalCount,
+          });
+          if (branchName) keptWorktreeBranches.add(branchName);
+          continue;
+        }
+      } else {
+        keep.push({ path: wtPath, reason: 'Uncommitted changes present' });
+        if (branchName) keptWorktreeBranches.add(branchName);
+        continue;
       }
     }
 
-    if (hasUnmergedCommits) {
-      keep.push({
-        path: wtPath,
-        reason: `Unmerged commits ahead of ${baseBranch} (${aheadCount} commit${aheadCount > 1 ? 's' : ''})`,
-      });
-      if (branchName) keptWorktreeBranches.add(branchName);
-      continue;
-    }
-
+    // I. Recovered marker sweep
     if (isRecovered) {
       sweep.push(wtPath);
       recovered_swept.push({ path: wtPath, reason: recoveryReason });
       continue;
     }
 
-    // Condition 4: Modified more recently than keepDays
+    // J. Condition 4: Modified more recently than keepDays
     let dirMtime = 0;
     try {
       dirMtime = statSync(wtPath).mtimeMs;
@@ -454,8 +597,11 @@ export function gc(options = {}) {
         continue;
       }
 
-      // (a) Must be older than keepDays
-      if (dirInfo.maxMtime >= keepThresholdMs) {
+      // (a) Must be older than keepDays.
+      // 단, 완전히 빈 디렉터리는 예외다. 최근수정 가드는 "아직 필요할지 모르는 내용물"을
+      // 지키려는 것인데 빈 디렉터리에는 지킬 내용이 없다. sweep 직후 남는 껍데기가
+      // mtime 이 신선하다는 이유로 영구 보존되는 것을 막는다.
+      if (dirInfo.files > 0 && dirInfo.maxMtime >= keepThresholdMs) {
         orphans_kept.push({ path: orphanPath, reason: `Recently modified (< ${keepDays} days)` });
         continue;
       }
@@ -608,6 +754,9 @@ export function gc(options = {}) {
     keep,
     sweep,
     recovered_swept,
+    verify_dest: verifyDest,
+    content_verified,
+    content_mismatch,
     orphan_dirs,
     orphans_swept,
     orphans_kept,
@@ -631,6 +780,7 @@ export function parseArgs(argv) {
     keepDays: 3,
     includeOrphans: false,
     apply: false,
+    verifyDest: false,
     json: false,
     help: false,
   };
@@ -643,6 +793,10 @@ export function parseArgs(argv) {
       args.apply = true;
     } else if (arg === '--json') {
       args.json = true;
+    } else if (arg === '--verify-dest') {
+      args.verifyDest = true;
+    } else if (arg.startsWith('--verify-dest=')) {
+      args.verifyDest = arg.slice('--verify-dest='.length).toLowerCase() !== 'false';
     } else if (arg === '--include-orphans') {
       args.includeOrphans = true;
     } else if (arg.startsWith('--include-orphans=')) {
@@ -670,8 +824,15 @@ export function formatHumanOutput(result, options) {
   lines.push(`Mode: ${result.applied ? 'APPLY (executed)' : 'DRY-RUN (specify --apply to execute)'}`);
   lines.push(`Total worktrees evaluated: ${result.total}`);
   lines.push(`  - Keep: ${result.keep.length}`);
-  lines.push(`  - Sweep: ${result.sweep.length}${result.recovered_swept.length > 0 ? ` (${result.recovered_swept.length} recovered)` : ''}`);
+  const sweepDetails = [];
+  if (result.recovered_swept.length > 0) sweepDetails.push(`${result.recovered_swept.length} recovered`);
+  if (result.content_verified.length > 0) sweepDetails.push(`${result.content_verified.length} verified`);
+  const sweepSuffix = sweepDetails.length > 0 ? ` (${sweepDetails.join(', ')})` : '';
+  lines.push(`  - Sweep: ${result.sweep.length}${sweepSuffix}`);
   lines.push(`  - Prunable: ${result.prunable.length}`);
+  if (result.verify_dest) {
+    lines.push(`Verify dest: enabled (${result.content_verified.length} verified identical, ${result.content_mismatch.length} mismatched)`);
+  }
   lines.push(`Orphans (include_orphans: ${result.include_orphans}):`);
   lines.push(`  - Total detected: ${result.orphan_dirs.length}`);
   if (result.include_orphans) {
@@ -696,8 +857,11 @@ export function formatHumanOutput(result, options) {
     lines.push(`\nWorktrees to Sweep (${result.sweep.length}):`);
     for (const p of result.sweep) {
       const rec = result.recovered_swept.find(r => r.path === p);
+      const cv = result.content_verified.find(c => c.path === p);
       if (rec) {
         lines.push(`  [SWEEP (RECOVERED)] ${p} — ${rec.reason}`);
+      } else if (cv) {
+        lines.push(`  [SWEEP (VERIFIED)] ${p} — Content verified identical in dest (${cv.files} files)`);
       } else {
         lines.push(`  [SWEEP] ${p}`);
       }
@@ -742,12 +906,13 @@ export async function main(argv = process.argv.slice(2)) {
   const args = parseArgs(argv);
 
   if (args.help) {
-    console.log(`Usage: node bridge/tools/aa-gc.mjs [--repo <path>] [--keep-days N] [--include-orphans] [--apply] [--json]
+    console.log(`Usage: node bridge/tools/aa-gc.mjs [--repo <path>] [--keep-days N] [--include-orphans] [--verify-dest] [--apply] [--json]
 
 Options:
   --repo <path>       Absolute path to AA repository root (default: auto-detected)
   --keep-days <N>     Preserve worktrees modified within N days (default: 3)
   --include-orphans   Evaluate and sweep orphan worktree directories (default: false)
+  --verify-dest       Verify uncommitted files against destination repository before keeping
   --apply             Execute garbage collection (default: dry-run)
   --json              Output structured JSON
   -h, --help          Show help`);
