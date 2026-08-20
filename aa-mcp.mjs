@@ -7,8 +7,10 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  rmSync,
   writeFileSync,
 } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
@@ -28,6 +30,7 @@ const HOME = process.env.USERPROFILE || process.env.HOME || homedir();
 const HERE = dirname(fileURLToPath(import.meta.url));
 
 const STATE_PATH = process.env.AA_STATE || join(HERE, '.aa-state.json');
+const STATE_LOCK_PATH = `${STATE_PATH}.lock`;
 
 // Default timeouts — idle 240000 (120s causes Codex skill warmup deaths).
 const MAX_WALL_MS = Number(process.env.AA_MAX_WALL_MS || 1_800_000);
@@ -148,19 +151,83 @@ function validateConfig(cfg) {
 loadConfig();
 
 // ─── State ───────────────────────────────────────────────────────────────────
-function loadState() {
+function sleepSync(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+function withStateLock(fn) {
+  mkdirSync(dirname(STATE_PATH), { recursive: true });
+  const deadline = Date.now() + 10_000;
+  while (true) {
+    try {
+      mkdirSync(STATE_LOCK_PATH);
+      writeFileSync(join(STATE_LOCK_PATH, 'pid'), String(process.pid), 'utf8');
+      break;
+    } catch (e) {
+      if (e.code !== 'EEXIST' || Date.now() >= deadline) throw e;
+      try {
+        const ownerPid = Number(readFileSync(join(STATE_LOCK_PATH, 'pid'), 'utf8'));
+        if (ownerPid && !isProcessAlive(ownerPid)) {
+          rmSync(STATE_LOCK_PATH, { recursive: true, force: true });
+          continue;
+        }
+      } catch { /* Lock owner may still be writing its marker. */ }
+      sleepSync(25);
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    rmSync(STATE_LOCK_PATH, { recursive: true, force: true });
+  }
+}
+
+function loadStateUnlocked() {
   try {
     if (existsSync(STATE_PATH)) return JSON.parse(readFileSync(STATE_PATH, 'utf8'));
   } catch (e) { log('state load failed: ' + e.message); }
   return { agents: {}, tasks: {}, quota_events: [] };
 }
+function loadState() {
+  try {
+    return withStateLock(loadStateUnlocked);
+  } catch (e) {
+    log('state lock/load failed: ' + e.message);
+    return loadStateUnlocked();
+  }
+}
 function saveState(s) {
   try {
-    mkdirSync(dirname(STATE_PATH), { recursive: true });
-    writeFileSync(STATE_PATH, JSON.stringify(s, null, 2), 'utf8');
+    withStateLock(() => {
+      mkdirSync(dirname(STATE_PATH), { recursive: true });
+      writeFileSync(STATE_PATH, JSON.stringify(s, null, 2), 'utf8');
+    });
   } catch (e) { log('state save failed: ' + e.message); }
 }
 let STATE = loadState();
+
+function updateState(mutator) {
+  return withStateLock(() => {
+    const fresh = loadStateUnlocked();
+    fresh.agents = { ...(STATE.agents || {}), ...(fresh.agents || {}) };
+    fresh.tasks = fresh.tasks || {};
+    fresh.quota_events = fresh.quota_events || [];
+    const result = mutator(fresh);
+    mkdirSync(dirname(STATE_PATH), { recursive: true });
+    writeFileSync(STATE_PATH, JSON.stringify(fresh, null, 2), 'utf8');
+    STATE = fresh;
+    return result;
+  });
+}
+
+function updateTaskState(taskId, patch) {
+  return updateState(state => {
+    const current = state.tasks[taskId] || {};
+    const next = typeof patch === 'function' ? patch(current) : { ...current, ...patch };
+    state.tasks[taskId] = next;
+    return next;
+  });
+}
 
 // Initialize per-agent state entries
 if (CONFIG) {
@@ -259,14 +326,14 @@ function verdictToStatus(verdict) {
   return 'FAILED';
 }
 
-function updateAgentState(agentId, verdict, resetHint) {
-  const be = STATE.agents[agentId];
+function updateAgentState(agentId, verdict, resetHint, state = STATE) {
+  const be = state.agents[agentId];
   if (!be) return;
   if (verdict === 'OK') {
     be.state = 'AVAILABLE'; be.last_ok_ts = new Date().toISOString(); be.consecutive_fails = 0; be.reset_eta = null;
   } else if (verdict === 'QUOTA_EXHAUSTED' || verdict === 'TIMEOUT') {
     be.state = 'COOLDOWN'; be.consecutive_fails += 1; be.reset_eta = resetHint;
-    STATE.quota_events.push({ ts: new Date().toISOString(), agent: agentId, verdict, raw: resetHint });
+    state.quota_events.push({ ts: new Date().toISOString(), agent: agentId, verdict, raw: resetHint });
   } else if (verdict === 'DEAD') {
     be.state = 'DEAD'; be.consecutive_fails += 1;
   } else {
@@ -312,6 +379,7 @@ function getAgents() {
 // ─── aa_quota ────────────────────────────────────────────────────────────────
 function getQuotaStatus(args) {
   if (CONFIG_ERROR) return { error: CONFIG_ERROR };
+  STATE = loadState();
   const targetAgent = args?.agent;
   if (targetAgent) {
     if (!STATE.agents[targetAgent]) return { error: `Agent ${targetAgent} not found in state` };
@@ -405,14 +473,14 @@ async function delegateTask(args) {
     wallMs: Number(cfgTimeouts.hard_ms || MAX_WALL_MS),
   };
 
-  const taskId = newTaskId();
+  const taskId = args.__task_id || newTaskId();
   const sessionId = taskId.replace(/[^a-zA-Z0-9_-]/g, '');
-  STATE.tasks[taskId] = {
+  updateTaskState(taskId, current => ({
+    ...current,
     status: 'RUNNING', cwd, agent,
-    created_ts: new Date().toISOString(),
+    created_ts: current.created_ts || new Date().toISOString(),
     attempts: 0, chain_attempts: [],
-  };
-  saveState(STATE);
+  }));
 
   const started = Date.now();
   const chainAttempts = [];
@@ -427,7 +495,6 @@ async function delegateTask(args) {
     const verdict = out.verdict.verdict;
     const status = verdictToStatus(verdict);
 
-    STATE.tasks[taskId].attempts += 1;
     chainAttempts.push({
       tier_index: globalTierIdx,
       vendor: entry.vendor,
@@ -441,14 +508,21 @@ async function delegateTask(args) {
       branch: out.branch,
     });
 
-    updateAgentState(agent, verdict, out.verdict.reset_hint);
-
-    Object.assign(STATE.tasks[taskId], {
-      status, worktree: out.worktree, branch: out.branch,
-      chain_attempts: chainAttempts,
-      ended_ts: new Date().toISOString(),
+    const willFailover = status !== 'SUCCESS' && shouldFailover(verdict) && i < effectiveChain.length - 1;
+    updateState(state => {
+      updateAgentState(agent, verdict, out.verdict.reset_hint, state);
+      const current = state.tasks[taskId] || {};
+      const wasKilled = current.status === 'KILLED';
+      state.tasks[taskId] = {
+        ...current,
+        status: wasKilled ? 'KILLED' : (willFailover ? 'RUNNING' : status),
+        worktree: out.worktree,
+        branch: out.branch,
+        attempts: chainAttempts.length,
+        chain_attempts: chainAttempts,
+        ended_ts: wasKilled ? current.ended_ts : (willFailover ? undefined : new Date().toISOString()),
+      };
     });
-    saveState(STATE);
 
     last = { taskId, status, verdict, entry, out, agent };
 
@@ -464,12 +538,15 @@ async function delegateTask(args) {
   const { out, status, entry } = last;
   const diff = out.diffInfo.diff || '';
   const DIFF_CAP = Number(process.env.AA_DIFF_CAP || 12_000);
-  const merge_cmd    = out.worktree && out.branch ? `git -C "${cwd}" merge ${out.branch}` : null;
+  const recover_cmd  = out.worktree
+    ? `node "${join(HERE, 'bridge', 'tools', 'aa-recover.mjs')}" --worktree "${out.worktree}" --dest "${cwd}" --apply`
+    : null;
+  const merge_cmd    = recover_cmd;
   const discard_cmd  = out.worktree && out.branch
     ? `git worktree remove "${out.worktree}" --force ; git -C "${cwd}" branch -D ${out.branch}`
     : null;
 
-  return {
+  const result = {
     status,
     task_id: taskId,
     agent,
@@ -488,6 +565,7 @@ async function delegateTask(args) {
       ? `${diff.slice(0, DIFF_CAP)}\n...(truncated, ${diff.length} chars total)`
       : diff,
     merge_cmd,
+    recover_cmd,
     discard_cmd,
     chain_attempts: chainAttempts,
     exit_code: out.result.code,
@@ -495,11 +573,15 @@ async function delegateTask(args) {
     duration_ms: Date.now() - started,
     raw_tail: out.rawTail,
     note: status === 'SUCCESS'
-      ? 'Task completed. Review file_diff, then run merge_cmd to keep isolated changes.'
+      ? 'Task completed. Review file_diff, then run merge_cmd (aa-recover) to keep isolated changes.'
       : chainAttempts.length > 1
         ? `All ${chainAttempts.length} chain tiers failed. See chain_attempts for details.`
         : 'Task failed. Inspect raw_tail and exit_reason for details.',
   };
+  updateTaskState(taskId, current => current.status === 'KILLED'
+    ? current
+    : { ...current, status: result.status, ended_ts: new Date().toISOString(), result });
+  return result;
 }
 
 export function validateManyTasks(tasks) {
@@ -527,6 +609,206 @@ async function delegateManyTasks(args) {
   return settled.map((outcome, index) => outcome.status === 'fulfilled'
     ? { index, ok: true, result: outcome.value }
     : { index, ok: false, error: String(outcome.reason?.message || outcome.reason) });
+}
+
+// ─── Non-blocking dispatch lifecycle ─────────────────────────────────────────
+function validateDispatchTaskArgs(args) {
+  if (CONFIG_ERROR) throw new Error(CONFIG_ERROR);
+  if (!args || typeof args !== 'object' || Array.isArray(args)) throw new Error('Each task must be an object');
+  if (!args.agent) throw new Error('Missing required arg: agent');
+  if (!args.task) throw new Error('Missing required arg: task');
+  if (!args.cwd) throw new Error('Missing required arg: cwd');
+  const def = CONFIG.agents[args.agent];
+  if (!def) throw new Error(`Agent '${args.agent}' is not defined in config`);
+  const override = buildOverriddenChain(def.chain || [], {
+    tier: Number(args.tier ?? 0),
+    vendor: args.vendor || null,
+    model: args.model || null,
+    effort: args.effort || null,
+  });
+  if (override.error) throw new Error(override.error);
+}
+
+function isProcessAlive(pid) {
+  if (!Number.isInteger(Number(pid)) || Number(pid) <= 0) return false;
+  try {
+    process.kill(Number(pid), 0);
+    return true;
+  } catch (e) {
+    return e.code === 'EPERM';
+  }
+}
+
+function startBackgroundTask(args) {
+  const taskId = `${newTaskId()}_${process.pid}`;
+  updateTaskState(taskId, {
+    status: 'RUNNING',
+    cwd: args.cwd,
+    agent: args.agent,
+    created_ts: new Date().toISOString(),
+    attempts: 0,
+    chain_attempts: [],
+    dispatch_args: args,
+  });
+
+  let child;
+  try {
+    child = spawn(process.execPath, [fileURLToPath(import.meta.url), '--aa-background', taskId], {
+      cwd: HERE,
+      env: process.env,
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+    });
+    child.unref();
+  } catch (e) {
+    const result = { error: `Failed to start background process: ${e.message}` };
+    updateTaskState(taskId, { status: 'FAILED', ended_ts: new Date().toISOString(), result });
+    throw e;
+  }
+
+  if (!child.pid) {
+    const result = { error: 'Failed to start background process: no pid returned' };
+    updateTaskState(taskId, { status: 'FAILED', ended_ts: new Date().toISOString(), result });
+    throw new Error(result.error);
+  }
+  updateTaskState(taskId, { pid: child.pid });
+  return { task_id: taskId, agent: args.agent, status: 'RUNNING' };
+}
+
+async function dispatchTasks(args) {
+  const many = Array.isArray(args) ? args : args?.tasks;
+  const tasks = Array.isArray(many) ? many : [args];
+  if (Array.isArray(many)) validateManyTasks(tasks);
+  for (const task of tasks) validateDispatchTaskArgs(task);
+  const dispatched = tasks.map(startBackgroundTask);
+  const response = { task_ids: dispatched.map(item => item.task_id) };
+  if (dispatched.length === 1) Object.assign(response, dispatched[0]);
+  else response.tasks = dispatched;
+  return response;
+}
+
+function elapsedMs(task) {
+  const started = Date.parse(task.created_ts || '');
+  if (!Number.isFinite(started)) return 0;
+  const ended = Date.parse(task.ended_ts || '');
+  return Math.max(0, (Number.isFinite(ended) ? ended : Date.now()) - started);
+}
+
+function taskSummary(taskId, task) {
+  return {
+    task_id: taskId,
+    status: task.status,
+    agent: task.agent,
+    elapsed_ms: elapsedMs(task),
+    pid: task.pid || null,
+  };
+}
+
+function refreshBackgroundTask(taskId) {
+  let task = loadState().tasks?.[taskId];
+  if (!task) return null;
+  if (task.status === 'RUNNING' && task.pid && !isProcessAlive(task.pid)) {
+    task = updateTaskState(taskId, current => {
+      if (current.status !== 'RUNNING') return current;
+      const result = current.result || {
+        status: 'FAILED',
+        task_id: taskId,
+        agent: current.agent,
+        exit_reason: 'Background process exited before persisting a result.',
+      };
+      return { ...current, status: 'FAILED', ended_ts: new Date().toISOString(), result };
+    });
+  }
+  return task;
+}
+
+function statusTasks(args = {}) {
+  const requested = args.task_ids;
+  if (requested !== undefined && (!Array.isArray(requested) || requested.some(id => typeof id !== 'string'))) {
+    throw new Error('task_ids must be an array of strings');
+  }
+  const snapshot = loadState();
+  const taskIds = requested || Object.entries(snapshot.tasks || {})
+    .filter(([, task]) => task.status === 'RUNNING')
+    .map(([taskId]) => taskId);
+  return taskIds.map(taskId => {
+    const task = refreshBackgroundTask(taskId);
+    if (!task) throw new Error(`Unknown task_id: ${taskId}`);
+    return taskSummary(taskId, task);
+  });
+}
+
+function waitMs(ms) {
+  return new Promise(resolveWait => setTimeout(resolveWait, ms));
+}
+
+async function collectTasks(args = {}) {
+  const { task_ids: taskIds, timeout_ms: timeoutMs } = args;
+  if (!Array.isArray(taskIds) || taskIds.length === 0 || taskIds.some(id => typeof id !== 'string')) {
+    throw new Error('task_ids must be a non-empty array of strings');
+  }
+  if (!Number.isFinite(timeoutMs) || timeoutMs < 0) throw new Error('timeout_ms must be a non-negative number');
+  for (const taskId of taskIds) {
+    if (!loadState().tasks?.[taskId]) throw new Error(`Unknown task_id: ${taskId}`);
+  }
+
+  const deadline = Date.now() + timeoutMs;
+  let tasks;
+  while (true) {
+    tasks = taskIds.map(taskId => [taskId, refreshBackgroundTask(taskId)]);
+    if (tasks.every(([, task]) => task.status !== 'RUNNING') || Date.now() >= deadline) break;
+    await waitMs(Math.min(1000, Math.max(0, deadline - Date.now())));
+  }
+
+  const done = [];
+  const running = [];
+  for (const [taskId, task] of tasks) {
+    const item = taskSummary(taskId, task);
+    if (task.status === 'RUNNING') running.push(item);
+    else done.push({ ...item, result: task.result || null });
+  }
+  return { done, running };
+}
+
+function killTask(args = {}) {
+  const taskId = args.task_id;
+  if (!taskId) throw new Error('Missing required arg: task_id');
+  const task = loadState().tasks?.[taskId];
+  if (!task) throw new Error(`Unknown task_id: ${taskId}`);
+  if (task.status !== 'RUNNING') return { task_id: taskId, status: task.status };
+
+  if (task.pid && isProcessAlive(task.pid)) {
+    if (process.platform === 'win32') {
+      spawnSync('taskkill', ['/PID', String(task.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+    } else {
+      try { process.kill(task.pid, 'SIGTERM'); } catch { /* Process may have just exited. */ }
+    }
+    const deadline = Date.now() + 2_000;
+    while (isProcessAlive(task.pid) && Date.now() < deadline) sleepSync(50);
+    if (isProcessAlive(task.pid)) throw new Error(`Failed to terminate task process ${task.pid}`);
+  }
+  const killed = updateTaskState(taskId, current => current.status === 'RUNNING'
+    ? { ...current, status: 'KILLED', ended_ts: new Date().toISOString() }
+    : current);
+  return { task_id: taskId, status: killed.status };
+}
+
+async function runBackgroundTask(taskId) {
+  const task = loadState().tasks?.[taskId];
+  if (!task) throw new Error(`Unknown background task_id: ${taskId}`);
+  if (task.status === 'KILLED') return;
+  let result;
+  try {
+    result = await delegateTask({ ...task.dispatch_args, __task_id: taskId });
+  } catch (e) {
+    result = { error: e.message };
+  }
+  if (result?.error) {
+    updateTaskState(taskId, current => current.status === 'KILLED'
+      ? current
+      : { ...current, status: 'FAILED', ended_ts: new Date().toISOString(), result });
+  }
 }
 
 // ─── aa_review ────────────────────────────────────────────────────────────────
@@ -625,12 +907,11 @@ async function reviewTask(args) {
   const taskId = newTaskId();
   const sessionId = taskId.replace(/[^a-zA-Z0-9_-]/g, '');
 
-  STATE.tasks[taskId] = {
+  updateTaskState(taskId, {
     status: 'RUNNING', cwd, review_target: target,
     agent: agentId, kind: 'review',
     created_ts: new Date().toISOString(), attempts: 0,
-  };
-  saveState(STATE);
+  });
 
   const started = Date.now();
   // Review runs in-place (no new worktree)
@@ -663,13 +944,14 @@ async function reviewTask(args) {
 
   const verdict = out.verdict.verdict;
   const status = verdictToStatus(verdict);
-  updateAgentState(agentId, verdict, out.verdict.reset_hint);
-
-  Object.assign(STATE.tasks[taskId], {
-    status, worktree: out.worktree, branch: out.branch,
-    ended_ts: new Date().toISOString(), attempts: 1,
+  updateState(state => {
+    updateAgentState(agentId, verdict, out.verdict.reset_hint, state);
+    state.tasks[taskId] = {
+      ...(state.tasks[taskId] || {}),
+      status, worktree: out.worktree, branch: out.branch,
+      ended_ts: new Date().toISOString(), attempts: 1,
+    };
   });
-  saveState(STATE);
 
   return {
     status,
@@ -746,6 +1028,76 @@ const TOOLS = [
     },
   },
   {
+    name: 'aa_dispatch',
+    description: 'Start one coding task, or up to four tasks using distinct agents, in detached background processes. Returns task IDs immediately without waiting for completion.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        agent:  { type: 'string', description: 'Agent ID from config (single-task form).' },
+        task:   { type: 'string', description: 'Precise task for the agent (single-task form).' },
+        cwd:    { type: 'string', description: 'Absolute path to the git repository (single-task form).' },
+        tier:   { type: 'integer', description: 'Optional chain start index (single-task form).' },
+        vendor: { type: 'string', description: 'Optional start-tier vendor override (single-task form).' },
+        model:  { type: 'string', description: 'Optional start-tier model override (single-task form).' },
+        effort: { type: 'string', description: 'Optional start-tier effort override (single-task form).' },
+        tasks: {
+          type: 'array', minItems: 1, maxItems: 4,
+          description: 'Array form: one to four task objects, each using a distinct agent.',
+          items: {
+            type: 'object',
+            properties: {
+              agent:  { type: 'string' },
+              task:   { type: 'string' },
+              cwd:    { type: 'string' },
+              tier:   { type: 'integer' },
+              vendor: { type: 'string' },
+              model:  { type: 'string' },
+              effort: { type: 'string' },
+            },
+            required: ['agent', 'task', 'cwd'],
+          },
+        },
+      },
+      oneOf: [
+        { required: ['agent', 'task', 'cwd'] },
+        { required: ['tasks'] },
+      ],
+    },
+  },
+  {
+    name: 'aa_status',
+    description: 'Read persisted background-task status. With no task_ids, returns all RUNNING tasks. Includes elapsed_ms and pid.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        task_ids: { type: 'array', items: { type: 'string' }, description: 'Optional task IDs to inspect.' },
+      },
+    },
+  },
+  {
+    name: 'aa_collect',
+    description: 'Poll background tasks every 1000ms until timeout_ms, returning completed tasks with persisted results separately from tasks still running.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        task_ids: { type: 'array', minItems: 1, items: { type: 'string' } },
+        timeout_ms: { type: 'number', minimum: 0 },
+      },
+      required: ['task_ids', 'timeout_ms'],
+    },
+  },
+  {
+    name: 'aa_kill',
+    description: 'Terminate a running background task process (including its process tree on Windows) and persist KILLED status.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        task_id: { type: 'string' },
+      },
+      required: ['task_id'],
+    },
+  },
+  {
     name: 'aa_review',
     description: 'Dispatch a code review to a review_only agent (or a specified agent). Returns severity findings and PASS/WARNING/FAIL verdict written to REVIEW.md. Supports vendor/model/effort override for the review tier.',
     inputSchema: {
@@ -801,6 +1153,10 @@ async function handle(msg) {
       else if (name === 'aa_agents')   result = getAgents();
       else if (name === 'aa_delegate') result = await delegateTask(args);
       else if (name === 'aa_delegate_many') result = await delegateManyTasks(args);
+      else if (name === 'aa_dispatch') result = await dispatchTasks(args);
+      else if (name === 'aa_status')   result = statusTasks(args);
+      else if (name === 'aa_collect')  result = await collectTasks(args);
+      else if (name === 'aa_kill')     result = killTask(args);
       else if (name === 'aa_review')   result = await reviewTask(args);
       else if (name === 'aa_quota')    result = getQuotaStatus(args);
       else { replyErr(id, -32601, `unknown tool: ${name}`); return; }
@@ -827,5 +1183,12 @@ function startServer() {
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  startServer();
+  if (process.argv[2] === '--aa-background') {
+    await runBackgroundTask(process.argv[3]).catch(e => {
+      log(`background task failed: ${e.message}`);
+      process.exitCode = 1;
+    });
+  } else {
+    startServer();
+  }
 }
