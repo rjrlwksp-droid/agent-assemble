@@ -1,6 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
 import {
-  basename,
   dirname,
   extname,
   isAbsolute,
@@ -21,16 +20,10 @@ const PROJECT_MARKERS = [
   "build.gradle", "build.gradle.kts", ".sln",
 ];
 const VERIFY_RE = /\b(pytest|unittest|test|tests|lint|eslint|ruff|flake8|mypy|pyright|tsc|typecheck|build|check|validate|verify|vitest|jest|playwright|cypress|rspec|cargo|gradle|mvn)\b/i;
-const INTERPRETERS = [
-  { extensions: new Set([".py", ".pyw"]), names: /^(?:python(?:\d+(?:\.\d+)?)?|py)$/i },
-  { extensions: new Set([".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"]), names: /^(?:node|nodejs|deno|bun)$/i },
-  { extensions: new Set([".rb"]), names: /^ruby$/i },
-  { extensions: new Set([".php"]), names: /^php$/i },
-  { extensions: new Set([".sh"]), names: /^(?:bash|sh|zsh)$/i },
-  { extensions: new Set([".ps1"]), names: /^(?:pwsh|powershell)$/i },
-  { extensions: new Set([".pl"]), names: /^perl$/i },
-  { extensions: new Set([".lua"]), names: /^lua(?:\d+(?:\.\d+)?)?$/i },
-];
+const INLINE_FLAGS = new Set([
+  "-e", "--eval", "-c", "-p", "--print",
+  "-Command", "-command", "-EncodedCommand", "-encodedcommand",
+]);
 
 function emit(payload) {
   process.stdout.write(`${JSON.stringify(payload)}\n`);
@@ -91,12 +84,6 @@ function cleanArgument(token) {
   return value.replace(/^[([{]+|[\])},]+$/g, "");
 }
 
-function executableName(tokens) {
-  const ignored = new Set(["&", "call", "command", "env"]);
-  const token = tokens.find((value) => value && !ignored.has(value.toLowerCase()) && !/^[;&|]$/.test(value));
-  return basename(token || "").replace(/\.exe$/i, "");
-}
-
 function argumentCandidates(command, cwd) {
   const tokens = tokenize(command);
   let executableSeen = false;
@@ -132,13 +119,6 @@ function nearestProjectRoot(cwd) {
   }
 }
 
-function interpreterCovers(command, changedFiles) {
-  const extensions = changedFiles.map((file) => extname(file).toLowerCase());
-  const executable = executableName(tokenize(command));
-  return INTERPRETERS.some((entry) =>
-    extensions.length > 0 && extensions.every((extension) => entry.extensions.has(extension)) && entry.names.test(executable));
-}
-
 function coverageFor(verification, changedFiles, stopCwd) {
   if (!verification || Number(verification.exit) !== 0) return { via: "none", files: [] };
   const command = String(verification.cmd || verification.command || "");
@@ -156,17 +136,16 @@ function coverageFor(verification, changedFiles, stopCwd) {
   }
   if (direct.length) return { via: "argument", files: direct };
 
+  const tokens = tokenize(command);
+  const inline = tokens.some((token) => INLINE_FLAGS.has(token.split("=")[0]));
   const explicitPathArgument = candidates.some((candidate) => candidate.pathLike);
   const cwdAbsolute = comparable(cwd);
   const projectRoot = nearestProjectRoot(cwd);
-  if (!explicitPathArgument && VERIFY_RE.test(command) && projectRoot === cwdAbsolute
+  if (!inline && !explicitPathArgument && VERIFY_RE.test(command) && projectRoot === cwdAbsolute
       && [...absoluteChanged.values()].every((file) => isContained(file, cwdAbsolute))) {
     return { via: "cwd-project-root", files: [...absoluteChanged.keys()] };
   }
 
-  if (interpreterCovers(command, changedFiles)) {
-    return { via: "interpreter", files: [...absoluteChanged.keys()] };
-  }
   return { via: "none", files: [] };
 }
 
