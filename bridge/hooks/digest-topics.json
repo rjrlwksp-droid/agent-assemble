@@ -1,57 +1,141 @@
 {
+  "_note": "memory-bank(김정완) 온톨로지 호환. Domain/Category 를 명시해 facts 층이 켜지면 승격 가능하게 한다. 온톨로지 Domain 은 LLM 이 런타임 생성하므로 고정 목록을 베끼지 않고 형식만 맞춘다(영어 1~3단어).",
+  "_fact_categories": [
+    "decision",
+    "preference",
+    "pattern",
+    "constraint"
+  ],
   "topics": {
-    "harness": {
+    "Agent Orchestration": {
+      "domain": "Architecture",
+      "category": "Agent Orchestration",
       "patterns": [
-        "\\b(?:harness|test[-\\s]?harness|fixture|fixtures|golden[-\\s]?test|characterization[-\\s]?test)\\b"
+        "\\b(?:aa_delegate|aa_dispatch|aa_steer|delegate|dispatch|orchestrat\\w*|coder-(?:cx|gem|cla)|subagent|sub-agent)\\b",
+        "위임|디스패치|코더 ?슬롯|오케스트|서브에이전트"
       ],
-      "paths": ["harness", "fixtures", "test-fixtures"]
+      "paths": [
+        "aa-mcp",
+        "aa-impl",
+        "adapters/",
+        "aa.config"
+      ]
     },
-    "routing": {
+    "Model Routing": {
+      "domain": "Architecture",
+      "category": "Model Routing",
       "patterns": [
-        "(?:\\b(?:routing|router|dispatch(?:er|ing)?|delegate(?:d|s|ing)?|fallback)\\b|라우팅)"
+        "\\b(?:routing|router|tier|effort|fallback|luna|sol|terra|xhigh|ultra|T[1-5])\\b",
+        "라우팅|계층|모델 ?선택|폴백"
       ],
-      "paths": ["routing", "router", "dispatch", "delegate"]
+      "paths": [
+        "routing.json",
+        "routing-apply"
+      ]
     },
-    "memory": {
+    "Memory Systems": {
+      "domain": "Architecture",
+      "category": "Memory Systems",
       "patterns": [
-        "\\b(?:memory(?:-bank)?|memories|recall|retriev(?:e|al)|context\\s+window)\\b",
-        "메모리"
+        "\\b(?:memory[- ]?bank|digest|ontology|fact|recall|embedding|transcript|incident|ledger|N\\d{1,2})\\b",
+        "메모리|기억|다이제스트|온톨로지|대화록|회수|원장|사고"
       ],
-      "paths": ["memory-bank", ".codex/memories", ".claude/memory"]
+      "paths": [
+        "memory",
+        "session-digest",
+        "digest-topics",
+        "incidents"
+      ]
     },
-    "worktree": {
+    "Harness Governance": {
+      "domain": "Architecture",
+      "category": "Harness Governance",
       "patterns": [
-        "(?:\\b(?:worktree|work\\s+tree|git\\s+worktree)\\b|워크트리)"
+        "\\b(?:harness|merge[- ]?gate|charter|invariant|termination|oracle|done-gate)\\b",
+        "하네스|머지 ?게이트|종료조건|불변식|헌장|오라클"
       ],
-      "paths": ["worktree", "worktrees", ".git/worktrees"]
+      "paths": [
+        "bridge/",
+        "CLAUDE.md",
+        "done-gate",
+        "merge-gate"
+      ]
     },
-    "hooks": {
+    "Hooks": {
+      "domain": "Architecture",
+      "category": "Hooks",
       "patterns": [
-        "(?:\\b(?:hook|hooks|stop\\s+hook|pretool|posttool)\\b|훅)"
+        "\\b(?:hook|PreToolUse|PostToolUse|SessionStart|Stop ?hook|UserPromptSubmit|SubagentStop)\\b",
+        "훅"
       ],
-      "paths": ["bridge/hooks", ".claude/hooks", "hooks"]
+      "paths": [
+        "bridge/hooks",
+        ".claude/hooks",
+        "settings.json"
+      ]
     },
-    "skills": {
+    "Git Worktree": {
+      "domain": "DevOps",
+      "category": "Git Worktree",
       "patterns": [
-        "(?:\\b(?:skill|skills|skill\\.md|plugin)\\b|스킬)"
+        "\\b(?:worktree|aa-recover|aa-gc|orphan|merge-base|commit)\\b",
+        "워크트리|고아|커밋"
       ],
-      "paths": ["SKILL.md", ".codex/skills", ".agents/skills"]
+      "paths": [
+        "aa-worktrees",
+        "aa-recover",
+        "aa-gc"
+      ]
     },
-    "manus": {
-      "patterns": ["\\bmanus\\b", "마누스"],
-      "paths": ["manus"]
-    },
-    "mcp": {
+    "MCP Protocol": {
+      "domain": "Architecture",
+      "category": "MCP Protocol",
       "patterns": [
-        "\\b(?:mcp|mcp__[\\w-]+|model\\s+context\\s+protocol|stdio)\\b"
+        "\\b(?:mcp|jsonrpc|json-rpc|tools/list|stdio|app-server|listChanged|turn/steer|hot ?reload)\\b",
+        "프로토콜|핫리로드|재시작"
       ],
-      "paths": ["mcp__", "aa-mcp", "/mcp/"]
+      "paths": [
+        "mcp__",
+        "aa-mcp",
+        "codex-appserver"
+      ]
     },
-    "benchmark": {
+    "Benchmarking": {
+      "domain": "Testing",
+      "category": "Benchmarking",
       "patterns": [
-        "(?:\\b(?:benchmark|benchmarks|performance|latency|throughput|load\\s+test)\\b|벤치마크)"
+        "\\b(?:benchmark|bench|tokens? used|input_tokens|output_tokens|Pass@\\d)\\b",
+        "벤치|실측|측정|토큰"
       ],
-      "paths": ["benchmark", "benchmarks"]
+      "paths": [
+        "bench",
+        "solfan",
+        "docs/2026-"
+      ]
+    },
+    "Skills": {
+      "domain": "Architecture",
+      "category": "Skills",
+      "patterns": [
+        "\\bSKILL\\.md\\b|\\bskills?\\b",
+        "스킬"
+      ],
+      "paths": [
+        "skills/",
+        "SKILL.md"
+      ]
+    },
+    "External Research": {
+      "domain": "Research",
+      "category": "External Research",
+      "patterns": [
+        "\\b(?:manus|gdrive|rclone|drive\\.google)\\b",
+        "마누스|구글 ?드라이브|반출"
+      ],
+      "paths": [
+        "manus",
+        "gdrive"
+      ]
     }
   }
 }
