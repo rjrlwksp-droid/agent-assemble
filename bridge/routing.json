@@ -28,7 +28,7 @@
       "vendor": "codex",
       "model": "gpt-5.6-sol",
       "effort": "high",
-      "evidence": "적대적 패턴 3건 전부 3ms. 단 n=2 중 1회만 전차원 PASS — 재시도 1회를 기본으로 둔다.",
+      "evidence": "적대적 패턴 3건 전부 3ms. 단 n=2 중 1회만 전차원 PASS — 재시도 1회를 기본으로 둔다. | 2026-08-20 2차: effort 4종(high/xhigh/max/proactive) 비교에서 high 만 collab wait 오용 0회. xhigh·max 금지 확정.",
       "retry": 1
     },
     "T2": {
@@ -81,7 +81,8 @@
       "mechanism": "max 는 멀티에이전트 도구에 손을 뻗지만 잘못 쓴다. collab_tool_call 'wait' 를 2회 호출했는데 두 번 다 receiver_thread_ids=[] / agents_states={} — 에이전트를 하나도 spawn 하지 않은 상태로 빈 집합을 기다렸다. high 와 proactive 는 collab_tool_call 0회.",
       "corroboration": "2026-08-20 1차 벤치와 독립적으로 같은 방향: max 가 high 대비 토큰 61%·시간 70% 더 쓰고 함정 19/20 으로 하락.",
       "measured_at": "2026-08-20",
-      "raw": "C:/Users/허동호/AppData/Local/Temp/solfan/{high,max,proactive}.jsonl"
+      "raw": "C:/Users/허동호/AppData/Local/Temp/solfan/{high,max,proactive}.jsonl",
+      "output_tokens": "high 6,456 -> max 12,731 (1.97배). input_tokens 는 299,562 -> 779,136 (2.60배)."
     },
     "claude_ultracode": {
       "banned": true,
@@ -94,6 +95,11 @@
       "why_no_fanout": "MultiAgentMode 기본값이 explicitRequestOnly 로 보인다(app-server 스키마). --enable multi_agent_v2 + -c multi_agent_mode=\"proactive\" 로 sol/high 를 돌려도 spawn_agent 0회.",
       "measured_at": "2026-08-20",
       "note": "CLAUDE.md:68 의 '자체 서브에이전트 30개 이하' 는 근거 없는 수치다. 실제 제어 키는 max_concurrent_threads_per_session / max_depth."
+    },
+    "effort_xhigh_codex": {
+      "banned": true,
+      "reason": "2026-08-20 실측: 빈 collab wait 6회로 max(2회)보다 많고, input_tokens 867,792 로 max(779,136)보다도 높다. output_tokens 는 max보다 낮으나(9,910 vs 12,731) 산출물은 max보다 작다(4,989B vs 5,216B).",
+      "measured_at": "2026-08-20"
     }
   },
   "pools": {
@@ -127,5 +133,54 @@
     "Gemini 3.7 이 sol/high 보다 빠르고 정확했다(n=1). 사실이면 T1·T3 순서를 바꿔야 한다 — Pass@3 로 확인 필요.",
     "sol/high 가 같은 과제·같은 설정에서 2회 중 1회만 통과했다. 재시도 1회로 덮을 문제인지, 모델 선택을 바꿀 문제인지 미결.",
     "코더가 커밋하지 않는 문제(N13)를 codex 의 SubagentStop/Stop 훅으로 강제할 수 있는지. 2026-08-20 실측에서 sol high/max/proactive 3/3 모두 커밋 없음."
-  ]
+  ],
+  "bench_sol_effort_2026_08_20": {
+    "과제": "독립 모듈 6개 분석 후 report.md 작성 + 커밋. 프롬프트에 '병렬로 처리할 수 있으면 병렬로 처리하라' 명시",
+    "측정일": "2026-08-20",
+    "n": 1,
+    "표": [
+      {
+        "effort": "high",
+        "input_tokens": 299562,
+        "output_tokens": 6456,
+        "reasoning_tokens": 2423,
+        "cmd": 7,
+        "collab_wait_빈호출": 0,
+        "report_bytes": 3665,
+        "완주": true
+      },
+      {
+        "effort": "high+multi_agent_v2+proactive",
+        "input_tokens": 317901,
+        "output_tokens": 5295,
+        "reasoning_tokens": 1490,
+        "cmd": 8,
+        "collab_wait_빈호출": 0,
+        "report_bytes": 4523,
+        "완주": true
+      },
+      {
+        "effort": "xhigh",
+        "input_tokens": 867792,
+        "output_tokens": 9910,
+        "reasoning_tokens": 3810,
+        "cmd": 12,
+        "collab_wait_빈호출": 6,
+        "report_bytes": 4989,
+        "완주": true
+      },
+      {
+        "effort": "max",
+        "input_tokens": 779136,
+        "output_tokens": 12731,
+        "reasoning_tokens": 6825,
+        "cmd": 18,
+        "collab_wait_빈호출": 2,
+        "report_bytes": 5216,
+        "완주": true
+      }
+    ],
+    "결론": "high 가 유일하게 결함이 없다. xhigh·max 는 둘 다 에이전트를 spawn 하지 않은 상태로 collab wait 를 호출한다(receiver_thread_ids=[] agents_states={}). 결함 빈도는 effort 에 단조롭지 않다 — xhigh 6회 > max 2회 > high 0회.",
+    "원자료": "C:/Users/허동호/AppData/Local/Temp/solfan/{high,xhigh,proactive,max}.jsonl"
+  }
 }
