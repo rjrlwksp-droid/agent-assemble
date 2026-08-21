@@ -6,7 +6,12 @@ MB_CONVERTER=${MB_CONVERTER:-$MB_ROOT/bin/openminis-to-jsonl.mjs}
 MB_CLI=${MB_CLI:-$MB_ROOT/app/cli/memory-bank.js}
 MB_CONFIG_DIR=${MB_CONFIG_DIR:-$MB_ROOT}
 RAW_DIR=${RAW_DIR:-$MB_ROOT/sources/openminis}
-PHONE_DIR=${PHONE_DIR:-$RAW_DIR/phone}
+# 색인기(getProjectsDir)와 sync(sync-cli.ts:171)는 ~/.claude/projects 를 하드코딩한다.
+# agent-sources.json 을 읽는 getAgentSources() 는 호출자가 0개다 — 장식이다(2026-08-21 실측).
+# 따라서 변환 결과는 반드시 <projects>/<프로젝트명>/ 에 놓아야 색인된다.
+# sources/openminis/phone/ 에 놓았더니 색인이 24→24 로 전혀 늘지 않았다.
+MB_PROJECTS_DIR=${MB_PROJECTS_DIR:-$HOME/.claude/projects}
+PHONE_DIR=${PHONE_DIR:-$MB_PROJECTS_DIR/openminis}
 PROCESSED_DIR=${PROCESSED_DIR:-$RAW_DIR/_processed}
 NODE_BIN=${NODE_BIN:-node}
 
