@@ -18,6 +18,7 @@ import {
   mkdirSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import { spawn, spawnSync } from 'node:child_process';
@@ -46,6 +47,8 @@ const CODER_CHARTER_PATH = join(HERE, 'bridge', 'charter', 'coder-charter.md');
 // Default timeouts — idle 240000 (120s causes Codex skill warmup deaths).
 const MAX_WALL_MS = Number(process.env.AA_MAX_WALL_MS || 1_800_000);
 const IDLE_MS     = Number(process.env.AA_IDLE_MS     || 240_000);
+export const AUTO_COMMIT_MAX_FILES = Number(process.env.AA_AUTOCOMMIT_MAX_FILES || 100);
+export const AUTO_COMMIT_MAX_BYTES = Number(process.env.AA_AUTOCOMMIT_MAX_BYTES || 10 * 1024 * 1024);
 
 function log(...a) { process.stderr.write(`[aa-mcp] ${a.join(' ')}\n`); }
 
@@ -307,37 +310,95 @@ async function runGit(worktree, args) {
   });
 }
 
-async function autoCommitIfNeeded(worktree, baseCommit) {
-  if (!worktree) return 'none';
+async function resolveBaseCommit(worktree, baseCommit) {
+  if (baseCommit) return { baseCommit, warning: null };
 
-  const status = await runGit(worktree, ['status', '--porcelain', '--untracked-files=all']);
+  const reflog = await runGit(worktree, ['reflog', '--format=%H', '--reverse', 'HEAD']);
+  const candidate = reflog.code === 0
+    ? reflog.stdout.split('\n').map(line => line.trim()).find(Boolean)
+    : null;
+  if (candidate) {
+    const ancestor = await runGit(worktree, ['merge-base', '--is-ancestor', candidate, 'HEAD']);
+    if (ancestor.code === 0) {
+      return { baseCommit: candidate, warning: 'Base commit was recovered from the worktree HEAD reflog.' };
+    }
+  }
+
+  const fallback = await runGit(worktree, ['rev-parse', 'HEAD~1']);
+  if (fallback.code === 0) {
+    return {
+      baseCommit: fallback.stdout.trim(),
+      warning: 'Base commit was unavailable; file_diff uses the HEAD~1 fallback and may omit earlier commits.',
+    };
+  }
+  return {
+    baseCommit: null,
+    warning: 'Base commit was unavailable and no fallback exists; file_diff may be incomplete.',
+  };
+}
+
+function changedFileSummary(worktree, porcelain) {
+  const files = new Set();
+  const records = porcelain.split('\0');
+  for (let i = 0; i < records.length; i += 1) {
+    const record = records[i];
+    if (record.length < 4) continue;
+    const path = record.slice(3);
+    if (path && path !== '.serena' && path !== '.agents' && !path.startsWith('.serena/') && !path.startsWith('.agents/')) {
+      files.add(path);
+    }
+    if (record[0] === 'R' || record[0] === 'C' || record[1] === 'R' || record[1] === 'C') i += 1;
+  }
+  let bytes = 0;
+  for (const path of files) {
+    try { bytes += statSync(join(worktree, path)).size; } catch { /* Deleted files have no bytes to count. */ }
+  }
+  return { files: files.size, bytes };
+}
+
+async function autoCommitIfNeeded(worktree, baseCommit, taskStatus) {
+  if (!worktree) return { committedBy: 'none', warning: null };
+
+  const status = await runGit(worktree, ['status', '--porcelain=v1', '-z', '--untracked-files=all']);
   if (status.code !== 0) {
     log(`autocommit status failed: ${status.stderr || status.stdout}`);
-    return 'none';
+    return { committedBy: 'none', warning: 'Auto-commit could not inspect worktree changes.' };
   }
+  const resolvedBase = await resolveBaseCommit(worktree, baseCommit);
   if (!status.stdout.trim()) {
     const head = await runGit(worktree, ['rev-parse', 'HEAD']);
-    return head.code === 0 && baseCommit && head.stdout.trim() !== baseCommit ? 'coder' : 'none';
+    return {
+      committedBy: head.code === 0 && resolvedBase.baseCommit && head.stdout.trim() !== resolvedBase.baseCommit ? 'coder' : 'none',
+      warning: resolvedBase.warning,
+    };
   }
 
-  const add = await runGit(worktree, ['add', '-A']);
+  const summary = changedFileSummary(worktree, status.stdout);
+  const warning = summary.files > AUTO_COMMIT_MAX_FILES || summary.bytes > AUTO_COMMIT_MAX_BYTES
+    ? `Auto-commit includes ${summary.files} files / ${summary.bytes} bytes, exceeding AUTO_COMMIT_MAX_FILES=${AUTO_COMMIT_MAX_FILES} or AUTO_COMMIT_MAX_BYTES=${AUTO_COMMIT_MAX_BYTES}.`
+    : resolvedBase.warning;
+  const add = await runGit(worktree, ['add', '-A', '--', '.', ':!.serena', ':!.agents']);
   const commit = add.code === 0
-    ? await runGit(worktree, ['commit', '-m', 'chore(aa): auto-commit coder changes'])
+    ? await runGit(worktree, ['-c', 'user.name=AA AutoCommit', '-c', 'user.email=aa@local', 'commit', '-m', `chore(aa): auto-commit coder changes [${taskStatus}]`])
     : add;
-  if (commit.code === 0) return 'aa-autocommit';
+  if (commit.code === 0) return { committedBy: 'aa-autocommit', warning };
 
   log(`autocommit failed: ${commit.stderr || commit.stdout}`);
-  return 'none';
+  return { committedBy: 'none', warning: warning || 'Auto-commit failed; changes remain in the worktree.' };
 }
 
 async function summarizeDiff(worktree, baseCommit) {
-  if (!worktree) return '';
+  if (!worktree) return { stat: '', warning: null };
   const head = await runGit(worktree, ['rev-parse', 'HEAD']);
-  if (head.code !== 0) return '';
+  if (head.code !== 0) return { stat: '', warning: 'Unable to resolve worktree HEAD for file_diff.' };
 
-  const ref = baseCommit && head.stdout.trim() !== baseCommit ? `${baseCommit}..HEAD` : 'HEAD';
+  const resolvedBase = await resolveBaseCommit(worktree, baseCommit);
+  const ref = resolvedBase.baseCommit ? `${resolvedBase.baseCommit}..HEAD` : 'HEAD';
   const stat = await runGit(worktree, ['--no-pager', 'diff', '--stat', ref, '--', '.', ':!.serena', ':!.agents']);
-  return stat.code === 0 ? stat.stdout : '';
+  return {
+    stat: stat.code === 0 ? stat.stdout : '',
+    warning: stat.code === 0 ? resolvedBase.warning : 'Unable to calculate file_diff.',
+  };
 }
 
 
@@ -604,9 +665,7 @@ async function delegateTask(args) {
   if (!last) return { error: 'No chain entries available.' };
 
   const { out, status, entry } = last;
-  const committed_by = status === 'SUCCESS'
-    ? await autoCommitIfNeeded(out.worktree, out.baseCommit)
-    : 'none';
+  const autoCommit = await autoCommitIfNeeded(out.worktree, out.baseCommit, status);
   const fileDiff = await summarizeDiff(out.worktree, out.baseCommit);
   const recover_cmd  = out.worktree
     ? `node "${join(HERE, 'bridge', 'tools', 'aa-recover.mjs')}" --worktree "${out.worktree}" --dest "${cwd}" --apply`
@@ -631,8 +690,10 @@ async function delegateTask(args) {
     worktree: out.worktree,
     branch: out.branch,
     files_changed: out.diffInfo.files,
-    file_diff: fileDiff,
-    committed_by,
+    file_diff: fileDiff.stat,
+    file_diff_warning: fileDiff.warning || undefined,
+    auto_commit_warning: autoCommit.warning || undefined,
+    committed_by: autoCommit.committedBy,
     merge_cmd,
     recover_cmd,
     discard_cmd,
