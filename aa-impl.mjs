@@ -41,6 +41,7 @@ const SHIM_PATH = join(HERE, 'aa-mcp.mjs');
 
 const STATE_PATH = process.env.AA_STATE || join(HERE, '.aa-state.json');
 const STATE_LOCK_PATH = `${STATE_PATH}.lock`;
+const CODER_CHARTER_PATH = join(HERE, 'bridge', 'charter', 'coder-charter.md');
 
 // Default timeouts — idle 240000 (120s causes Codex skill warmup deaths).
 const MAX_WALL_MS = Number(process.env.AA_MAX_WALL_MS || 1_800_000);
@@ -279,6 +280,15 @@ function newTaskId() {
   return `t_${stamp}_${TASK_SEQ}`;
 }
 
+// ─── Coder prompt ────────────────────────────────────────────────────────────
+export function composeCoderPrompt(task) {
+  try {
+    return `${readFileSync(CODER_CHARTER_PATH, 'utf8').trimEnd()}\n\n${task}`;
+  } catch {
+    return task;
+  }
+}
+
 // ─── computeDiff ─────────────────────────────────────────────────────────────
 async function computeDiff(worktree) {
   const run = args => runProc('git', ['-C', worktree, ...args], {
@@ -291,12 +301,54 @@ async function computeDiff(worktree) {
   return { diff: diff.stdout, files };
 }
 
+async function runGit(worktree, args) {
+  return runProc('git', ['-C', worktree, ...args], {
+    cwd: worktree, env: process.env, wallMs: 30_000, idleMs: 30_000,
+  });
+}
+
+async function autoCommitIfNeeded(worktree, baseCommit) {
+  if (!worktree) return 'none';
+
+  const status = await runGit(worktree, ['status', '--porcelain', '--untracked-files=all']);
+  if (status.code !== 0) {
+    log(`autocommit status failed: ${status.stderr || status.stdout}`);
+    return 'none';
+  }
+  if (!status.stdout.trim()) {
+    const head = await runGit(worktree, ['rev-parse', 'HEAD']);
+    return head.code === 0 && baseCommit && head.stdout.trim() !== baseCommit ? 'coder' : 'none';
+  }
+
+  const add = await runGit(worktree, ['add', '-A']);
+  const commit = add.code === 0
+    ? await runGit(worktree, ['commit', '-m', 'chore(aa): auto-commit coder changes'])
+    : add;
+  if (commit.code === 0) return 'aa-autocommit';
+
+  log(`autocommit failed: ${commit.stderr || commit.stdout}`);
+  return 'none';
+}
+
+async function summarizeDiff(worktree, baseCommit) {
+  if (!worktree) return '';
+  const head = await runGit(worktree, ['rev-parse', 'HEAD']);
+  if (head.code !== 0) return '';
+
+  const ref = baseCommit && head.stdout.trim() !== baseCommit ? `${baseCommit}..HEAD` : 'HEAD';
+  const stat = await runGit(worktree, ['--no-pager', 'diff', '--stat', ref, '--', '.', ':!.serena', ':!.agents']);
+  return stat.code === 0 ? stat.stdout : '';
+}
+
 
 // ─── dispatchChainEntry ──────────────────────────────────────────────────────
 // Dispatches ONE chain entry (tier). Returns { result, worktree, branch, verdict, diffInfo, rawTail }.
 async function dispatchChainEntry(entry, agentId, task, cwd, sessionId, timerOpts) {
   const { vendor, model, effort, cliModel } = entry;
   const tierId = `${agentId}-${vendor}-${(model || '').replace(/[^a-zA-Z0-9]/g, '_').slice(0, 20)}`;
+  const base = await runGit(cwd, ['rev-parse', 'HEAD']);
+  const baseCommit = base.code === 0 ? base.stdout.trim() : null;
+  const coderTask = composeCoderPrompt(task);
 
   if (vendor === 'antigravity') {
     const tierObj = {
@@ -306,17 +358,17 @@ async function dispatchChainEntry(entry, agentId, task, cwd, sessionId, timerOpt
       cliModel: cliModel || model || '',
       effort: effort || null,
     };
-    return dispatchAgy(tierObj, task, cwd, sessionId, computeDiff, timerOpts);
+    return { ...await dispatchAgy(tierObj, coderTask, cwd, sessionId, computeDiff, timerOpts), baseCommit };
   }
 
   if (vendor === 'codex') {
     const tierObj = { id: tierId, vendor, model: model || 'gpt-5.5', effort: effort || null };
-    return dispatchCodex(tierObj, task, cwd, sessionId, computeDiff, timerOpts);
+    return { ...await dispatchCodex(tierObj, coderTask, cwd, sessionId, computeDiff, timerOpts), baseCommit };
   }
 
   if (vendor === 'claude') {
     const tierObj = { id: tierId, vendor, model: model || null, effort: effort || null };
-    return dispatchClaude(tierObj, task, cwd, sessionId, computeDiff, timerOpts);
+    return { ...await dispatchClaude(tierObj, coderTask, cwd, sessionId, computeDiff, timerOpts), baseCommit };
   }
 
   return {
@@ -324,6 +376,7 @@ async function dispatchChainEntry(entry, agentId, task, cwd, sessionId, timerOpt
     worktree: null, branch: null,
     verdict: { verdict: 'DEAD', reason: `Unknown vendor '${vendor}'`, reset_hint: null },
     diffInfo: { diff: '', files: [] },
+    baseCommit,
     rawTail: '',
   };
 }
@@ -551,8 +604,10 @@ async function delegateTask(args) {
   if (!last) return { error: 'No chain entries available.' };
 
   const { out, status, entry } = last;
-  const diff = out.diffInfo.diff || '';
-  const DIFF_CAP = Number(process.env.AA_DIFF_CAP || 12_000);
+  const committed_by = status === 'SUCCESS'
+    ? await autoCommitIfNeeded(out.worktree, out.baseCommit)
+    : 'none';
+  const fileDiff = await summarizeDiff(out.worktree, out.baseCommit);
   const recover_cmd  = out.worktree
     ? `node "${join(HERE, 'bridge', 'tools', 'aa-recover.mjs')}" --worktree "${out.worktree}" --dest "${cwd}" --apply`
     : null;
@@ -576,9 +631,8 @@ async function delegateTask(args) {
     worktree: out.worktree,
     branch: out.branch,
     files_changed: out.diffInfo.files,
-    file_diff: diff.length > DIFF_CAP
-      ? `${diff.slice(0, DIFF_CAP)}\n...(truncated, ${diff.length} chars total)`
-      : diff,
+    file_diff: fileDiff,
+    committed_by,
     merge_cmd,
     recover_cmd,
     discard_cmd,

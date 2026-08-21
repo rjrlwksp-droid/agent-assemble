@@ -26,8 +26,7 @@
         "\\b(explore|investigate|analy[sz]e|inspect|trace|locate)\\b"
       ],
       "inject": [
-        "delegation_contract",
-        "charter"
+        "delegation_contract"
       ],
       "priority": 100
     },
@@ -57,8 +56,7 @@
       ],
       "inject": [
         "worktree_paths",
-        "delegation_contract",
-        "charter"
+        "delegation_contract"
       ],
       "priority": 100
     },
@@ -83,9 +81,7 @@
         "(리뷰|검토|점검|감사|진단).*(해|줘|주세요|하라)",
         "\\b(review|audit|check|verify|assess)\\b"
       ],
-      "inject": [
-        "charter"
-      ],
+      "inject": [],
       "priority": 100
     },
     "deploy": {
@@ -110,8 +106,7 @@
         "\\b(deploy|commit|push|merge|release|publish)\\b"
       ],
       "inject": [
-        "worktree_paths",
-        "charter"
+        "worktree_paths"
       ],
       "priority": 100
     },
