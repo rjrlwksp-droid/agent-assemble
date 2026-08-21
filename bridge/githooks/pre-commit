@@ -1,0 +1,8 @@
+#!/bin/sh
+# pre-commit: Git hook to block commits modifying protected paths
+
+HOOK_DIR="$(cd "$(dirname "$0")" && pwd)"
+if [ -f "$HOOK_DIR/lib-protected.sh" ]; then
+  . "$HOOK_DIR/lib-protected.sh"
+  check_protected_paths "pre-commit" "Commit" "git commit"
+fi
