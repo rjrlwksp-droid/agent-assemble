@@ -57,7 +57,7 @@ memory-sync.mjs       MEMORY_SYNC_OFF=1
 ```
 bridge/tools/mb-llm-shim.mjs      아직 memory-bank 에 연결 안 함
 bridge/tools/mb-search.sh         오라클에만 있고 로컬 배선 없음(정상 — 원격용)
-bridge/tools/validate_manifests.py  fanout 매니페스트 검사기, 호출 지점 없음
+bridge/tools/validate_manifests.py  fanout 매니페스트 검사기 (호출 지점 없으며 실제 레포에 존재하지 않는다)
 ```
 
 앞의 둘은 원격 자산이라 로컬 배선이 없는 게 맞다. **세 번째가 진짜 미배선**이다.
@@ -92,7 +92,7 @@ bridge/tools/validate_manifests.py  fanout 매니페스트 검사기, 호출 지
 | 3 | **기준표에 1·2·4점 정의 추가** | 채점이 재현되지 않으면 다음 채점과 비교할 수 없다 | 문서 수정 |
 | 4 | **`CLAUDE.md` 규칙 재분류** | 축1의 분모를 고정해야 개선을 잴 수 있다 | 1회 감사 |
 | 5 | **관측 레코드에 `scope`/`denominator` 추가** | 축8. 분모 없는 관측은 오늘 마누스 건에서 이미 당했다 | 원장 스키마 |
-| 6 | `validate_manifests.py` 배선 또는 삭제 | 축5. 안 부르는 검사기는 장식이다 | 판단 1회 |
+| 6 | `validate_manifests.py` 정정 또는 삭제 | 축5. 실제 레포에 존재하지 않는다 (유령 도구) | 판단 1회 |
 
 **1번만 해도 축2가 1→3점이 되어 총점 21→23이 된다.**
 
