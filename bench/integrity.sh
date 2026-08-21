@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # 2026-08-21 세션 무결성 검사 — 오늘 주장한 모든 수치를 재측정한다.
-# 기대값이 2026-08-21 시점으로 박혀 있다. 숫자를 바꾸는 변경을 했으면 여기도 같이 고쳐라 —
-# 말없이 달라지면 그게 회귀 신호다. 세션 말에 수동 실행한다.
+# 일회성. 두 번 쓸모가 증명되기 전에는 레포로 승격하지 않는다.
 cd "/c/Users/허동호/AA" || exit 1
 P=0; F=0
 chk() { # chk "설명" "기대" "실제"
@@ -101,6 +100,18 @@ chk "JSON 파싱 실패" "0" "$jbad"
 echo "── L. 원장 정합성 ──"
 chk "malformed" "0" "$(node bridge/incidents/cli.mjs status | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).malformed))')"
 chk "원장 JSONL 파싱" "0" "$(node -e "const l=require('fs').readFileSync('C:/Users/허동호/.claude/incidents.jsonl','utf8').split(/\r?\n/).filter(Boolean);let b=0;for(const x of l){try{JSON.parse(x)}catch{b++}}console.log(b)")"
+
+echo "── N. 자동커밋 무조건화(목표1) ──"
+chk "add exclude pathspec 제거" "0" "$(sed -n '/async function autoCommitIfNeeded/,/^}/p' aa-impl.mjs | grep -c ':!.serena')"
+chk "no-verify 배선" "1" "$(grep -c 'no-verify' aa-impl.mjs)"
+chk "fileDiff fallback 존재" "1" "$(grep -c 'fileDiff:' aa-impl.mjs)"
+
+echo "── O. 사례 라우팅(목표2) ──"
+chk "cases 배선" "9" "$(node -e "console.log(require('./bridge/hooks/prompt-rules.json').cases.length)")"
+chk "route-check 러너 존재" "0" "$(node --check bench/route-check.mjs 2>&1 | wc -l)"
+chk "시나리오 수" "28" "$(node -e "console.log(require('./bench/route-scenarios.json').scenarios.length)")"
+chk "라우팅 재현율(양성 다 발동)" "PASS" "$(node bench/route-check.mjs 2>/dev/null | grep -cE '^[GN][0-9]+ +[0-9]+ +[0-9]+ +[1-9]' >/dev/null && echo CHECK; node bench/route-check.mjs 2>/dev/null | awk '/^[GN][0-9]/{if($4!=0)f=1}END{print f?"FN있음":"PASS"}')"
+chk "다의어 트리거 3개 제거" "false false false" "$(node -e "const c=require('./bridge/hooks/prompt-rules.json').cases;const g=i=>c.find(x=>x.id===i).triggers;console.log(g('N18').includes('패턴'),g('G7').includes('훅'),g('N23').includes('없다'))")"
 
 echo "── M. 격리 위반 흔적 ──"
 chk "레포 미추적 파일(systemd 제외)" "0" "$(git status --porcelain | grep '^??' | grep -v systemd | wc -l)"
