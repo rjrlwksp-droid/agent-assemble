@@ -16,7 +16,12 @@ done
 
 OM_SKILL_DIR="${OM_SKILL_DIR:-$HOME/openminis/skills/openminis-memory-bank}"
 OM_BIN_DIR="${OM_BIN_DIR:-$HOME/openminis/bin}"
-UPLOAD_KEY="${UPLOAD_KEY:-$HOME/.ssh/openminis_upload}"
+UPLOAD_KEY="${UPLOAD_KEY:-}"
+if [ -z "$UPLOAD_KEY" ]; then
+  for k in "$HOME/.ssh/mb_upload" "$HOME/.ssh/openminis_upload"; do
+    if [ -f "$k" ]; then UPLOAD_KEY="$k"; break; fi
+  done
+fi
 SEARCH_KEY="$HOME/.ssh/mb_search_key"
 REMOTE_HOST="ubuntu@100.95.145.114"
 
@@ -28,6 +33,16 @@ if [ "$DRY_RUN" -eq 1 ]; then
   echo "[4/5] PM 이 오라클 authorized_keys 에 이 공개키를 등록해야 mb_search 가 열린다"
   echo "[5/5] ssh -i ~/.ssh/mb_search_key ubuntu@100.95.145.114 \"테스트 검색어\""
   exit 0
+fi
+
+# 업로드 키 사전검사 — 없으면 무엇이 있는지 보여주고 멈춘다.
+if [ -z "$UPLOAD_KEY" ] || [ ! -f "$UPLOAD_KEY" ]; then
+  echo "BOOTSTRAP_FAIL reason=업로드용 개인키를 찾지 못했다"
+  echo "  찾아본 곳: $HOME/.ssh/mb_upload, $HOME/.ssh/openminis_upload"
+  echo "  $HOME/.ssh 안의 파일:"
+  ls -1 "$HOME/.ssh" 2>/dev/null || echo "    (디렉터리 없음)"
+  echo "  다른 이름이면: UPLOAD_KEY=$HOME/.ssh/<이름> sh $0"
+  exit 1
 fi
 
 # Step 1: SSH key generation (idempotent)
