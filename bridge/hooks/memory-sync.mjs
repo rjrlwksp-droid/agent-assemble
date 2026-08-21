@@ -30,6 +30,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
 import { spawn, spawnSync } from 'node:child_process';
+import { stripBom } from './lib/stdin.mjs';
 
 if (process.env.MEMORY_SYNC_OFF === '1') process.exit(0);
 

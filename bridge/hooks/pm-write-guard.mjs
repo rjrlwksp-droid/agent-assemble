@@ -8,6 +8,7 @@ import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { dirname, extname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseJson, readStdinSync } from "./lib/stdin.mjs";
 
 if (process.env.PM_WRITE_GUARD_OFF === "1") process.exit(0);
 
@@ -159,7 +160,7 @@ function targetFrom(toolInput) {
 function main() {
   let input;
   try {
-    input = JSON.parse(readFileSync(0, "utf8"));
+    input = parseJson(readStdinSync(0));
   } catch {
     return pass();
   }

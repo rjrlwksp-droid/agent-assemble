@@ -17,6 +17,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { readStdinSync, parseJson } from './lib/stdin.mjs';
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_TOPICS_PATH = path.join(MODULE_DIR, 'digest-topics.json');
@@ -389,9 +390,9 @@ function newestTranscript() {
 function readHookInput(allowRead) {
   if (!allowRead || process.stdin.isTTY) return {};
   try {
-    const raw = fs.readFileSync(0, 'utf8').trim();
+    const raw = readStdinSync(0).trim();
     if (!raw) return {};
-    const parsed = JSON.parse(raw);
+    const parsed = parseJson(raw);
     return parsed && typeof parsed === 'object' ? parsed : {};
   } catch {
     return {};

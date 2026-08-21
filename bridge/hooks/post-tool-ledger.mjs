@@ -5,6 +5,7 @@ import {
   mergeWriteLedger,
   utcNow,
 } from "./lib/ledger.mjs";
+import { readInputSync } from "./lib/stdin.mjs";
 
 const EDIT_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
 const SHELL_TOOLS = new Set(["Bash", "PowerShell"]);
@@ -14,8 +15,7 @@ function emit(payload) {
 }
 
 function readInput() {
-  const parsed = JSON.parse(readFileSync(0, "utf8"));
-  return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  return readInputSync();
 }
 
 function changedPaths(input) {

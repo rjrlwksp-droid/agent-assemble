@@ -20,6 +20,7 @@ import { readFileSync, readdirSync, existsSync } from "node:fs";
 import { resolve, basename, dirname, join } from "node:path";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { parseJson, readStdinSync } from "./lib/stdin.mjs";
 
 if (process.env.FROZEN_GUARD_OFF === "1") process.exit(0);
 
@@ -495,7 +496,7 @@ function checkFileWriteTool(tool, toolInput, rules) {
 function main() {
   let input;
   try {
-    input = JSON.parse(readFileSync(0, "utf-8"));
+    input = parseJson(readStdinSync(0));
   } catch {
     return pass();
   }

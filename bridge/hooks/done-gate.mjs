@@ -13,6 +13,7 @@ import {
   mergeWriteLedger,
   readLedger,
 } from "./lib/ledger.mjs";
+import { readInputSync } from "./lib/stdin.mjs";
 
 const MAX_BLOCKS = 2;
 const STATE_CHANGE_TOOLS = ["Write", "Edit", "NotebookEdit"];
@@ -32,10 +33,7 @@ function emit(payload) {
 }
 
 function readInput() {
-  const raw = readFileSync(0, "utf8");
-  if (!raw.trim()) return {};
-  const value = JSON.parse(raw);
-  return value && typeof value === "object" && !Array.isArray(value) ? value : {};
+  return readInputSync();
 }
 
 function comparable(value) {
@@ -206,7 +204,17 @@ function main() {
 
   const ledger = readLedger(input);
   const changedFiles = ledger.changed_files.filter((value) => typeof value === "string" && value.trim());
-  const codeFiles = changedFiles.filter((file) => classifyPath(file) === "code");
+  const stopCwd = typeof input.cwd === "string" ? input.cwd : process.cwd();
+  const codeFiles = changedFiles.filter((file) => {
+    if (classifyPath(file) !== "code") return false;
+    const absPath = absoluteFile(file, stopCwd);
+    const norm = file.replace(/\\/g, "/");
+    if (!existsSync(absPath) && !norm.startsWith("bench/fixtures/") && !norm.includes("/bench/fixtures/")) {
+      process.stderr.write(`[done-gate] skipping non-existent file: ${file}\n`);
+      return false;
+    }
+    return true;
+  });
   const verifications = ledger.verifications.map((verification) => ({
     ...verification,
     coverage: coverageFor(verification, codeFiles, typeof input.cwd === "string" ? input.cwd : process.cwd()),

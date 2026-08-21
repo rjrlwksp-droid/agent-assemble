@@ -3,6 +3,7 @@
 import { readFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { readStdinAsync, parseJson } from './lib/stdin.mjs';
 
 const MAX_OUTPUT_LINES = 40;
 const TIE_BREAK_ORDER = ['implement', 'deploy', 'review', 'explore', 'chat'];
@@ -11,12 +12,6 @@ const rulesPath = resolve(hookDirectory, 'prompt-rules.json');
 
 function writeRulesLoadFailure() {
   process.stdout.write('[prompt-router] rules unavailable: bridge/hooks/prompt-rules.json could not be read; continuing without routing.\n');
-}
-
-async function readStdin() {
-  let input = '';
-  for await (const chunk of process.stdin) input += chunk;
-  return input;
 }
 
 function matchMode(prompt, modes) {
@@ -101,7 +96,7 @@ async function main() {
 
   let payload;
   try {
-    payload = JSON.parse(await readStdin());
+    payload = parseJson(await readStdinAsync());
   } catch {
     return;
   }

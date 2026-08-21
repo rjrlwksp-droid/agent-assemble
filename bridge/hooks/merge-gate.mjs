@@ -31,6 +31,7 @@ import { readFileSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { parseJson, readStdinSync } from "./lib/stdin.mjs";
 
 if (process.env.MERGE_GATE_OFF === "1") process.exit(0);
 
@@ -215,7 +216,7 @@ function checkProtectedPaths(command, tokens) {
 
 function main() {
   let input;
-  try { input = JSON.parse(readFileSync(0, "utf-8")); } catch { return pass(); }
+  try { input = parseJson(readStdinSync(0)); } catch { return pass(); }
   const tool = input.tool_name || "";
   if (tool !== "Bash" && tool !== "PowerShell") return pass();
 
