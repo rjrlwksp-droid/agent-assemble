@@ -47,7 +47,7 @@
 | 13 | 작업을 슬롯 수만큼 파일 단위 비충돌 분해하는 PM 원칙 (`CLAUDE.md:63`) | **[선언만]** | `CLAUDE.md:63`<br>분해 지침. 중복 파일 전달 여부를 디스패치 시점에 검증하는 훅 없음. |
 | 14 | 상향 트리거 판별 기준 (성능/자원 한계, 순서 규칙, 최악 입력 방어) (`CLAUDE.md:65`) | **[선언만]** | `CLAUDE.md:65`<br>난이도 판단 가이드. |
 | 15 | 고유 `task_id` 기반 worktree 격리 및 `git worktree add` 뮤텍스 직렬화 (`CLAUDE.md:67`) | **[강제됨]** | `adapters/agy.mjs:42-49, 260-286`<br>`withWorktreeMutex()`로 `.git` 락 경합 방지 및 `aa-worktrees/{task_id}/...` 고유 경로 생성 강제. |
-| 16 | effort `ultra` 절대 금지 (`CLAUDE.md:68`) | **[선언만]** | `CLAUDE.md:68` (단, `bridge/tools/validate_manifests.py`는 실제 레포에 존재하지 않는다)<br>`aa-mcp.mjs` 디스패치 시 `ultra`를 차단하지 않음. |
+| 16 | effort `ultra` 절대 금지 (`CLAUDE.md:68`) | **[선언만]** | `CLAUDE.md:68`<br>`aa-mcp.mjs` 디스패치 시 `ultra`를 차단하지 않음. |
 | 17 | sol effort `max` 허용하되 자체 서브에이전트 30개 이하 (`CLAUDE.md:68`) | **[선언만]** | `CLAUDE.md:68`<br>서브에이전트 개수 계측/제한 메커니즘 부재. |
 | 18 | 모델/강도 오버라이드 및 `tier: 2` 폴백 차단 지원 (`CLAUDE.md:69`) | **[강제됨]** | `aa-mcp.mjs:387-398, 423`<br>`args.vendor`, `args.model`, `args.effort`, `args.tier` 인자 파싱 및 체인 적용 구현. |
 | 19 | Gemini `idle_ms` 600s 상향 설정 (`CLAUDE.md:70`) | **[강제됨]** | `aa.config.jsonc:62`, `aa-mcp.mjs:404`<br>`timeouts.idle_ms: 600000` 설정 로드 및 프로세스 타이머 반영. |
@@ -72,7 +72,7 @@
 | 38 | PM 직접 수행 허용 4: 의사결정 · 아키텍처 · 검증 하네스 (`CLAUDE.md:105`) | **[선언만]** | `CLAUDE.md:105`<br>허용 범위 선언. |
 | 39 | 완료 보고 시 변경 내역, 실행 명령, 출력 증거 필수 명시 (`CLAUDE.md:109-110`) | **[관측됨]** / **[강제됨]** | `.claude/hooks/post-tool-ledger.mjs:96-124`, `.claude/hooks/done-gate.mjs:191-222`<br>`post-tool-ledger`가 모든 도구 호출 및 커맨드 exit code 기록([관측됨]). `done-gate`가 코드 수정 후 exit 0 검증 미수행 시 Stop을 최대 2회 block([강제됨]). 텍스트 보고서 작성 자체는 [선언만]. |
 | 40 | 위임 계약 5칸([전제], [범위], [입력], [기대출력], [종료조건]) 필수 작성 (`CLAUDE.md:112-122`) | **[선언만]** | `CLAUDE.md:112-122`<br>`aa-mcp.mjs`의 `delegateTask`는 프롬프트 문자열 포맷을 검증하지 않음. |
-| 41 | 코더 자체 단위 테스트 통과를 종료조건으로 사용 금지 (PM 독립 재현 명령 요구) (`CLAUDE.md:124`) | **[선언만]** | `CLAUDE.md:124` (단, `bridge/tools/validate_manifests.py`는 실제 레포에 존재하지 않는다)<br>프롬프트 작성 지침. |
+| 41 | 코더 자체 단위 테스트 통과를 종료조건으로 사용 금지 (PM 독립 재현 명령 요구) (`CLAUDE.md:124`) | **[선언만]** | `CLAUDE.md:124`<br>프롬프트 작성 지침. |
 | 42 | agy exit 0 + 빈 diff는 완료 아님 (SILENT_BAIL 판정 및 재시도) (`CLAUDE.md:126`) | **[강제됨]** | `adapters/agy.mjs:214-223`, `adapters/claude.mjs:67-74`<br>`classifyAgy` 및 `classifyClaude`에서 exit 0이어도 RESULT_OK나 diff가 없으면 SILENT_BAIL로 분류하고 다음 체인 시도. |
 | (추가) | status TIMEOUT이어도 diff가 있으면 보존 및 반환 (`CLAUDE.md:127`) | **[강제됨]** | `adapters/agy.mjs:337-338`, `aa-mcp.mjs:484-489`<br>타임아웃 발생 시에도 `computeDiff(worktree)`를 실행하여 diff 정보를 결과에 포함하여 반환. |
 | (추가) | Phase 0: 모호한 요청은 `deep-interview` 스킬 선행 실행 (`CLAUDE.md:131`) | **[선언만]** | `CLAUDE.md:131`<br>스킬 호출 권장 지침. |
@@ -144,7 +144,7 @@
 | `bridge/charter/coder-charter.md` | 코더 에이전트의 작업 지침 및 격리/검증 헌장 선언 | `aa-mcp.mjs` 및 `adapters/*.mjs`의 프롬프트 생성 로직(`buildPrompt`)에 주입되지 않음. 코더 슬롯(codex, agy, claude)으로 전달되는 프롬프트는 단순 task 문자열과 워크스페이스 경로만 포함하므로 코더는 헌장을 인지하지 못함. |
 | `bridge/hooks/` 전체 (`done-gate.mjs`, `frozen-guard.mjs`, `post-tool-ledger.mjs`, `lib/ledger.mjs`) | 하네스 가드레일 및 검증 훅 | 실제 구동되는 훅은 `C:/Users/허동호/.claude/settings.json`에 정의된 `C:/Users/허동호/.claude/hooks/` 경로의 파일들임. `AA/bridge/hooks/`는 저장소 내 보관용 복사본이며 어떤 런타임 설정에도 배선되어 있지 않음. |
 | `bridge/skills/aa-fanout/SKILL.md` | 매니페스트 기반 대규모 작업 분할 및 디스패치 스킬 | `~/.claude/skills/`나 `~/.gemini/antigravity-cli/skills` 등 에이전트의 기본 스킬 디렉터리에 등록(심링크 또는 복사)되어 있지 않음. 사용자가 직접 경로를 열어보지 않는 한 스킬로 자동 인식되지 않음. |
-| `bridge/tools/validate_manifests.py` (실제 레포에 존재하지 않는다) | 매니페스트 JSON 스키마 및 불변식 검증 도구 (유령 도구) | 레포에 파일도 함수도 존재하지 않는다. |
+| `bridge/tools/validate_manifests.py` (5,133 bytes, 커밋 0c77c35) | 매니페스트 JSON 스키마 및 불변식 검증 도구 | 파일은 실재하나 호출자 0건 — 2026-08-21 삭제. 결과는 docs/tool-triage-2026-08-21.md 에 보존. |
 | `bridge/README.md` | 브릿지 아키텍처 및 `aa-run` 사용법 설명 문서 | 정적 마크다운 문서로 런타임 배선 없음. |
 
 *(참고: `bridge/fanout.schema.json`은 `.claude/hooks/frozen-guard.mjs:148`에 내장 보호 규칙으로 배선되어 있으며, `bridge/manifests/*.json` 7개 파일은 `.claude/hooks/frozen-guard.mjs:159`에서 런타임에 읽혀 frozen/readonly 규칙으로 등록됨)*

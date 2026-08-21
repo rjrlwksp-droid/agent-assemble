@@ -26,7 +26,7 @@
 삭제한 4개(`commit-compliance` `memory-budget` `state-hygiene` `routing-apply`)는
 `~/.claude/settings.json` 등록 0건 · 레포 내 호출자 0건인 일회성 감사기였다.
 산출 수치는 `docs/tool-triage-2026-08-21.md` 로 옮겨 보존했다. **코드는 지우고 결과는 남겼다.**
-`validate_manifests` 는 파일도 함수도 존재한 적이 없는 유령이었고 문서 3곳의 언급을 정정했다.
+`validate_manifests.py` 는 호출자 0건이라 같이 지웠다. **최초 조사에서 이것을 "파일이 존재하지 않는 유령"이라고 단정했는데 틀렸다** — grep 확장자에 `.py` 를 빼먹었고, 파일은 5,133 bytes 로 실재했다(커밋 `0c77c35`). 무결성 검사에서 잡아 문서 4곳을 되정정했다(N23).
 
 ---
 

@@ -12,4 +12,4 @@
 | `bridge/tools/steer-smoke.mjs` | 유지 | settings.json 등록 0건, PM 유지 결정 완료 | 하네스 조종 스모크 테스트용 자산 (`docs/HANDOFF-2026-08-21.md:25`) |
 | `bridge/tools/openminis-to-jsonl.mjs` | 유지 | settings.json 등록 0건, PM 유지 결정 완료 | OpenMinis 데이터 JSONL 변환기 |
 | `bridge/tools/resolve-models.mjs` | 유지 | settings.json 등록 0건, PM 유지 결정 완료 | Primary 모델 429/타임아웃 발생 시 지정 폴백 체인 동적 전환 (`docs/past-failures-archive.md:38`) |
-| `bridge/tools/validate_manifests.py` | 유령 | settings.json 등록 0건, 레포 내 파일/함수 존재 0건 | fanout 매니페스트 검사기로 문서에만 기재되었으나 실제 레포에 존재하지 않는다 (`docs/harness-scorecard-2026-08-21.md:60,95`, `docs/harness-asis.md:50,75,147`) |
+| `bridge/tools/validate_manifests.py` | 삭제 | settings.json 등록 0건, 레포 내 호출자 0건. **파일은 실재했다**(5,133 bytes, 커밋 0c77c35) — 최초 조사가 grep 확장자에 `.py` 를 빼먹어 "유령"으로 오판했다(N23) | fanout 매니페스트 스키마·불변식 검사기. `aa_delegate_many` 가 팬아웃을 대체해 재실행 필요 없음 |
