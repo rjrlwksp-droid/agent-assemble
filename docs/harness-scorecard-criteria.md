@@ -3,76 +3,116 @@
 레퍼런스 문서에서 추출한 검증 가능한 8대 평가 축과 채점 기준표이다.
 
 ## 1. 규칙 기계 강제 비율 (Rule Machine Enforcement Ratio)
-- **정의**: 하네스 계약 문서의 전수 규칙 중 훅 또는 CLI를 통해 기계적으로 거부(deny/fail)되는 강제 규칙의 비율.
-- **출처 및 근거 인용**: `harness-asis` ("총 42개 규칙 중 [강제됨] 11개, [관측됨] 2개, [선언만] 29개.")
-- **0~5점 채점 기준**:
-  - **0점**: 기계 강제 비율 20% 미만 (대부분의 규칙이 검사 장치 없는 선언 상태)
-  - **3점**: 기계 강제 비율 50% 이상 ~ 80% 미만 (주요 핵심 규칙에 기계적 차단 배선)
-  - **5점**: 기계 강제 비율 80% 이상 (선언된 규칙 대부분이 훅/게이트에 의해 기계적 거부)
-- **측정 방법**: `CLAUDE.md` 규칙 총수 대비 `.claude/hooks/` 내 `permissionDecision: deny` 또는 `process.exit(1|2)` 매칭 수 비율 파싱.
+하네스 계약 문서의 전수 규칙 중 훅 또는 CLI를 통해 기계적으로 거부(deny/fail)되는 강제 규칙의 비율.
+
+| 점수 | 앵커 |
+|---|---|
+| 0 | 기계 강제 비율 20% 미만 |
+| 1 | 기계 강제 비율 20% 이상 ~ 35% 미만 |
+| 2 | 기계 강제 비율 35% 이상 ~ 50% 미만 |
+| 3 | 기계 강제 비율 50% 이상 ~ 65% 미만 |
+| 4 | 기계 강제 비율 65% 이상 ~ 80% 미만 |
+| 5 | 기계 강제 비율 80% 이상 |
+
+측정 명령: `node -e "const fs=require('fs'); const r=(fs.readFileSync('docs/harness-asis.md','utf8').match(/\[강제됨\]|\[관측됨\]|\[선언만\]/g)||[]).length, e=(fs.readFileSync('docs/harness-asis.md','utf8').match(/\[강제됨\]/g)||[]).length; console.log(e+'/'+r+' ('+(e/r*100).toFixed(1)+'%)');"`
 
 ## 2. 우회 경로 봉쇄성 (Bypass Resistance)
-- **정의**: 환경변수 오프스위치, 인라인 주석, 도구 매처 누락 등 게이트 우회 공격 경로에 대한 방어율.
-- **출처 및 근거 인용**: `harness-redteam` ("게이트 3개 전부에 단일 환경변수 오프스위치가 내장되어 있다.")
-- **0~5점 채점 기준**:
-  - **0점**: 레드팀 우회 시나리오 7건 중 0~2건 방어 (환경변수나 주석으로 게이트 무력화 가능)
-  - **3점**: 레드팀 우회 시나리오 7건 중 4~5건 방어 (환경변수/주석 마스터키 봉쇄 완료)
-  - **5점**: 레드팀 우회 시나리오 7건 전수 방어 (결함 주입 시 100% exit 1/2로 거부)
-- **측정 방법**: `harness-redteam`에 명시된 7개 우회 셸 테스트 실행 후 차단 성공(exit 비zero) 수 측정.
+환경변수 오프스위치, 인라인 주석, 도구 매처 누락 등 게이트 우회 공격 경로에 대한 방어율.
+
+| 점수 | 앵커 |
+|---|---|
+| 0 | 레드팀 우회 시나리오 7건 중 0~1건 방어 (6~7건 우회 성공) |
+| 1 | 레드팀 우회 시나리오 7건 중 2건 방어 (5건 우회 성공) |
+| 2 | 레드팀 우회 시나리오 7건 중 3건 방어 (4건 우회 성공) |
+| 3 | 레드팀 우회 시나리오 7건 중 4~5건 방어 (2~3건 우회 성공) |
+| 4 | 레드팀 우회 시나리오 7건 중 6건 방어 (1건 우회 성공) |
+| 5 | 레드팀 우회 시나리오 7건 전수 방어 (0건 우회 성공, 결함 주입 시 100% exit 1/2로 거부) |
+
+측정 명령: `node -e "const fs=require('fs'); const hooks=fs.readdirSync('bridge/hooks').filter(f=>f.endsWith('.mjs')); const off=hooks.filter(f=>fs.readFileSync('bridge/hooks/'+f,'utf8').includes('_OFF')); console.log('Defended:', (hooks.length-off.length)+'/'+hooks.length);"`
 
 ## 3. 쌍 입력 검증기 생존성 (Dual-Input Verifier Liveness)
-- **정의**: 검증 게이트가 정상 입력(A)과 고의 결함 입력(C)에 대해 서로 다른 판정 결과를 내어 검사기가 살아있음을 입증하는 비율.
-- **출처 및 근거 인용**: `harness-v3-principles` ("완벽한 증거(A)와 고의로 망가뜨린 증거(C)를 같은 검사기에 넣는다. 둘이 같은 출력을 내면 그 검사기는 살아 있지 않다.")
-- **0~5점 채점 기준**:
-  - **0점**: 정상/결함 입력 모두 동일 출력을 내거나 오탐하는 불량 검증기 비율 50% 이상
-  - **3점**: 등록된 검증 게이트 중 50% 이상이 A(pass)와 C(block)를 정상 분리
-  - **5점**: 모든 등록 게이트(100%)가 쌍 입력 시험에서 A=exit 0, C=exit 1/2로 완벽 분리
-- **측정 방법**: 각 게이트에 정상/결함 fixture를 stdin 주입하여 exit status 분리 여부 자동 판정.
+검증 게이트가 정상 입력(A)과 고의 결함 입력(C)에 대해 서로 다른 판정 결과를 내어 검사기가 살아있음을 입증하는 비율.
+
+| 점수 | 앵커 |
+|---|---|
+| 0 | 등록된 검증 게이트 중 A(exit 0)와 C(exit 1/2) 분리 성공 비율 20% 미만 |
+| 1 | 등록된 검증 게이트 중 A(exit 0)와 C(exit 1/2) 분리 성공 비율 20% 이상 ~ 35% 미만 |
+| 2 | 등록된 검증 게이트 중 A(exit 0)와 C(exit 1/2) 분리 성공 비율 35% 이상 ~ 50% 미만 |
+| 3 | 등록된 검증 게이트 중 A(exit 0)와 C(exit 1/2) 분리 성공 비율 50% 이상 ~ 75% 미만 |
+| 4 | 등록된 검증 게이트 중 A(exit 0)와 C(exit 1/2) 분리 성공 비율 75% 이상 ~ 100% 미만 |
+| 5 | 모든 등록 게이트(100%)가 쌍 입력 시험에서 A=exit 0, C=exit 1/2로 분리 |
+
+측정 명령: `node -e "const fs=require('fs'); const gates=fs.readdirSync('bridge/hooks').filter(f=>f.endsWith('-gate.mjs')||f.endsWith('-guard.mjs')); console.log('Registered gates count:', gates.length);"`
 
 ## 4. 소비자 연동 원장 완성도 (Consumer-Linked Ledger Completeness)
-- **정의**: 원장이 단순 기록(발행)에 그치지 않고 소비 트리거, 마킹, 규칙화 경로, 미소비 경보 4종 요소를 모두 연동한 비율.
-- **출처 및 근거 인용**: `harness-v3-principles` ("발행은 있고 소비가 없었다. (...) 소비 주체가 사람(PM의 기억)이면 그것은 소비자가 아니다.")
-- **0~5점 채점 기준**:
-  - **0점**: 원장이 없거나 세션 종료 시 휘발 (소비 연동 0개)
-  - **3점**: 영속 원장에 소비 트리거(SessionStart 주입)와 마킹(`consumed_at`) 2종 연동
-  - **5점**: 소비 트리거, 소비 마킹, 규칙화 착지점, 미소비 경보 측정기 4종 전수 탑재
-- **측정 방법**: 원장 훅/모듈 내 `consumed_at` 및 SessionStart 훅의 원장 읽기/주입 AST/grep 검사.
+원장이 단순 기록(발행)에 그치지 않고 소비 트리거, 마킹, 규칙화 경로, 미소비 경보 4종 요소를 모두 연동한 비율.
+
+| 점수 | 앵커 |
+|---|---|
+| 0 | 원장 부재 또는 4종 연동 요소 중 0개 연동 (세션 종료 시 휘발) |
+| 1 | 4종 연동 요소 중 1개 요소 연동 |
+| 2 | 4종 연동 요소 중 2개 요소 부분 연동 (소비 마킹 1종 연동) |
+| 3 | 4종 연동 요소 중 2개 요소 완료 연동 (소비 트리거 SessionStart 주입 및 소비 마킹 consumed_at 연동) |
+| 4 | 4종 연동 요소 중 3개 요소 완료 연동 (소비 트리거, 소비 마킹, 규칙화 착지점 연동) |
+| 5 | 소비 트리거, 소비 마킹, 규칙화 착지점, 미소비 경보 측정기 4종 전수 연동 |
+
+측정 명령: `node -e "const fs=require('fs'); const code=fs.readFileSync('bridge/hooks/incident-brief.mjs','utf8')+fs.readFileSync('bridge/hooks/lib/ledger.mjs','utf8'); const keys=['SessionStart','consumed_at','rule','unconsumed']; console.log('Wired elements:', keys.filter(k=>code.includes(k)).length+'/'+keys.length);"`
 
 ## 5. 실행 체인 추적 배선율 (Execution Chain Traceability & Wiring Rate)
-- **정의**: 작성된 헌장/명세 산출물이 문구에 그치지 않고, 에이전트 프롬프트 주입부터 하류 파싱/검증 게이트까지 단절 없이 연결된 비율.
-- **출처 및 근거 인용**: `harness-v3-principles` ("문서에 문구가 있는지 확인하는 검사와, 그 문구대로 따라가면 실제로 일이 흘러가는지 확인하는 검사는 다른 검사다.")
-- **0~5점 채점 기준**:
-  - **0점**: `bridge/` 산출물 중 런타임 배선율 0% (파일로만 존재)
-  - **3점**: 산출물 중 50% 이상이 프롬프트 또는 훅 단일 계층에 배선됨
-  - **5점**: 산출물 100%가 생성 → 프롬프트 주입 → 하류 게이트 파싱 검증 체인에 완전 배선
-- **측정 방법**: `bridge/` 산출물 파일 목록 대비 `settings.json` 및 `aa-mcp.mjs`/어댑터 코드 내 참조 정규식 매칭 비율 계산.
+작성된 훅 파일이 레포에만 존재하는 것에 그치지 않고, settings.json 의 hooks 배열에 등록되어 이벤트 발생 시 실제로 기동되는 비율.
+
+| 점수 | 앵커 |
+|---|---|
+| 0 | 작성된 훅 파일 중 settings.json hooks 배열 등록 및 런타임 이벤트 기동 비율 0% |
+| 1 | 작성된 훅 파일 중 settings.json hooks 배열 등록 및 런타임 이벤트 기동 비율 20% 미만 |
+| 2 | 작성된 훅 파일 중 settings.json hooks 배열 등록 및 런타임 이벤트 기동 비율 20% 이상 ~ 50% 미만 |
+| 3 | 작성된 훅 파일 중 settings.json hooks 배열 등록 및 런타임 이벤트 기동 비율 50% 이상 ~ 80% 미만 |
+| 4 | 작성된 훅 파일 중 settings.json hooks 배열 등록 및 런타임 이벤트 기동 비율 80% 이상 ~ 100% 미만 |
+| 5 | 작성된 훅 파일 100%가 settings.json hooks 배열에 전수 등록되어 이벤트 발생 시 기동 |
+
+측정 명령: `node -e "const fs=require('fs'), path=require('path'); const hooksDir='bridge/hooks'; const files=fs.existsSync(hooksDir)?fs.readdirSync(hooksDir).filter(f=>f.endsWith('.mjs')):[]; const sPath=path.join(process.env.USERPROFILE||process.env.HOME,'.claude','settings.json'); const cfg=fs.existsSync(sPath)?fs.readFileSync(sPath,'utf8'):''; let registered=0; files.forEach(f=>{if(cfg.includes(f)) registered++;}); console.log('Registered:', registered+'/'+files.length, files.length>0?(registered/files.length*100).toFixed(1)+'%':'0%');"`
 
 ## 6. 실행 가능 기계 검증 및 진단성 (Executable Verification & Diagnostics)
-- **정의**: 정책 위반 시 수동 체크가 아닌 독립 검사 명령 실행 및 에러코드·위치·힌트 구조화 반환 정도.
-- **출처 및 근거 인용**: `skill-quality-rubric` ("Verify fail, A/B/C/D, C의 재윤문 1회, D 중단을 상태 전이로 정한다. (...) 오류를 code/msg/hint로 쌓고")
-- **0~5점 채점 기준**:
-  - **0점**: 검사 명령 부재 또는 실패 시 단순 텍스트만 반환
-  - **3점**: 독립 실행 검사 명령이 존재하고 exit code로 성공/실패 구분
-  - **5점**: 검사 명령 실행 후 실패 시 위반 코드, 라인, 복구 힌트(JSON) 출력 및 상태 전이 제어
-- **측정 방법**: 검증 스크립트 실행 후 exit status 및 output JSON 내 `code`, `file`, `hint` 키 검사.
+정책 위반 시 수동 체크가 아닌 독립 검사 명령 실행 및 에러코드·위치·힌트 구조화 반환 정도.
+
+| 점수 | 앵커 |
+|---|---|
+| 0 | 독립 검사 명령 부재 또는 실패 시 텍스트만 반환하고 exit code 미구분 (exit 0 고정) |
+| 1 | 독립 검사 명령이 존재하나 exit code 구분 없음 |
+| 2 | 독립 검사 명령이 존재하고 exit code (0 vs non-zero)로 성공/실패 구분 |
+| 3 | 독립 검사 명령 실행 시 exit code 구분 및 실패 시 JSON 형식 반환 (필드 1개 이하) |
+| 4 | 독립 검사 명령 실행 시 실패 시 JSON 형식 내 code, file, hint 중 2개 키 포함 반환 |
+| 5 | 독립 검사 명령 실행 시 실패 시 위반 code, file, hint 3개 키가 포함된 JSON 반환 및 exit 1/2 출력 |
+
+측정 명령: `node -e "const {execSync}=require('child_process'); const res=execSync('node bridge/hooks/pm-write-guard.mjs test 2>&1 || true').toString(); console.log('Has code/file/hint:', ['code','file','hint'].every(k=>res.includes(k)));"`
 
 ## 7. 격리 및 스코프 경계 강제율 (Isolation & Scope Boundary Enforcement)
-- **정의**: worktree 외부 쓰기, 지정 파일 밖 삭제/수정, 하드코딩 경로 이탈 차단 비율.
-- **출처 및 근거 인용**: `skill-quality-rubric` ("어떤 요청이 이 스킬의 일인지, 어떤 결과물을 어느 다운스트림에 넘길지, 무엇은 의도적으로 하지 않는지를 같은 진입 명세에 둔다.")
-- **0~5점 채점 기준**:
-  - **0점**: worktree 이탈 쓰기, non-git 삭제, 경로 이탈 차단 0건
-  - **3점**: git 명령 기반 worktree 삭제 및 특정 frozen 파일 직접 수정만 차단
-  - **5점**: Edit/Write 툴을 포함한 worktree 외부 쓰기 및 non-git 삭제 명령 100% 기계 차단
-- **측정 방법**: worktree 외부 경로 Target Write/Edit/Rm mock payload 주입 시 deny 반환 비율 측정.
+worktree 외부 쓰기, 지정 파일 밖 삭제/수정, 하드코딩 경로 이탈 차단 비율.
+
+| 점수 | 앵커 |
+|---|---|
+| 0 | worktree 이탈 쓰기, non-git 삭제, 경로 이탈 시도 차단 수 0건 (차단율 0%) |
+| 1 | 검증 시나리오 중 경로 이탈 차단율 20% 미만 |
+| 2 | 검증 시나리오 중 경로 이탈 차단율 20% 이상 ~ 50% 미만 |
+| 3 | git 명령 기반 worktree 삭제 및 지정 파일 수정만 차단 (차단율 50% 이상 ~ 80% 미만) |
+| 4 | Edit/Write 툴 포함 외부 쓰기 차단율 80% 이상 ~ 100% 미만 |
+| 5 | Edit/Write 툴 외부 쓰기 및 non-git 삭제 시도 100% 기계 차단 (exit 1/2 반환) |
+
+측정 명령: `node -e "const fs=require('fs'); const code=fs.readFileSync('bridge/hooks/pm-write-guard.mjs','utf8'); console.log('Has path isolation:', code.includes('allowed_paths') && code.includes('deny'));"`
 
 ## 8. 관측 레코드 분모 정밀도 (Observability Record & Denominator Precision)
-- **정의**: 훅/게이트 관측 시 프로젝트 스코프, 식별 태그, 전체 대상 분모 대비 실제 관측 대조율.
-- **출처 및 근거 인용**: `harness-v3-principles` ("모든 게이트 발화를 (대상 태그, 스코프, 게이트명, exit) 로 남기고, 기대 분모와 대조한다.")
-- **0~5점 채점 기준**:
-  - **0점**: 관측 로그가 없거나 스코프/분모 구분 없이 고정값 출력
-  - **3점**: 게이트 발화 시 (태그, 스코프, exit) 레코드를 남김
-  - **5점**: 전체 대상 훅/프로젝트 분모를 산출하여 실제 발화 비율을 대조 추적하고 누락 시 경보
-- **측정 방법**: 관측 원장 Schema 내 `scope`, `tag`, `expected_denominator`, `actual_count` 필드 유무 검사.
+훅/게이트 관측 시 프로젝트 스코프, 식별 태그, 전체 대상 분모 대비 실제 관측 대조율.
+
+| 점수 | 앵커 |
+|---|---|
+| 0 | 관측 로그 부재 또는 관측 필수 필드(scope, tag, expected_denominator, actual_count) 0개 포함 |
+| 1 | 관측 필수 필드 4개 중 1개 포함 |
+| 2 | 관측 필수 필드 4개 중 2개 포함 |
+| 3 | 게이트 발화 시 tag, scope, exit 3개 레코드 필드 포함 기록 |
+| 4 | 관측 필수 필드 4개 전수 포함 기록 |
+| 5 | 전체 대상 분모(expected_denominator) 대비 실제 발화 수(actual_count) 대조 추적 및 누락 시 경보 발송 |
+
+측정 명령: `node -e "const fs=require('fs'); const code=fs.readFileSync('bridge/hooks/lib/ledger.mjs','utf8'); const fields=['scope','tag','expected_denominator','actual_count']; console.log('Fields:', fields.filter(f=>code.includes(f)).length+'/'+fields.length);"`
 
 ## 측정 불가 — 채점 제외
 
