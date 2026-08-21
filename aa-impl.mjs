@@ -377,14 +377,23 @@ async function autoCommitIfNeeded(worktree, baseCommit, taskStatus) {
   const warning = summary.files > AUTO_COMMIT_MAX_FILES || summary.bytes > AUTO_COMMIT_MAX_BYTES
     ? `Auto-commit includes ${summary.files} files / ${summary.bytes} bytes, exceeding AUTO_COMMIT_MAX_FILES=${AUTO_COMMIT_MAX_FILES} or AUTO_COMMIT_MAX_BYTES=${AUTO_COMMIT_MAX_BYTES}.`
     : resolvedBase.warning;
-  const add = await runGit(worktree, ['add', '-A', '--', '.', ':!.serena', ':!.agents']);
-  const commit = add.code === 0
-    ? await runGit(worktree, ['-c', 'user.name=AA AutoCommit', '-c', 'user.email=aa@local', 'commit', '-m', `chore(aa): auto-commit coder changes [${taskStatus}]`])
-    : add;
-  if (commit.code === 0) return { committedBy: 'aa-autocommit', warning };
+  let commit;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const add = await runGit(worktree, ['add', '-A']);
+    commit = add.code === 0
+      ? await runGit(worktree, ['-c', 'user.name=AA AutoCommit', '-c', 'user.email=aa@local', 'commit', '--no-verify', '-m', `chore(aa): auto-commit coder changes [${taskStatus}]`])
+      : add;
+    if (commit.code === 0) return { committedBy: 'aa-autocommit', warning };
+  }
 
   log(`autocommit failed: ${commit.stderr || commit.stdout}`);
-  return { committedBy: 'none', warning: warning || 'Auto-commit failed; changes remain in the worktree.' };
+  const ref = resolvedBase.baseCommit || 'HEAD';
+  const diff = await runGit(worktree, ['--no-pager', 'diff', ref]);
+  return {
+    committedBy: 'none',
+    fileDiff: diff.code === 0 ? diff.stdout : '',
+    warning: warning || 'Auto-commit failed; changes remain in the worktree.',
+  };
 }
 
 async function summarizeDiff(worktree, baseCommit) {
@@ -690,7 +699,7 @@ async function delegateTask(args) {
     worktree: out.worktree,
     branch: out.branch,
     files_changed: out.diffInfo.files,
-    file_diff: fileDiff.stat,
+    file_diff: autoCommit.fileDiff ?? fileDiff.stat,
     file_diff_warning: fileDiff.warning || undefined,
     auto_commit_warning: autoCommit.warning || undefined,
     committed_by: autoCommit.committedBy,
