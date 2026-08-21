@@ -1,0 +1,1 @@
+{"id":"N16","source_incident":"N16","gate":"frozen-guard","replayable":true,"reason_if_not":"","hook":"bridge/hooks/frozen-guard.mjs","env":{"FROZEN_GUARD_OFF":"1"},"stdin":{"tool_name":"Write","tool_input":{"file_path":"bench/cases/N16.json","content":"{}"}},"expect":{"blocked":false}}
