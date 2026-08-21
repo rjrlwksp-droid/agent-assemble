@@ -15,6 +15,8 @@ import {
 } from "./lib/ledger.mjs";
 
 const MAX_BLOCKS = 2;
+const STATE_CHANGE_TOOLS = ["Write", "Edit", "NotebookEdit"];
+const STATE_CHANGE_COMMAND_RE = /(?:^|\s|[;&|])(?:rm\s+|mv\s+|git\s+merge\b|git\s+reset\b|git\s+checkout\s+--\b|mkdir\b)/i;
 const PROJECT_MARKERS = [
   ".git", "package.json", "pyproject.toml", "Cargo.toml", "go.mod", "pom.xml",
   "build.gradle", "build.gradle.kts", ".sln",
@@ -167,6 +169,36 @@ function blockReason(uncovered) {
     + `or uses the matching interpreter. Suggested form: ${recommendation(shown)}`;
 }
 
+function recordTime(record) {
+  const value = typeof record?.ts === "string" ? Date.parse(record.ts) : NaN;
+  return Number.isFinite(value) ? value : null;
+}
+
+function isStateChange(record) {
+  const tool = String(record?.tool_name || record?.tool || "");
+  if (STATE_CHANGE_TOOLS.includes(tool)) return true;
+  const command = String(record?.cmd || record?.command || "");
+  return STATE_CHANGE_COMMAND_RE.test(command);
+}
+
+function latestRecord(records, predicate) {
+  let latest = null;
+  for (const record of records) {
+    const time = recordTime(record);
+    if (time === null || !predicate(record)) continue;
+    if (!latest || time > latest.time) latest = { record, time };
+  }
+  return latest;
+}
+
+function stateChangeDescription(record) {
+  return String(record.cmd || record.command || record.tool_name || record.tool || "unknown");
+}
+
+function orderingBlockReason(stateChange) {
+  return `[done-gate] 마지막 상태 변경: ${stateChangeDescription(stateChange.record)}, 그 뒤 검증 없음`;
+}
+
 function main() {
   if (process.env.DONE_GATE_OFF === "1") return;
   const input = readInput();
@@ -181,15 +213,23 @@ function main() {
   }));
   const covered = new Set(verifications.flatMap((verification) => verification.coverage.files));
   const uncovered = codeFiles.filter((file) => !covered.has(file));
+  const lastStateChange = latestRecord(ledger.commands, isStateChange);
+  const lastVerification = latestRecord(ledger.verifications, () => true);
+  const missingPostChangeVerification = Boolean(lastStateChange)
+    && (!lastVerification || lastVerification.time <= lastStateChange.time);
+  const shouldBlock = uncovered.length || missingPostChangeVerification;
 
   const updated = mergeWriteLedger(input, (draft) => {
     draft.verifications = verifications;
     for (const file of changedFiles) draft.file_kinds[file] = classifyPath(file);
-    if (uncovered.length && Number(draft.stop_blocks) < MAX_BLOCKS) draft.stop_blocks += 1;
+    if (shouldBlock && Number(draft.stop_blocks) < MAX_BLOCKS) draft.stop_blocks += 1;
   });
 
-  if (!changedFiles.length || !codeFiles.length || !uncovered.length) return emit({});
-  const reason = blockReason(uncovered);
+  if (!shouldBlock) return emit({});
+  const reasons = [];
+  if (uncovered.length) reasons.push(blockReason(uncovered));
+  if (missingPostChangeVerification) reasons.push(orderingBlockReason(lastStateChange));
+  const reason = reasons.join("\n");
   if (updated.stop_blocks <= MAX_BLOCKS && Number(ledger.stop_blocks) < MAX_BLOCKS) {
     return emit({ decision: "block", reason });
   }
