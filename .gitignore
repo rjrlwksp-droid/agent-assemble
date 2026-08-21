@@ -9,3 +9,5 @@ Thumbs.db
 aa.config.jsonc.bak-*
 .codex/
 .serena/
+.aa-state.archive.jsonl
+.aa-state.json.bak
