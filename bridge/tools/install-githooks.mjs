@@ -29,6 +29,9 @@ if (isCheck) {
 
 try {
   execSync(`git config core.hooksPath ${targetHooksPath}`, { stdio: "inherit" });
+  // fast-forward 머지는 머지커밋을 만들지 않아 pre-merge-commit 훅을 건너뛴다.
+  // ff 를 끄지 않으면 보호경로 검사가 통째로 우회된다(2026-08-21 실측).
+  execSync("git config merge.ff false", { stdio: "inherit" });
   console.log(`[install-githooks] Successfully set core.hooksPath to ${targetHooksPath}`);
 
   const hookPath = resolve(process.cwd(), "bridge/githooks/pre-merge-commit");
