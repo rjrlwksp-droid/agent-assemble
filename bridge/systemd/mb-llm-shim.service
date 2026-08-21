@@ -1,0 +1,15 @@
+[Unit]
+Description=Memory Bank LLM Shim Service
+After=network.target
+StartLimitIntervalSec=60s
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/node /home/ubuntu/mb/bin/mb-llm-shim.mjs
+Environment=MB_SHIM_CMD=/home/ubuntu/.npm-global/bin/codex
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=default.target
