@@ -104,16 +104,32 @@ async function main() {
   if (!payload || typeof payload.prompt !== 'string') return;
 
   const selected = matchMode(payload.prompt, rules.modes ?? {});
-  if (selected.name === 'chat') return;
+  const outputParts = [];
 
-  const matchedLabel = selected.matchedKeywords.slice(0, 3).join(', ') || 'pattern';
-  const outputParts = [`[prompt-router] mode=${selected.name} (matched: ${matchedLabel})`];
-  const modeRule = rules.modes?.[selected.name];
+  if (selected.name !== 'chat') {
+    const matchedLabel = selected.matchedKeywords.slice(0, 3).join(', ') || 'pattern';
+    outputParts.push(`[prompt-router] mode=${selected.name} (matched: ${matchedLabel})`);
+    const modeRule = rules.modes?.[selected.name];
 
-  for (const injectionKey of Array.isArray(modeRule?.inject) ? modeRule.inject : []) {
-    const rendered = await renderInjection(injectionKey, rules.injections?.[injectionKey]);
-    if (rendered) outputParts.push(rendered);
+    for (const injectionKey of Array.isArray(modeRule?.inject) ? modeRule.inject : []) {
+      const rendered = await renderInjection(injectionKey, rules.injections?.[injectionKey]);
+      if (rendered) outputParts.push(rendered);
+    }
   }
+
+  const normalizedPrompt = payload.prompt.toLocaleLowerCase();
+  for (const caseItem of Array.isArray(rules.cases) ? rules.cases : []) {
+    if (!caseItem || typeof caseItem.hint !== 'string') continue;
+    const triggers = Array.isArray(caseItem.triggers) ? caseItem.triggers : [];
+    const matched = triggers.some(
+      (trigger) => typeof trigger === 'string' && normalizedPrompt.includes(trigger.toLocaleLowerCase())
+    );
+    if (matched) {
+      outputParts.push(`[case] ${caseItem.hint}`);
+    }
+  }
+
+  if (outputParts.length === 0) return;
 
   const lines = outputParts
     .join('\n')
