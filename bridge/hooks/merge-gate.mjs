@@ -28,8 +28,9 @@
 // 끄기: MERGE_GATE_OFF=1
 
 import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { resolve, dirname } from "node:path";
 import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 
 if (process.env.MERGE_GATE_OFF === "1") process.exit(0);
 
@@ -122,6 +123,96 @@ function checkMerge(command, tokens) {
   );
 }
 
+function globToRegex(globPattern) {
+  let pat = globPattern;
+  let regexStr = "^";
+  let i = 0;
+  while (i < pat.length) {
+    if (pat.slice(i, i + 3) === "/**") {
+      regexStr += "(?:/.*)?";
+      i += 3;
+    } else if (pat.slice(i, i + 2) === "**") {
+      regexStr += ".*";
+      i += 2;
+    } else if (pat[i] === "*") {
+      regexStr += "[^/]*";
+      i++;
+    } else if (pat[i] === "?") {
+      regexStr += "[^/]";
+      i++;
+    } else if (/[.+^${}()|[\]\\]/.test(pat[i])) {
+      regexStr += "\\" + pat[i];
+      i++;
+    } else {
+      regexStr += pat[i];
+      i++;
+    }
+  }
+  regexStr += "$";
+  return new RegExp(regexStr);
+}
+
+function checkProtectedPaths(command, tokens) {
+  if (process.env.PROTECTED_PATHS_OFF === "1") return;
+
+  const mi = tokens.indexOf("merge");
+  if (mi < 0) return;
+
+  const branch = tokens.slice(mi + 1).find((x) => !x.startsWith("-"));
+  if (!branch) return;
+
+  const ci = tokens.lastIndexOf("-C");
+  const repo = ci >= 0 && tokens[ci + 1] ? tokens[ci + 1] : ".";
+
+  let diffOutput;
+  try {
+    diffOutput = git(["-C", repo, "diff", "--name-only", `HEAD..${branch}`]);
+  } catch {
+    return;
+  }
+  if (!diffOutput) return;
+
+  let manifest;
+  try {
+    const manifestPath = resolve(repo, "bridge/manifests/protected-paths.json");
+    manifest = JSON.parse(readFileSync(manifestPath, "utf-8"));
+  } catch {
+    try {
+      const fallbackPath = resolve(dirname(fileURLToPath(import.meta.url)), "../manifests/protected-paths.json");
+      manifest = JSON.parse(readFileSync(fallbackPath, "utf-8"));
+    } catch {
+      return;
+    }
+  }
+
+  if (!manifest || !Array.isArray(manifest.protected)) return;
+
+  const files = diffOutput.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  const violations = [];
+
+  for (const file of files) {
+    const normFile = file.replace(/\\/g, "/").replace(/^\.\//, "").trim();
+    for (const pat of manifest.protected) {
+      if (globToRegex(pat).test(normFile)) {
+        const reason = (manifest.reason && manifest.reason[pat]) || "보호 경로 변경";
+        violations.push({ file: normFile, pattern: pat, reason });
+        break;
+      }
+    }
+  }
+
+  if (violations.length > 0) {
+    const details = violations
+      .map((v) => `  ${v.file} (pattern: ${v.pattern}, reason: ${v.reason})`)
+      .join("\n");
+    deny(
+      `[merge-gate] branch ${branch} modifies protected path(s) (hard gate #1: protected path modification):\n` +
+      `${details}\n` +
+      `Merging this branch is blocked.`
+    );
+  }
+}
+
 function main() {
   let input;
   try { input = JSON.parse(readFileSync(0, "utf-8")); } catch { return pass(); }
@@ -135,8 +226,10 @@ function main() {
     const tokens = tokenize(command);
     checkWorktree(command, tokens);
     checkMerge(command, tokens);
+    checkProtectedPaths(command, tokens);
   }
   return pass();
 }
 
 try { main(); } catch { process.exit(0); }
+
