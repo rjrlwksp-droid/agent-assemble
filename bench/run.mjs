@@ -9,18 +9,17 @@ export const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 export const CASE_DIR = join(ROOT, "bench", "cases");
 export const RESULT_DIR = join(ROOT, "bench", "results");
 
-// These names are read from the resident hook sources. post-tool-ledger and
-// session-digest deliberately have null: neither source implements an OFF switch.
+// These names are read from the resident hook sources.
 export const GATES = [
   { name: "frozen-guard", offEnv: "FROZEN_GUARD_OFF" },
   { name: "pm-write-guard", offEnv: "PM_WRITE_GUARD_OFF" },
   { name: "done-gate", offEnv: "DONE_GATE_OFF" },
-  { name: "post-tool-ledger", offEnv: null },
+  { name: "post-tool-ledger", offEnv: "POST_TOOL_LEDGER_OFF" },
   { name: "prompt-router", offEnv: "PROMPT_ROUTER_OFF" },
   { name: "merge-gate", offEnv: "MERGE_GATE_OFF" },
   { name: "incident-brief", offEnv: "INCIDENTS_OFF" },
   { name: "memory-sync", offEnv: "MEMORY_SYNC_OFF" },
-  { name: "session-digest", offEnv: null },
+  { name: "session-digest", offEnv: "SESSION_DIGEST_OFF" },
 ];
 
 const OFF_NAMES = GATES.map((gate) => gate.offEnv).filter(Boolean);

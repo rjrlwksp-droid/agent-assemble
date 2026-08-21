@@ -98,6 +98,7 @@ function redactCommand(command) {
 }
 
 function main() {
+  if (process.env.POST_TOOL_LEDGER_OFF === "1") return;
   const input = readInput();
   const tool = String(input.tool_name || "");
   const paths = changedPaths(input);

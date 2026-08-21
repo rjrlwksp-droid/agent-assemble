@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-08-21T08:50:17.545Z",
+  "generated_at": "2026-08-21T13:15:01.428Z",
   "rows": [
     {
       "gate": "frozen-guard",
@@ -24,10 +24,10 @@
     },
     {
       "gate": "post-tool-ledger",
-      "off_env": "NO_OFF_SWITCH",
-      "caught": 5,
+      "off_env": "POST_TOOL_LEDGER_OFF",
+      "caught": 4,
       "denom": 14,
-      "pct": 35.714285714285715
+      "pct": 28.57142857142857
     },
     {
       "gate": "prompt-router",
@@ -59,7 +59,7 @@
     },
     {
       "gate": "session-digest",
-      "off_env": "NO_OFF_SWITCH",
+      "off_env": "SESSION_DIGEST_OFF",
       "caught": 5,
       "denom": 14,
       "pct": 35.714285714285715
