@@ -449,6 +449,7 @@ function appendRecords(outPath, records) {
 }
 
 function runCli() {
+  if (process.env.SESSION_DIGEST_OFF === '1') return;
   const args = parseArgs(process.argv.slice(2));
   const hookInput = readHookInput(!args.transcript);
   const transcriptPath = args.transcript
