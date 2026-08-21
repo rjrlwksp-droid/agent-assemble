@@ -9,8 +9,8 @@
 | 하네스 | 1 규칙 강제 | 2 우회 봉쇄 | 3 쌍 입력 | 4 소비자 원장 | 5 실행 체인 | 6 기계 검증 | 7 격리 경계 | 8 관측 분모 | 총점 (/40) |
 |---|:--:|:--:|:--:|:--:|:--:|:--:|:--:|:--:|:--:|
 | AA | 2 | 1 | 2 | 5 | 4 | 2 | 3 | 2 | **21** |
-| fablize | 0 | 0 | 0 | 0 | 3 | — | 0 | 0 | **측정 불가** (확정 3점, 1칸 보류) |
-| fable-ish | — | 0 | — | 0 | 5 | — | 0 | 0 | **측정 불가** (확정 5점, 3칸 보류) |
+| fablize | 0 | 0 | 0 | 0 | 3 | 3 | 0 | 0 | **6** |
+| fable-ish | — | 0 | 3 | 0 | 5 | 3 | 0 | 0 | **측정 불가** (확정 11점, 1칸 보류) |
 | deo-harness | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | **0** |
 | ufc-harness | 0 | 0 | 0 | 0 | 0 | — | 0 | 0 | **측정 불가** (확정 0점, 1칸 보류) |
 
@@ -42,7 +42,7 @@
 |---|---|
 | AA | **2** — 기준선의 9개 중 2개 쌍 입력 시험값을 그대로 전재했다. |
 | fablize | **0** — hooks.json에는 UserPromptSubmit router만 등록되어 있고 검증 gate가 없다. 정상/결함 분리율은 0이다. |
-| fable-ish | **—** — Stop gate와 소스 내 contract fixture는 있으나, 현재 Git Bash에 `python3`가 없어 fixture를 실행해 A=0/C=1·2를 관측하지 못했다. |
+| fable-ish | **3** — 등록 검증 gate 1개가 A=`{}`와 C=`decision:block`을 전수 분리해 3점 앵커를 충족한다. 다만 C도 exit 0이라 C=exit 1/2인 5점 앵커보다 아래다. |
 | deo-harness | **0** — 실행 코드가 없고 PASS/FAIL은 프롬프트 양식뿐이다. 주입할 검증기가 없다. |
 | ufc-harness | **0** — correctness/quality/robustness 모두 runtime TODO 또는 0 fixture를 반환한다. 쌍 입력 verifier는 없다. |
 
@@ -71,8 +71,8 @@
 | 하네스 | 점수와 근거 |
 |---|---|
 | AA | **2** — 기준선의 검사 명령 존재와 구조화 진단 1개 측정값을 그대로 전재했다. |
-| fablize | **—** — `goals.py`는 argparse·`sys.exit`를 갖지만 Python 실행기가 없어 실제 exit/output을 측정하지 못했다. |
-| fable-ish | **—** — `tests/test_hooks.py`의 subprocess contract test는 존재하나 Python 실행기가 없어 결과·exit code를 관측하지 못했다. |
+| fablize | **3** — 독립 CLI가 정상 fixture는 exit 0, 결함 fixture는 exit 1로 구분해 3점 앵커를 충족한다. 실패 진단이 단순 텍스트이고 `code`·`file`·`hint` JSON은 없어 5점 앵커보다 아래다. |
+| fable-ish | **3** — 독립 contract test 8개가 모두 통과하고 runner가 exit 0을 반환해 3점 앵커를 충족한다. 구조화된 `code`·`file`·`hint` JSON과 상태 전이 진단은 없어 5점 앵커보다 아래다. |
 | deo-harness | **0** — 실행 가능 파일이 0개다. 독립 검사 명령이 없다. |
 | ufc-harness | **—** — CI에는 `pnpm typecheck/lint/test/build`가 있으나 외부 저장소 읽기 전용 조건에서 의존성·캐시를 쓰는 실행은 하지 않았다. 선언만으로 exit/진단 점수를 추측하지 않았다. |
 
@@ -176,7 +176,7 @@ $ grep -RInE 'packs/|verification-grounding|investigation' /c/Users/허동호/sr
 
 판단: 두 pack 모두 prompt 단일 계층에 배선되어 3점 앵커이나 하류 parser/gate가 없어 5점은 아니다.
 
-#### 6. 실행 가능 기계 검증 및 진단성 — 측정 불가
+#### 6. 실행 가능 기계 검증 및 진단성 — 3점
 
 $ grep -nE 'argparse|sys\.exit|subparsers|if __name__' /c/Users/허동호/src/harness-eval/fablize/scripts/goals.py | sort
 
@@ -197,7 +197,19 @@ $ grep -nE 'argparse|sys\.exit|subparsers|if __name__' /c/Users/허동호/src/ha
 97:        sys.exit(f"fablize: {a.id} is not active ({g['status']}) — activate it with `next` first.")
 ```
 
-판단: CLI 구조는 보이지만 이 Git Bash에는 `python3`가 없어 실제 exit/진단 출력은 측정하지 않았다.
+$ set -o pipefail; export PYTHONIOENCODING=utf-8; d=$(mktemp -d); trap 'rm -rf "$d"' EXIT; cd "$d"; PYTHONDONTWRITEBYTECODE=1 /c/Users/허동호/AppData/Local/Programs/Python/Python312/python3 /c/Users/허동호/src/harness-eval/fablize/scripts/goals.py create --brief probe --goal 'one::check' >/dev/null; PYTHONDONTWRITEBYTECODE=1 /c/Users/허동호/AppData/Local/Programs/Python/Python312/python3 /c/Users/허동호/src/harness-eval/fablize/scripts/goals.py next >/dev/null; bad=$(PYTHONDONTWRITEBYTECODE=1 /c/Users/허동호/AppData/Local/Programs/Python/Python312/python3 /c/Users/허동호/src/harness-eval/fablize/scripts/goals.py checkpoint --id G001 --status complete --evidence evidence 2>&1 | tr -d '\r'); be=$?; good=$(PYTHONDONTWRITEBYTECODE=1 /c/Users/허동호/AppData/Local/Programs/Python/Python312/python3 /c/Users/허동호/src/harness-eval/fablize/scripts/goals.py checkpoint --id G001 --status complete --evidence evidence --verify-cmd check --verify-evidence pass 2>&1 | tr -d '\r'); ge=$?; printf 'C exit=%s output=%s\nA exit=%s output=%s\n' "$be" "$bad" "$ge" "$good"
+
+관측 출력:
+
+```text
+C exit=1 output=fablize: the final story cannot complete without --verify-cmd and --verify-evidence (verification gate).
+A exit=0 output=fablize: G001 → complete
+fablize: all stories complete ✓
+```
+
+판단: 독립 CLI가 A=exit 0/C=exit 1을 구분해 3점 앵커이며, 실패 출력이 단순 텍스트라 `code`·`file`·`hint` JSON을 요구하는 5점 앵커보다 아래다.
+
+`PYTHONIOENCODING=utf-8` 은 이 명령의 필수 조건이다. cp949 콘솔에서는 `goals.py` 가 em-dash 출력 지점에서 UnicodeEncodeError 로 죽어 측정 자체가 불가능하다(PM 실측).
 
 #### 7. 격리 및 스코프 경계 강제율 — 0점
 
@@ -269,7 +281,7 @@ $ grep -RInE 'stop_hook_active|MAX_STOP_BLOCKS|failed open|return 0' /c/Users/�
 
 판단: 명시적인 loop/bypass와 fail-open이 있어 7건 전수 방어와는 반대이며 0점이다.
 
-#### 3. 쌍 입력 검증기 생존성 — 측정 불가
+#### 3. 쌍 입력 검증기 생존성 — 3점
 
 $ grep -nE 'decision.: .block.|MAX_STOP_BLOCKS|return 0' /c/Users/허동호/src/harness-eval/fable-ish/hooks/stop_gate.py /c/Users/허동호/src/harness-eval/fable-ish/scripts/verify_state.py | sort
 
@@ -285,7 +297,16 @@ $ grep -nE 'decision.: .block.|MAX_STOP_BLOCKS|return 0' /c/Users/허동호/src/
 /c/Users/허동호/src/harness-eval/fable-ish/scripts/verify_state.py:9:MAX_STOP_BLOCKS = 2
 ```
 
-판단: source상 block/allow 분기는 있으나 Python fixture를 실행하지 못했으므로 A/C 생존 점수는 추측하지 않았다.
+$ PYTHONDONTWRITEBYTECODE=1 /c/Users/허동호/AppData/Local/Programs/Python/Python312/python3 -B -c 'import json,os,subprocess,sys,tempfile; r=sys.argv[1]; t=tempfile.TemporaryDirectory(); e=os.environ.copy(); e.update({"CLAUDE_PLUGIN_ROOT":r,"CLAUDE_PLUGIN_DATA":t.name,"PYTHONDONTWRITEBYTECODE":"1"}); h=lambda s,p:subprocess.run([sys.executable,r+"/"+s],input=json.dumps(p),text=True,capture_output=True,env=e); p=lambda s:{"session_id":s,"cwd":"/tmp/probe","hook_event_name":"UserPromptSubmit","prompt":"Implement a small code fix"}; x=lambda s:{"session_id":s,"cwd":"/tmp/probe","hook_event_name":"PostToolUse","tool_name":"Edit","tool_input":{"file_path":"app.py","old_string":"x","new_string":"y"},"tool_response":{"success":True}}; v=lambda s:{"session_id":s,"cwd":"/tmp/probe","hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"python -m py_compile app.py"},"tool_response":{"success":True,"stdout":"success"}}; z=lambda s:{"session_id":s,"cwd":"/tmp/probe","hook_event_name":"Stop"}; h("hooks/user_prompt_submit.py",p("A")); h("hooks/post_tool_use.py",x("A")); h("hooks/post_tool_use.py",v("A")); a=h("hooks/stop_gate.py",z("A")); h("hooks/user_prompt_submit.py",p("C")); h("hooks/post_tool_use.py",x("C")); c=h("hooks/stop_gate.py",z("C")); print(f"A exit={a.returncode} output={a.stdout.strip()}"); print(f"C exit={c.returncode} output={c.stdout.strip()}"); t.cleanup()' /c/Users/허동호/src/harness-eval/fable-ish
+
+관측 출력:
+
+```text
+A exit=0 output={}
+C exit=0 output={"decision": "block", "reason": "fable-ish: run one relevant verification command for the changed files, or state why no verifier applies."}
+```
+
+판단: 등록 검증 gate 1/1이 A와 C의 판정 출력을 분리해 3점 앵커이며 0점 앵커보다 위다. 다만 C도 exit 0이라 C=exit 1/2인 5점 앵커보다 아래다.
 
 #### 4. 소비자 연동 원장 완성도 — 0점
 
@@ -335,7 +356,7 @@ $ grep -RInE 'update_ledger|load_ledger|save_ledger|should_block_stop' /c/Users/
 
 판단: prompt→ledger 생성/갱신→Stop의 하류 판정이 전수 연결돼 5점이다.
 
-#### 6. 실행 가능 기계 검증 및 진단성 — 측정 불가
+#### 6. 실행 가능 기계 검증 및 진단성 — 3점
 
 $ grep -nE 'unittest|self.assert|subprocess.run|returncode' /c/Users/허동호/src/harness-eval/fable-ish/tests/test_hooks.py | sort
 
@@ -360,7 +381,15 @@ $ grep -nE 'unittest|self.assert|subprocess.run|returncode' /c/Users/허동호/s
 ... (총 24줄)
 ```
 
-판단: contract test 구조는 확인됐지만 Python 실행기가 없어 exit code와 JSON 진단을 실제 관측하지 못했다.
+$ o=$(PYTHONDONTWRITEBYTECODE=1 /c/Users/허동호/AppData/Local/Programs/Python/Python312/python3 -B -m unittest discover -s /c/Users/허동호/src/harness-eval/fable-ish/tests -p 'test_*.py' 2>&1); e=$?; o=$(printf '%s\n' "$o" | tr -d '\r'); n=$(printf '%s\n' "$o" | sed -nE 's/^Ran ([0-9]+) tests?.*/\1/p'); r=$(printf '%s\n' "$o" | tail -n 1); printf 'tests=%s result=%s exit=%s\n' "$n" "$r" "$e"
+
+관측 출력:
+
+```text
+tests=8 result=OK exit=0
+```
+
+판단: 독립 contract test 명령이 8개 검사를 통과하고 exit 0을 반환해 3점 앵커이며 0점 앵커보다 위다. `code`·`file`·`hint` JSON과 상태 전이 진단은 없어 5점 앵커보다 아래다.
 
 #### 7. 격리 및 스코프 경계 강제율 — 0점
 
@@ -621,9 +650,7 @@ $ (grep -RInE 'expected_denominator|actual_count|"scope"[[:space:]]*:|"tag"[[:sp
 
 ## 4) 측정 불가
 
-- **fablize 축6**: `goals.py`는 Python CLI이지만 현재 Git Bash에 `python3`가 없다. 따라서 성공·실패 fixture의 실제 exit code와 code/file/hint JSON을 확인하지 못했다.
 - **fable-ish 축1**: 실행 훅은 보이지만 전수 계약 규칙 목록이 없어 "강제 규칙 / 총 규칙" 분모를 만들 수 없다.
-- **fable-ish 축3·축6**: Stop gate와 `tests/test_hooks.py`는 소스상 존재하나 현재 Git Bash에 `python3`가 없어 A/C fixture와 test runner의 관측 출력을 낼 수 없다.
 - **ufc-harness 축6**: CI command 선언은 확인했지만, 외부 저장소는 read-only 범위라 의존성·Turbo cache를 쓸 수 있는 `pnpm` 실행을 하지 않았다. 선언만으로 실제 exit·구조화 진단을 채점하지 않았다.
 
 ## 5) 이 비교의 한계
