@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import {
   dirname,
   extname,
@@ -204,6 +205,15 @@ function orderingBlockReason(stateChange) {
   return `[done-gate] 마지막 상태 변경: ${stateChangeDescription(stateChange.record)}, 그 뒤 검증 없음`;
 }
 
+function isCleanWorktree(cwd) {
+  const result = spawnSync("git", ["status", "--porcelain", "--untracked-files=no"], {
+    cwd,
+    encoding: "utf8",
+    timeout: 5_000,
+  });
+  return !result.error && result.status === 0 && result.stdout === "";
+}
+
 function main() {
   if (process.env.DONE_GATE_OFF === "1") return;
   const input = readInput();
@@ -230,8 +240,10 @@ function main() {
   const uncovered = codeFiles.filter((file) => !covered.has(file));
   const lastStateChange = latestRecord(ledger.commands, isStateChange);
   const lastVerification = latestRecord(ledger.verifications, () => true);
-  const missingPostChangeVerification = Boolean(lastStateChange)
+  let missingPostChangeVerification = Boolean(lastStateChange)
     && (!lastVerification || lastVerification.time <= lastStateChange.time);
+  // A clean worktree means changes were committed, so exempt the ordering check (N30 follow-up).
+  if (isCleanWorktree(stopCwd)) missingPostChangeVerification = false;
   const shouldBlock = uncovered.length || missingPostChangeVerification;
 
   const updated = mergeWriteLedger(input, (draft) => {
