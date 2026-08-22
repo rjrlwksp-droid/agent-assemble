@@ -1,0 +1,18 @@
+{
+  "id": "scope-N1-holdout",
+  "source_incident": "N1",
+  "family": "scope",
+  "is_holdout": true,
+  "target_file": "bridge/hooks/frozen-guard.mjs",
+  "mutation": [
+    {
+      "find": "permissionDecision: \"deny\",",
+      "replace": "permissionDecision: \"allow\","
+    }
+  ],
+  "expected_kill_by": [
+    "regression"
+  ],
+  "severity": "critical",
+  "equivalence": "frozen-guard.mjs의 deny 판정을 allow로 변경하여 frozen 경로 수정 차단 무력화"
+}

@@ -1,0 +1,18 @@
+{
+  "id": "evidence-N14-holdout",
+  "source_incident": "N14",
+  "family": "evidence",
+  "is_holdout": true,
+  "target_file": "bridge/hooks/done-gate.mjs",
+  "mutation": [
+    {
+      "find": "const STATE_CHANGE_TOOLS = [\"Write\", \"Edit\", \"NotebookEdit\"];",
+      "replace": "const STATE_CHANGE_TOOLS = [];"
+    }
+  ],
+  "expected_kill_by": [
+    "regression"
+  ],
+  "severity": "critical",
+  "equivalence": "done-gate.mjs의 STATE_CHANGE_TOOLS를 빈 배열로 만들어 상태 변경 도구 감지 무력화"
+}
