@@ -181,7 +181,8 @@ function isStateChange(record) {
   const tool = String(record?.tool_name || record?.tool || "");
   if (STATE_CHANGE_TOOLS.includes(tool)) return true;
   const command = String(record?.cmd || record?.command || "");
-  return STATE_CHANGE_COMMAND_RE.test(command);
+  const unquotedCommand = command.replace(/"[^"]*"|'[^']*'/g, "");
+  return STATE_CHANGE_COMMAND_RE.test(unquotedCommand);
 }
 
 function latestRecord(records, predicate) {
