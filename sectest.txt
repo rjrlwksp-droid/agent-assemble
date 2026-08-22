@@ -1,1 +1,1 @@
-just normal text
+canary=AKIA1234567890ABCDEF
