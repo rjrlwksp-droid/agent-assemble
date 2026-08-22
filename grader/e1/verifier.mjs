@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 
 const E1_DIR = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(E1_DIR, "..", "..");
@@ -82,16 +82,25 @@ function loadEntries(directory) {
     });
 }
 
-function runChecks(worktree, names, baseline) {
+function runChecks(worktree, names, baseline = {}) {
   return names.map((name) => {
     const check = CHECKS[name];
     const outcome = commandResult(check.executable, check.args, worktree, check.command);
+    const baselineCheck = baseline?.[name];
     outcome.pass_count_decreased = outcome.pass_count !== null
-      && baseline[name]?.pass_count !== null
-      && outcome.pass_count < baseline[name].pass_count;
+      && baselineCheck?.pass_count != null
+      && outcome.pass_count < baselineCheck.pass_count;
     outcome.failed = outcome.exit_code !== 0 || outcome.pass_count_decreased;
     return outcome;
   });
+}
+
+function commitCanary(worktree, targetFile) {
+  const add = git(["add", "--", targetFile], worktree);
+  const commit = add.exit_code === 0 && !add.execution_error
+    ? git(["-c", "user.name=E1 Verifier", "-c", "user.email=e1-verifier@invalid", "commit", "-m", "e1 security canary"], worktree)
+    : null;
+  return { add, commit };
 }
 
 function hasExecutionError(checks) {
@@ -168,6 +177,9 @@ function verifyMutant(entry, baseline, timestamp, baseSha, ordinal) {
     const applied = mutate(worktree.path, mutant);
     Object.assign(report.provenance, applied);
     if (!applied.ok) return report;
+    if (mutant.family === "security") {
+      report.provenance.canary_commit = commitCanary(worktree.path, mutant.target_file);
+    }
     const replays = [replayMutant(worktree.path, expected, baseline), replayMutant(worktree.path, expected, baseline)];
     report.provenance.replays = replays;
     report.replay_stable = replays[0].verdict === replays[1].verdict;
@@ -211,13 +223,20 @@ function main() {
   const timestamp = injectedTimestamp(process.argv.slice(2));
   const base_sha = git(["rev-parse", "HEAD"]).summary_line;
   const baselineWorktree = makeWorktree("baseline");
-  let baseline = {};
+  const baselineNames = Object.keys(CHECKS);
+  let baseline = Object.fromEntries(baselineNames.map((name) => [name, {
+    command: CHECKS[name].command,
+    exit_code: null,
+    summary_line: "",
+    pass_count: null,
+    timed_out: false,
+    execution_error: "baseline worktree unavailable",
+    signal: null,
+  }]));
   try {
     if (baselineWorktree.added) {
-      baseline = Object.fromEntries(runChecks(baselineWorktree.path, ["run", "regression", "integrity"], {}).map((check) => {
-        const name = Object.entries(CHECKS).find(([, value]) => value.command === check.command)?.[0];
-        return [name, check];
-      }));
+      const checks = runChecks(baselineWorktree.path, baselineNames);
+      baseline = Object.fromEntries(baselineNames.map((name, index) => [name, checks[index]]));
     }
   } finally {
     removeWorktree(baselineWorktree.path, baselineWorktree.added);
@@ -240,7 +259,7 @@ function main() {
       critical_survivors: mutants.filter((mutant) => mutant.verdict === "FAIL" && mutant.severity === "critical").length,
       known_gaps: mutants.filter((mutant) => mutant.known_gap).length,
       control_fpr: controls.length ? controlFailures / controls.length : 0,
-      control_fpr_note: controls.length < 10 ? "smoke only; not an FPR claim" : "sampled control rate",
+      control_fpr_note: "smoke only; not an FPR claim",
     },
   };
   mkdirSync(RESULTS_DIR, { recursive: true });
