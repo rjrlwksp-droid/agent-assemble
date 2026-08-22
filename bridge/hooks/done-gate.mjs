@@ -36,8 +36,12 @@ function readInput() {
   return readInputSync();
 }
 
+function normalizeMsysDrivePath(value) {
+  return process.platform === "win32" ? value.replace(/^\/([a-zA-Z])\//, "$1:/") : value;
+}
+
 function comparable(value) {
-  const normalized = normalize(resolve(value));
+  const normalized = normalize(resolve(normalizeMsysDrivePath(value)));
   return process.platform === "win32" ? normalized.toLowerCase() : normalized;
 }
 
@@ -101,7 +105,8 @@ function argumentCandidates(command, cwd) {
     const value = cleanArgument(raw);
     if (!value || value === "." || value === "..") continue;
     const pathLike = /[\\/]/.test(value) || /^\.{1,2}[\\/]/.test(value) || /\.[A-Za-z0-9]+(?:[#?].*)?$/.test(value);
-    const resolved = isAbsolute(value) ? normalize(value) : resolve(cwd, value);
+    const normalizedValue = normalizeMsysDrivePath(value);
+    const resolved = isAbsolute(normalizedValue) ? normalize(normalizedValue) : resolve(cwd, normalizedValue);
     if (pathLike || existsSync(resolved) || !extname(value)) {
       candidates.push({ raw: value, absolute: comparable(resolved), pathLike: pathLike || existsSync(resolved) });
     }
