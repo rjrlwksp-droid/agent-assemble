@@ -77,7 +77,7 @@ worktree 경로는 `aa-worktrees/{task_id}/{agent}` 이고 task_id가 디스패�
 
 ## 5. 강제 계층 — 두 층인 이유
 
-**A. Claude Code 훅 (9개, `~/.claude/settings.json` 등록)**
+**A. Claude Code 훅 (고유 9개, 등록 10개 — frozen-guard 는 PreToolUse+PostToolUse 2회)**
 
 | 이벤트 | 훅 | 하는 일 |
 |---|---|---|
