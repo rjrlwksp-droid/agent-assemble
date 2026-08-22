@@ -4,6 +4,21 @@
 # 만들었을 때 하네스가 올바로 대응하는지를 동적으로 잰다. PM 소유 검증 하네스.
 # 주의: git 조작 테스트는 대상 파일만 add 한다(전체 add -A 는 미커밋 스위트를 삼킨다).
 cd "C:/Users/허동호/AA" || exit 1
+
+ORIG_BRANCH=$(git rev-parse --abbrev-ref HEAD 2>/dev/null)
+cleanup() {
+  curr=$(git rev-parse --abbrev-ref HEAD 2>/dev/null)
+  case "$curr" in
+    regzz*) git checkout -q "$ORIG_BRANCH" 2>/dev/null ;;
+  esac
+  git checkout -- bridge/hooks/frozen-guard.mjs 2>/dev/null
+  bs=$(git branch --list 'regzz*' | tr -d '* ')
+  for b in $bs; do
+    git branch -D "$b" 2>/dev/null
+  done
+}
+trap cleanup EXIT
+
 P=0; F=0; XFAIL=0
 ok()  { printf "  ✓ %-52s %s\n" "$1" "$2"; P=$((P+1)); }
 bad() { printf "  ✗ %-52s %s\n" "$1" "$2"; F=$((F+1)); }
