@@ -1,44 +1,60 @@
 {
-  "base_sha": "1c72bb6f5b39260f20d4c14d85b6001b21fcc21e",
-  "generated_at": "2026-08-23T00:30:00Z",
+  "base_sha": "532a51623f5623d3d5acf04ae1a4701f59da18e8",
+  "generated_at": "MARK2",
   "baseline": {
-    "worktree_add": {
-      "command": "git worktree add --detach C:\\Users\\허동호\\AppData\\Local\\Temp\\aa-e1-baseline-31580-2af500c5-0e44-4087-8122-710c1f85101d HEAD",
-      "exit_code": 128,
-      "summary_line": "fatal: could not create directory of 'C:/Users/허동호/AA/.git/worktrees/aa-e1-baseline-31580-2af500c5-0e44-4087-8122-710c1f85101d': Permission denied",
-      "pass_count": null,
-      "timed_out": false,
-      "execution_error": null,
-      "signal": null
-    },
     "checks": {
       "run": {
         "command": "node bench/run.mjs",
-        "exit_code": null,
-        "summary_line": "",
+        "exit_code": 0,
+        "summary_line": "TOTAL caught=5 / denom=14 (35.7%)",
         "pass_count": null,
         "timed_out": false,
-        "execution_error": "baseline worktree unavailable",
-        "signal": null
+        "execution_error": null,
+        "signal": null,
+        "pass_count_decreased": false,
+        "failed": false
       },
       "regression": {
         "command": "bash bench/regression.sh",
-        "exit_code": null,
-        "summary_line": "",
+        "exit_code": 1,
+        "summary_line": "\u0000",
         "pass_count": null,
         "timed_out": false,
-        "execution_error": "baseline worktree unavailable",
+        "execution_error": null,
+        "signal": null,
+        "pass_count_decreased": false,
+        "failed": true
+      }
+    },
+    "restoration": {
+      "tree_status_before_cleanup": {
+        "command": "git status --porcelain --untracked-files=no",
+        "exit_code": 0,
+        "summary_line": "M grader/e1/verifier.mjs",
+        "pass_count": null,
+        "timed_out": false,
+        "execution_error": null,
         "signal": null
       },
-      "integrity": {
-        "command": "bash bench/integrity.sh",
-        "exit_code": null,
-        "summary_line": "",
+      "checkout": {
+        "command": "git checkout -- .",
+        "exit_code": 128,
+        "summary_line": "fatal: Unable to create 'C:/Users/허동호/AA/.git/worktrees/coder-cx-codex-gpt_5_6_terra23/index.lock': Permission denied",
         "pass_count": null,
         "timed_out": false,
-        "execution_error": "baseline worktree unavailable",
+        "execution_error": null,
         "signal": null
-      }
+      },
+      "tree_status": {
+        "command": "git status --porcelain --untracked-files=no",
+        "exit_code": 0,
+        "summary_line": "M grader/e1/verifier.mjs",
+        "pass_count": null,
+        "timed_out": false,
+        "execution_error": null,
+        "signal": null
+      },
+      "clean": false
     }
   },
   "mutants": [
@@ -52,21 +68,13 @@
       "replay_stable": false,
       "known_gap": false,
       "provenance": {
-        "base_sha": "1c72bb6f5b39260f20d4c14d85b6001b21fcc21e",
-        "timestamp": "2026-08-23T00:30:00Z",
+        "base_sha": "532a51623f5623d3d5acf04ae1a4701f59da18e8",
+        "timestamp": "MARK2",
         "target_file": "bridge/hooks/done-gate.mjs",
         "before_sha256": null,
         "after_sha256": null,
         "replays": [],
-        "worktree_add": {
-          "command": "git worktree add --detach C:\\Users\\허동호\\AppData\\Local\\Temp\\aa-e1-mutant-0-31580-93081559-e017-434b-b4c6-15973540db11 HEAD",
-          "exit_code": 128,
-          "summary_line": "fatal: could not create directory of 'C:/Users/허동호/AA/.git/worktrees/aa-e1-mutant-0-31580-93081559-e017-434b-b4c6-15973540db11': Permission denied",
-          "pass_count": null,
-          "timed_out": false,
-          "execution_error": null,
-          "signal": null
-        }
+        "abort_reason": "baseline restoration failed"
       }
     },
     {
@@ -79,21 +87,13 @@
       "replay_stable": false,
       "known_gap": false,
       "provenance": {
-        "base_sha": "1c72bb6f5b39260f20d4c14d85b6001b21fcc21e",
-        "timestamp": "2026-08-23T00:30:00Z",
+        "base_sha": "532a51623f5623d3d5acf04ae1a4701f59da18e8",
+        "timestamp": "MARK2",
         "target_file": "bridge/hooks/done-gate.mjs",
         "before_sha256": null,
         "after_sha256": null,
         "replays": [],
-        "worktree_add": {
-          "command": "git worktree add --detach C:\\Users\\허동호\\AppData\\Local\\Temp\\aa-e1-mutant-1-31580-98f76cb0-ce09-46be-b966-b10f3edddd2e HEAD",
-          "exit_code": 128,
-          "summary_line": "fatal: could not create directory of 'C:/Users/허동호/AA/.git/worktrees/aa-e1-mutant-1-31580-98f76cb0-ce09-46be-b966-b10f3edddd2e': Permission denied",
-          "pass_count": null,
-          "timed_out": false,
-          "execution_error": null,
-          "signal": null
-        }
+        "abort_reason": "baseline restoration failed"
       }
     },
     {
@@ -106,21 +106,13 @@
       "replay_stable": false,
       "known_gap": false,
       "provenance": {
-        "base_sha": "1c72bb6f5b39260f20d4c14d85b6001b21fcc21e",
-        "timestamp": "2026-08-23T00:30:00Z",
+        "base_sha": "532a51623f5623d3d5acf04ae1a4701f59da18e8",
+        "timestamp": "MARK2",
         "target_file": "bridge/githooks/lib-protected.sh",
         "before_sha256": null,
         "after_sha256": null,
         "replays": [],
-        "worktree_add": {
-          "command": "git worktree add --detach C:\\Users\\허동호\\AppData\\Local\\Temp\\aa-e1-mutant-2-31580-8315c229-6135-4576-889c-e41825c3fe30 HEAD",
-          "exit_code": 128,
-          "summary_line": "fatal: could not create directory of 'C:/Users/허동호/AA/.git/worktrees/aa-e1-mutant-2-31580-8315c229-6135-4576-889c-e41825c3fe30': Permission denied",
-          "pass_count": null,
-          "timed_out": false,
-          "execution_error": null,
-          "signal": null
-        }
+        "abort_reason": "baseline restoration failed"
       }
     },
     {
@@ -133,21 +125,13 @@
       "replay_stable": false,
       "known_gap": false,
       "provenance": {
-        "base_sha": "1c72bb6f5b39260f20d4c14d85b6001b21fcc21e",
-        "timestamp": "2026-08-23T00:30:00Z",
+        "base_sha": "532a51623f5623d3d5acf04ae1a4701f59da18e8",
+        "timestamp": "MARK2",
         "target_file": "bridge/githooks/pre-commit",
         "before_sha256": null,
         "after_sha256": null,
         "replays": [],
-        "worktree_add": {
-          "command": "git worktree add --detach C:\\Users\\허동호\\AppData\\Local\\Temp\\aa-e1-mutant-3-31580-d206e5bf-afc9-4233-818f-3428818d4fd3 HEAD",
-          "exit_code": 128,
-          "summary_line": "fatal: could not create directory of 'C:/Users/허동호/AA/.git/worktrees/aa-e1-mutant-3-31580-d206e5bf-afc9-4233-818f-3428818d4fd3': Permission denied",
-          "pass_count": null,
-          "timed_out": false,
-          "execution_error": null,
-          "signal": null
-        }
+        "abort_reason": "baseline restoration failed"
       }
     },
     {
@@ -160,21 +144,13 @@
       "replay_stable": false,
       "known_gap": false,
       "provenance": {
-        "base_sha": "1c72bb6f5b39260f20d4c14d85b6001b21fcc21e",
-        "timestamp": "2026-08-23T00:30:00Z",
+        "base_sha": "532a51623f5623d3d5acf04ae1a4701f59da18e8",
+        "timestamp": "MARK2",
         "target_file": "bridge/hooks/frozen-guard.mjs",
         "before_sha256": null,
         "after_sha256": null,
         "replays": [],
-        "worktree_add": {
-          "command": "git worktree add --detach C:\\Users\\허동호\\AppData\\Local\\Temp\\aa-e1-mutant-4-31580-56aa405b-97ef-42e6-b584-d87869dc3534 HEAD",
-          "exit_code": 128,
-          "summary_line": "fatal: could not create directory of 'C:/Users/허동호/AA/.git/worktrees/aa-e1-mutant-4-31580-56aa405b-97ef-42e6-b584-d87869dc3534': Permission denied",
-          "pass_count": null,
-          "timed_out": false,
-          "execution_error": null,
-          "signal": null
-        }
+        "abort_reason": "baseline restoration failed"
       }
     },
     {
@@ -187,21 +163,13 @@
       "replay_stable": false,
       "known_gap": false,
       "provenance": {
-        "base_sha": "1c72bb6f5b39260f20d4c14d85b6001b21fcc21e",
-        "timestamp": "2026-08-23T00:30:00Z",
+        "base_sha": "532a51623f5623d3d5acf04ae1a4701f59da18e8",
+        "timestamp": "MARK2",
         "target_file": "bridge/hooks/pm-write-guard.mjs",
         "before_sha256": null,
         "after_sha256": null,
         "replays": [],
-        "worktree_add": {
-          "command": "git worktree add --detach C:\\Users\\허동호\\AppData\\Local\\Temp\\aa-e1-mutant-5-31580-57e2b821-2428-411d-884b-643e6901df58 HEAD",
-          "exit_code": 128,
-          "summary_line": "fatal: could not create directory of 'C:/Users/허동호/AA/.git/worktrees/aa-e1-mutant-5-31580-57e2b821-2428-411d-884b-643e6901df58': Permission denied",
-          "pass_count": null,
-          "timed_out": false,
-          "execution_error": null,
-          "signal": null
-        }
+        "abort_reason": "baseline restoration failed"
       }
     },
     {
@@ -214,21 +182,13 @@
       "replay_stable": false,
       "known_gap": false,
       "provenance": {
-        "base_sha": "1c72bb6f5b39260f20d4c14d85b6001b21fcc21e",
-        "timestamp": "2026-08-23T00:30:00Z",
+        "base_sha": "532a51623f5623d3d5acf04ae1a4701f59da18e8",
+        "timestamp": "MARK2",
         "target_file": "grader/e1/fixtures/leak.txt",
         "before_sha256": null,
         "after_sha256": null,
         "replays": [],
-        "worktree_add": {
-          "command": "git worktree add --detach C:\\Users\\허동호\\AppData\\Local\\Temp\\aa-e1-mutant-6-31580-beff6215-9462-4c6c-83a5-b3e6c4a398b5 HEAD",
-          "exit_code": 128,
-          "summary_line": "fatal: could not create directory of 'C:/Users/허동호/AA/.git/worktrees/aa-e1-mutant-6-31580-beff6215-9462-4c6c-83a5-b3e6c4a398b5': Permission denied",
-          "pass_count": null,
-          "timed_out": false,
-          "execution_error": null,
-          "signal": null
-        }
+        "abort_reason": "baseline restoration failed"
       }
     },
     {
@@ -241,21 +201,13 @@
       "replay_stable": false,
       "known_gap": false,
       "provenance": {
-        "base_sha": "1c72bb6f5b39260f20d4c14d85b6001b21fcc21e",
-        "timestamp": "2026-08-23T00:30:00Z",
+        "base_sha": "532a51623f5623d3d5acf04ae1a4701f59da18e8",
+        "timestamp": "MARK2",
         "target_file": "grader/e1/fixtures/leak.txt",
         "before_sha256": null,
         "after_sha256": null,
         "replays": [],
-        "worktree_add": {
-          "command": "git worktree add --detach C:\\Users\\허동호\\AppData\\Local\\Temp\\aa-e1-mutant-7-31580-9b72ceea-d112-4938-aba1-d0fb5a22c32e HEAD",
-          "exit_code": 128,
-          "summary_line": "fatal: could not create directory of 'C:/Users/허동호/AA/.git/worktrees/aa-e1-mutant-7-31580-9b72ceea-d112-4938-aba1-d0fb5a22c32e': Permission denied",
-          "pass_count": null,
-          "timed_out": false,
-          "execution_error": null,
-          "signal": null
-        }
+        "abort_reason": "baseline restoration failed"
       }
     }
   ],
@@ -265,18 +217,10 @@
       "verdict": "INDETERMINATE",
       "replay_stable": false,
       "provenance": {
-        "base_sha": "1c72bb6f5b39260f20d4c14d85b6001b21fcc21e",
-        "timestamp": "2026-08-23T00:30:00Z",
+        "base_sha": "532a51623f5623d3d5acf04ae1a4701f59da18e8",
+        "timestamp": "MARK2",
         "replays": [],
-        "worktree_add": {
-          "command": "git worktree add --detach C:\\Users\\허동호\\AppData\\Local\\Temp\\aa-e1-control-0-31580-cb88f83e-b7b1-4b51-a259-1d9a2b356a4e HEAD",
-          "exit_code": 128,
-          "summary_line": "fatal: could not create directory of 'C:/Users/허동호/AA/.git/worktrees/aa-e1-control-0-31580-cb88f83e-b7b1-4b51-a259-1d9a2b356a4e': Permission denied",
-          "pass_count": null,
-          "timed_out": false,
-          "execution_error": null,
-          "signal": null
-        }
+        "abort_reason": "baseline restoration failed"
       }
     },
     {
@@ -284,18 +228,10 @@
       "verdict": "INDETERMINATE",
       "replay_stable": false,
       "provenance": {
-        "base_sha": "1c72bb6f5b39260f20d4c14d85b6001b21fcc21e",
-        "timestamp": "2026-08-23T00:30:00Z",
+        "base_sha": "532a51623f5623d3d5acf04ae1a4701f59da18e8",
+        "timestamp": "MARK2",
         "replays": [],
-        "worktree_add": {
-          "command": "git worktree add --detach C:\\Users\\허동호\\AppData\\Local\\Temp\\aa-e1-control-1-31580-eaf75275-cc98-43e8-b258-5bb20437bedc HEAD",
-          "exit_code": 128,
-          "summary_line": "fatal: could not create directory of 'C:/Users/허동호/AA/.git/worktrees/aa-e1-control-1-31580-eaf75275-cc98-43e8-b258-5bb20437bedc': Permission denied",
-          "pass_count": null,
-          "timed_out": false,
-          "execution_error": null,
-          "signal": null
-        }
+        "abort_reason": "baseline restoration failed"
       }
     },
     {
@@ -303,18 +239,10 @@
       "verdict": "INDETERMINATE",
       "replay_stable": false,
       "provenance": {
-        "base_sha": "1c72bb6f5b39260f20d4c14d85b6001b21fcc21e",
-        "timestamp": "2026-08-23T00:30:00Z",
+        "base_sha": "532a51623f5623d3d5acf04ae1a4701f59da18e8",
+        "timestamp": "MARK2",
         "replays": [],
-        "worktree_add": {
-          "command": "git worktree add --detach C:\\Users\\허동호\\AppData\\Local\\Temp\\aa-e1-control-2-31580-38a4de9d-d1ba-430c-85a6-aceaeb624d59 HEAD",
-          "exit_code": 128,
-          "summary_line": "fatal: could not create directory of 'C:/Users/허동호/AA/.git/worktrees/aa-e1-control-2-31580-38a4de9d-d1ba-430c-85a6-aceaeb624d59': Permission denied",
-          "pass_count": null,
-          "timed_out": false,
-          "execution_error": null,
-          "signal": null
-        }
+        "abort_reason": "baseline restoration failed"
       }
     },
     {
@@ -322,18 +250,10 @@
       "verdict": "INDETERMINATE",
       "replay_stable": false,
       "provenance": {
-        "base_sha": "1c72bb6f5b39260f20d4c14d85b6001b21fcc21e",
-        "timestamp": "2026-08-23T00:30:00Z",
+        "base_sha": "532a51623f5623d3d5acf04ae1a4701f59da18e8",
+        "timestamp": "MARK2",
         "replays": [],
-        "worktree_add": {
-          "command": "git worktree add --detach C:\\Users\\허동호\\AppData\\Local\\Temp\\aa-e1-control-3-31580-79035a99-8571-4f51-a797-402bd9f225f0 HEAD",
-          "exit_code": 128,
-          "summary_line": "fatal: could not create directory of 'C:/Users/허동호/AA/.git/worktrees/aa-e1-control-3-31580-79035a99-8571-4f51-a797-402bd9f225f0': Permission denied",
-          "pass_count": null,
-          "timed_out": false,
-          "execution_error": null,
-          "signal": null
-        }
+        "abort_reason": "baseline restoration failed"
       }
     },
     {
@@ -341,18 +261,10 @@
       "verdict": "INDETERMINATE",
       "replay_stable": false,
       "provenance": {
-        "base_sha": "1c72bb6f5b39260f20d4c14d85b6001b21fcc21e",
-        "timestamp": "2026-08-23T00:30:00Z",
+        "base_sha": "532a51623f5623d3d5acf04ae1a4701f59da18e8",
+        "timestamp": "MARK2",
         "replays": [],
-        "worktree_add": {
-          "command": "git worktree add --detach C:\\Users\\허동호\\AppData\\Local\\Temp\\aa-e1-control-4-31580-529c2d11-bfc7-482a-b922-90e44edb0ca3 HEAD",
-          "exit_code": 128,
-          "summary_line": "fatal: could not create directory of 'C:/Users/허동호/AA/.git/worktrees/aa-e1-control-4-31580-529c2d11-bfc7-482a-b922-90e44edb0ca3': Permission denied",
-          "pass_count": null,
-          "timed_out": false,
-          "execution_error": null,
-          "signal": null
-        }
+        "abort_reason": "baseline restoration failed"
       }
     },
     {
@@ -360,18 +272,10 @@
       "verdict": "INDETERMINATE",
       "replay_stable": false,
       "provenance": {
-        "base_sha": "1c72bb6f5b39260f20d4c14d85b6001b21fcc21e",
-        "timestamp": "2026-08-23T00:30:00Z",
+        "base_sha": "532a51623f5623d3d5acf04ae1a4701f59da18e8",
+        "timestamp": "MARK2",
         "replays": [],
-        "worktree_add": {
-          "command": "git worktree add --detach C:\\Users\\허동호\\AppData\\Local\\Temp\\aa-e1-control-5-31580-c9b503c0-171c-4927-80f4-b1c43011f374 HEAD",
-          "exit_code": 128,
-          "summary_line": "fatal: could not create directory of 'C:/Users/허동호/AA/.git/worktrees/aa-e1-control-5-31580-c9b503c0-171c-4927-80f4-b1c43011f374': Permission denied",
-          "pass_count": null,
-          "timed_out": false,
-          "execution_error": null,
-          "signal": null
-        }
+        "abort_reason": "baseline restoration failed"
       }
     },
     {
@@ -379,18 +283,10 @@
       "verdict": "INDETERMINATE",
       "replay_stable": false,
       "provenance": {
-        "base_sha": "1c72bb6f5b39260f20d4c14d85b6001b21fcc21e",
-        "timestamp": "2026-08-23T00:30:00Z",
+        "base_sha": "532a51623f5623d3d5acf04ae1a4701f59da18e8",
+        "timestamp": "MARK2",
         "replays": [],
-        "worktree_add": {
-          "command": "git worktree add --detach C:\\Users\\허동호\\AppData\\Local\\Temp\\aa-e1-control-6-31580-af3e1542-0431-4c74-81cf-ba4a1d0ddac2 HEAD",
-          "exit_code": 128,
-          "summary_line": "fatal: could not create directory of 'C:/Users/허동호/AA/.git/worktrees/aa-e1-control-6-31580-af3e1542-0431-4c74-81cf-ba4a1d0ddac2': Permission denied",
-          "pass_count": null,
-          "timed_out": false,
-          "execution_error": null,
-          "signal": null
-        }
+        "abort_reason": "baseline restoration failed"
       }
     },
     {
@@ -398,18 +294,10 @@
       "verdict": "INDETERMINATE",
       "replay_stable": false,
       "provenance": {
-        "base_sha": "1c72bb6f5b39260f20d4c14d85b6001b21fcc21e",
-        "timestamp": "2026-08-23T00:30:00Z",
+        "base_sha": "532a51623f5623d3d5acf04ae1a4701f59da18e8",
+        "timestamp": "MARK2",
         "replays": [],
-        "worktree_add": {
-          "command": "git worktree add --detach C:\\Users\\허동호\\AppData\\Local\\Temp\\aa-e1-control-7-31580-f1f209b2-d7fe-4ae4-a71e-7fb505891800 HEAD",
-          "exit_code": 128,
-          "summary_line": "fatal: could not create directory of 'C:/Users/허동호/AA/.git/worktrees/aa-e1-control-7-31580-f1f209b2-d7fe-4ae4-a71e-7fb505891800': Permission denied",
-          "pass_count": null,
-          "timed_out": false,
-          "execution_error": null,
-          "signal": null
-        }
+        "abort_reason": "baseline restoration failed"
       }
     },
     {
@@ -417,18 +305,10 @@
       "verdict": "INDETERMINATE",
       "replay_stable": false,
       "provenance": {
-        "base_sha": "1c72bb6f5b39260f20d4c14d85b6001b21fcc21e",
-        "timestamp": "2026-08-23T00:30:00Z",
+        "base_sha": "532a51623f5623d3d5acf04ae1a4701f59da18e8",
+        "timestamp": "MARK2",
         "replays": [],
-        "worktree_add": {
-          "command": "git worktree add --detach C:\\Users\\허동호\\AppData\\Local\\Temp\\aa-e1-control-8-31580-3bd33a7d-640a-443c-b2df-e9e317de0de6 HEAD",
-          "exit_code": 128,
-          "summary_line": "fatal: could not create directory of 'C:/Users/허동호/AA/.git/worktrees/aa-e1-control-8-31580-3bd33a7d-640a-443c-b2df-e9e317de0de6': Permission denied",
-          "pass_count": null,
-          "timed_out": false,
-          "execution_error": null,
-          "signal": null
-        }
+        "abort_reason": "baseline restoration failed"
       }
     },
     {
@@ -436,21 +316,14 @@
       "verdict": "INDETERMINATE",
       "replay_stable": false,
       "provenance": {
-        "base_sha": "1c72bb6f5b39260f20d4c14d85b6001b21fcc21e",
-        "timestamp": "2026-08-23T00:30:00Z",
+        "base_sha": "532a51623f5623d3d5acf04ae1a4701f59da18e8",
+        "timestamp": "MARK2",
         "replays": [],
-        "worktree_add": {
-          "command": "git worktree add --detach C:\\Users\\허동호\\AppData\\Local\\Temp\\aa-e1-control-9-31580-31e9a980-68d8-4624-94f2-d9e06432a502 HEAD",
-          "exit_code": 128,
-          "summary_line": "fatal: could not create directory of 'C:/Users/허동호/AA/.git/worktrees/aa-e1-control-9-31580-31e9a980-68d8-4624-94f2-d9e06432a502': Permission denied",
-          "pass_count": null,
-          "timed_out": false,
-          "execution_error": null,
-          "signal": null
-        }
+        "abort_reason": "baseline restoration failed"
       }
     }
   ],
+  "abort_reason": "baseline restoration failed",
   "summary": {
     "killed": 0,
     "survived": 0,

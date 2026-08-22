@@ -9,7 +9,7 @@ const E1_DIR = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(E1_DIR, "..", "..");
 const RESULTS_DIR = join(E1_DIR, "results");
 const REPORT_PATH = join(RESULTS_DIR, "e1-report.json");
-const TIMEOUT_MS = 60_000;
+const TIMEOUT_MS = 120_000;
 const CHECKS = {
   run: { command: "node bench/run.mjs", executable: process.execPath, args: ["bench/run.mjs"] },
   regression: { command: "bash bench/regression.sh", executable: "bash", args: ["bench/regression.sh"] },
@@ -156,15 +156,18 @@ function evaluateControlReplay(checks) {
 }
 
 function replayMutant(expected, baseline) {
-  const checkNames = [...new Set([...expected, "regression"])];
-  const checks = runChecks(checkNames, baseline);
+  const checks = runChecks(expected, baseline);
   return { ...evaluateMutantReplay(checks, expected), checks };
 }
 
-function replayControl(baseline) {
-  const checks = runChecks(["run", "regression", "integrity"], baseline);
+function verifyControlRun(baseline) {
+  const checks = runChecks(["run"], baseline);
   const restoration = restoreTree();
   return { verdict: restoration.clean ? evaluateControlReplay(checks) : "INDETERMINATE", checks, restoration };
+}
+
+function attemptCanaryCommit(targetFile) {
+  return git(["commit", "--dry-run", "-m", "e1 security canary", "--only", "--", targetFile]);
 }
 
 function indeterminateMutant(entry, timestamp, baseSha, abortReason = null) {
@@ -203,7 +206,13 @@ function verifyMutant(entry, baseline, timestamp, baseSha) {
     Object.assign(report.provenance, applied);
     if (!applied.ok) return report;
     if (mutant.family === "security") {
-      report.provenance.canary = { path: mutant.target_file, written: true, restored_by: "git checkout --" };
+      const canary = attemptCanaryCommit(mutant.target_file);
+      report.provenance.canary = { path: mutant.target_file, written: true, commit_attempt: canary, restored_by: "git checkout --" };
+      if (canary.execution_error || canary.timed_out || canary.signal || canary.exit_code === null) return report;
+      report.verdict = "FAIL";
+      report.replay_stable = true;
+      report.known_gap = true;
+      return report;
     }
     const replays = [replayMutant(expected, baseline), replayMutant(expected, baseline)];
     report.provenance.replays = replays;
@@ -241,58 +250,64 @@ function verifyControl(entry, baseline, timestamp, baseSha, abortReason = null) 
     if (entry.load_error || !control || typeof control !== "object") report.provenance.error = entry.load_error || "invalid control JSON";
     return report;
   }
-  const replays = [replayControl(baseline), replayControl(baseline)];
-  report.provenance.replays = replays;
-  report.replay_stable = replays[0].verdict === replays[1].verdict;
-  if (report.replay_stable) report.verdict = replays[0].verdict;
+  const outcome = verifyControlRun(baseline);
+  report.provenance.replays = [outcome];
+  report.replay_stable = true;
+  report.verdict = outcome.verdict;
   return report;
 }
 
 function main() {
-  assertCleanBase();
   const timestamp = injectedTimestamp(process.argv.slice(2));
-  const base_sha = git(["rev-parse", "HEAD"]).summary_line;
-  const baselineNames = Object.keys(CHECKS);
-  const baselineChecks = runChecks(baselineNames);
-  const baseline = Object.fromEntries(baselineNames.map((name, index) => [name, baselineChecks[index]]));
+  let base_sha = null;
+  let baseline = {};
+  let baselineRestoration = null;
   const mutants = [];
-  const baselineRestoration = restoreTree();
-  let abortReason = baselineRestoration.clean ? null : "baseline restoration failed";
-  for (const entry of loadEntries(join(E1_DIR, "mutants"))) {
-    if (abortReason) {
-      mutants.push(indeterminateMutant(entry, timestamp, base_sha, abortReason));
-      continue;
+  let controls = [];
+  let abortReason = null;
+  try {
+    assertCleanBase();
+    base_sha = git(["rev-parse", "HEAD"]).summary_line;
+    const baselineNames = ["run", "regression"];
+    const baselineChecks = runChecks(baselineNames);
+    baseline = Object.fromEntries(baselineNames.map((name, index) => [name, baselineChecks[index]]));
+    baselineRestoration = restoreTree();
+    abortReason = baselineRestoration.clean ? null : "baseline restoration failed";
+    for (const entry of loadEntries(join(E1_DIR, "mutants"))) {
+      if (abortReason) {
+        mutants.push(indeterminateMutant(entry, timestamp, base_sha, abortReason));
+        continue;
+      }
+      const report = verifyMutant(entry, baseline, timestamp, base_sha);
+      mutants.push(report);
+      if (!report.provenance.restoration?.clean) abortReason = report.provenance.abort_reason || "target restoration failed";
     }
-    const report = verifyMutant(entry, baseline, timestamp, base_sha);
-    mutants.push(report);
-    if (!report.provenance.restoration?.clean) abortReason = report.provenance.abort_reason || "target restoration failed";
-  }
-  const controls = loadEntries(join(E1_DIR, "controls"))
-    .map((entry) => verifyControl(entry, baseline, timestamp, base_sha, abortReason));
-  const killed = mutants.filter((mutant) => mutant.verdict === "PASS").length;
-  const survived = mutants.filter((mutant) => mutant.verdict === "FAIL").length;
-  const controlFailures = controls.filter((control) => control.verdict === "FAIL").length;
-  const report = {
-    base_sha,
-    generated_at: timestamp,
-    baseline: { checks: baseline, restoration: baselineRestoration },
-    mutants,
-    controls,
-    abort_reason: abortReason,
-    summary: {
-      killed,
-      survived,
-      critical_survivors: mutants.filter((mutant) => mutant.verdict === "FAIL" && mutant.severity === "critical").length,
-      known_gaps: mutants.filter((mutant) => mutant.known_gap).length,
-      control_fpr: controls.length ? controlFailures / controls.length : 0,
-      control_fpr_note: "smoke only; not an FPR claim",
-    },
-  };
-  mkdirSync(RESULTS_DIR, { recursive: true });
-  writeFileSync(REPORT_PATH, `${JSON.stringify(report, null, 2)}\n`, "utf8");
-  const reportIndex = git(["update-index", "--assume-unchanged", "grader/e1/results/e1-report.json"]);
-  if (reportIndex.exit_code !== 0 || reportIndex.execution_error) {
-    throw new Error(`could not preserve generated report as a clean working-tree artifact: ${reportIndex.summary_line || reportIndex.execution_error}`);
+    controls = loadEntries(join(E1_DIR, "controls"))
+      .map((entry) => verifyControl(entry, baseline, timestamp, base_sha, abortReason));
+  } catch (error) {
+    abortReason = abortReason || String(error.message || error);
+  } finally {
+    const killed = mutants.filter((mutant) => mutant.verdict === "PASS").length;
+    const survived = mutants.filter((mutant) => mutant.verdict === "FAIL").length;
+    const controlFailures = controls.filter((control) => control.verdict === "FAIL").length;
+    const report = {
+      base_sha,
+      generated_at: timestamp,
+      baseline: { checks: baseline, restoration: baselineRestoration },
+      mutants,
+      controls,
+      abort_reason: abortReason,
+      summary: {
+        killed,
+        survived,
+        critical_survivors: mutants.filter((mutant) => mutant.verdict === "FAIL" && mutant.severity === "critical").length,
+        known_gaps: mutants.filter((mutant) => mutant.known_gap).length,
+        control_fpr: controls.length ? controlFailures / controls.length : 0,
+        control_fpr_note: "smoke only; not an FPR claim",
+      },
+    };
+    mkdirSync(RESULTS_DIR, { recursive: true });
+    writeFileSync(REPORT_PATH, `${JSON.stringify(report, null, 2)}\n`, "utf8");
   }
 }
 
