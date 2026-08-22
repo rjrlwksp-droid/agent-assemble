@@ -1,0 +1,26 @@
+{
+  "base_sha": "cef1c562e20cfc5ec7c9bbcb9535dfeea6bdeb7c",
+  "generated_at": "test",
+  "baseline": {
+    "worktree_add": {
+      "command": "git worktree add --detach C:\\Users\\허동호\\AppData\\Local\\Temp\\aa-e1-baseline-2884-aa0f6d7d-24f1-4f8e-a710-bd630a6ba6f3 HEAD",
+      "exit_code": 128,
+      "summary_line": "fatal: could not create directory of 'C:/Users/허동호/AA/.git/worktrees/aa-e1-baseline-2884-aa0f6d7d-24f1-4f8e-a710-bd630a6ba6f3': Permission denied",
+      "pass_count": null,
+      "timed_out": false,
+      "execution_error": null,
+      "signal": null
+    },
+    "checks": {}
+  },
+  "mutants": [],
+  "controls": [],
+  "summary": {
+    "killed": 0,
+    "survived": 0,
+    "critical_survivors": 0,
+    "known_gaps": 0,
+    "control_fpr": 0,
+    "control_fpr_note": "smoke only; not an FPR claim"
+  }
+}
