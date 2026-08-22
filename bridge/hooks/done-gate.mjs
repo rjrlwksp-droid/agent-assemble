@@ -17,7 +17,8 @@ import { readInputSync } from "./lib/stdin.mjs";
 
 const MAX_BLOCKS = 2;
 const STATE_CHANGE_TOOLS = ["Write", "Edit", "NotebookEdit"];
-const STATE_CHANGE_COMMAND_RE = /(?:^|\s|[;&|])(?:rm\s+|mv\s+|git\s+merge\b|git\s+reset\b|git\s+checkout\s+--\b|mkdir\b)/i;
+// Git operations are protected by merge-gate and pre-commit, so exclude them from this ordering check to avoid repeated PM-session false blocks.
+const STATE_CHANGE_COMMAND_RE = /(?:^|\s|[;&|])(?:rm\s+|mv\s+|mkdir\b)/i;
 const PROJECT_MARKERS = [
   ".git", "package.json", "pyproject.toml", "Cargo.toml", "go.mod", "pom.xml",
   "build.gradle", "build.gradle.kts", ".sln",
