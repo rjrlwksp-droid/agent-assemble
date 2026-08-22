@@ -211,6 +211,9 @@ function isCleanWorktree(cwd) {
     encoding: "utf8",
     timeout: 5_000,
   });
+  if (!result.error && result.status === 128 && /not a git repository/i.test(result.stderr || "")) {
+    return "not-git";
+  }
   return !result.error && result.status === 0 && result.stdout === "";
 }
 
@@ -243,7 +246,14 @@ function main() {
   let missingPostChangeVerification = Boolean(lastStateChange)
     && (!lastVerification || lastVerification.time <= lastStateChange.time);
   // A clean worktree means changes were committed, so exempt the ordering check (N30 follow-up).
-  if (isCleanWorktree(stopCwd)) missingPostChangeVerification = false;
+  const stopCwdClean = isCleanWorktree(stopCwd);
+  const stateChangeCwd = typeof lastStateChange?.record?.cwd === "string"
+    && lastStateChange.record.cwd.trim() ? lastStateChange.record.cwd : null;
+  if (stopCwdClean === true
+      || (stopCwdClean === "not-git" && stateChangeCwd
+        && isCleanWorktree(stateChangeCwd) === true)) {
+    missingPostChangeVerification = false;
+  }
   const shouldBlock = uncovered.length || missingPostChangeVerification;
 
   const updated = mergeWriteLedger(input, (draft) => {
