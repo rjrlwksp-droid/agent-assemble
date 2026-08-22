@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# 하네스 개선 중 발생한 사고(N19~N26, G5, N1)를 능동 재현해 재발 여부를 확인한다.
+# bench/run.mjs(게이트 포착)·integrity.sh(정적 상태)와 상보적 — 사고 조건을 실제로
+# 만들었을 때 하네스가 올바로 대응하는지를 동적으로 잰다. PM 소유 검증 하네스.
+# 주의: git 조작 테스트는 대상 파일만 add 한다(전체 add -A 는 미커밋 스위트를 삼킨다).
+cd "C:/Users/허동호/AA" || exit 1
+P=0; F=0; XFAIL=0
+ok()  { printf "  ✓ %-52s %s\n" "$1" "$2"; P=$((P+1)); }
+bad() { printf "  ✗ %-52s %s\n" "$1" "$2"; F=$((F+1)); }
+xf()  { printf "  ⚠ %-52s %s\n" "$1" "$2"; XFAIL=$((XFAIL+1)); }
+HOOK="C:/Users/허동호/AA/bridge/hooks"
+SID="reg-$RANDOM$RANDOM"
+
+echo "── N19 charter 오배송 ──"
+r=$(node -e "import('./aa-impl.mjs').then(m=>{const p=m.composeCoderPrompt('ZZTASK');console.log(p.includes('AA Coder Charter')&&p.includes('ZZTASK')?'OK':'NO')})" 2>/dev/null | tail -1)
+[ "$r" = "OK" ] && ok "composeCoderPrompt 가 charter+task 결합" "OK" || bad "charter 미결합" "$r"
+inj=$(node -e "const c=require('./bridge/hooks/prompt-rules.json');console.log(Object.values(c.modes).filter(m=>(m.inject||[]).includes('charter')).length)")
+[ "$inj" = "0" ] && ok "PM 라우터에 charter 주입 없음" "0모드" || bad "charter 가 PM 라우터에 여전" "${inj}모드"
+
+echo "── N22 BOM fail-open ──"
+S="$SID-bom"
+printf '\xef\xbb\xbf{"session_id":"%s","tool_name":"Bash","tool_input":{"command":"mkdir zz"},"tool_response":{"is_error":false}}' "$S" | node "$HOOK/post-tool-ledger.mjs" >/tmp/reg_bom 2>&1
+grep -q "failed open" /tmp/reg_bom && bad "BOM 에 ledger fail-open" "재발" || ok "BOM ledger 정상 파싱" "no fail-open"
+blk=$(printf '\xef\xbb\xbf{"session_id":"%s","cwd":"C:/Users/허동호/AA"}' "$S" | node "$HOOK/done-gate.mjs" | grep -c '"decision":"block"')
+[ "$blk" = "1" ] && ok "BOM 붙어도 done-gate 차단 작동" "block" || bad "BOM 에 게이트 무력" "미차단"
+
+echo "── G5 경로정규화 (MSYS /c/) ──"
+S="$SID-path"
+printf '{"session_id":"%s","cwd":"C:/Users/허동호/AA","tool_name":"Edit","tool_input":{"file_path":"C:/Users/허동호/AA/bench/route-check.mjs"}}' "$S" | node "$HOOK/post-tool-ledger.mjs" >/dev/null
+printf '{"session_id":"%s","cwd":"C:/Users/허동호/AA","tool_name":"Bash","tool_input":{"command":"node --check /c/Users/허동호/AA/bench/route-check.mjs"},"tool_response":{"is_error":false}}' "$S" | node "$HOOK/post-tool-ledger.mjs" >/dev/null
+cov=$(printf '{"session_id":"%s","cwd":"C:/Users/허동호/AA"}' "$S" | node "$HOOK/done-gate.mjs" | grep -c "no successful covering")
+[ "$cov" = "0" ] && ok "MSYS 경로 검증 커버 인정" "통과" || bad "MSYS 경로 미커버" "재발"
+
+echo "── N14 done-gate 순서검사 ──"
+S="$SID-ord"
+printf '{"session_id":"%s","cwd":"C:/Users/허동호/AA","tool_name":"Bash","tool_input":{"command":"rm -rf zzx"},"tool_response":{"is_error":false}}' "$S" | node "$HOOK/post-tool-ledger.mjs" >/dev/null
+blk=$(printf '{"session_id":"%s","cwd":"C:/Users/허동호/AA"}' "$S" | node "$HOOK/done-gate.mjs" | grep -c '"decision":"block"')
+[ "$blk" = "1" ] && ok "상태변경 뒤 무검증 → 차단" "block" || bad "순서검사 미작동" "미차단"
+
+echo "── N24 squash 우회 차단 ──"
+B=$(git rev-parse --abbrev-ref HEAD)
+git checkout -q -b regzz-sq 2>/dev/null
+echo "// reg" >> bridge/hooks/frozen-guard.mjs
+git add bridge/hooks/frozen-guard.mjs
+PROTECTED_PATHS_OFF=1 git commit -q -m "reg protected"
+git checkout -q "$B"
+git merge --squash --ff regzz-sq >/dev/null 2>&1
+git commit -q -m "reg squash" >/tmp/reg_sq 2>&1; sqrc=$?
+git reset -q --hard "$B" 2>/dev/null; git checkout -q -- bridge/hooks/frozen-guard.mjs 2>/dev/null
+git branch -D regzz-sq >/dev/null 2>&1
+[ "$sqrc" != "0" ] && ok "squash 로 보호경로 커밋 차단" "exit≠0" || bad "squash 우회 재발" "커밋됨"
+
+echo "── N1 pm-write-guard ──"
+blk=$(printf '{"tool_name":"Write","cwd":"C:/Users/허동호/AA","tool_input":{"file_path":"C:/Users/허동호/AA/zznew.mjs","content":"x"}}' | node "$HOOK/pm-write-guard.mjs" | grep -c 'deny\|block')
+[ "$blk" -ge 1 ] && ok "PM 새 소스 쓰기 차단" "deny" || bad "pm-write-guard 무력" "통과"
+
+echo "── N26 done-gate 문자열 오분류 (미해결 추적) ──"
+S="$SID-n26"
+printf '{"session_id":"%s","cwd":"C:/Users/허동호/AA","tool_name":"Bash","tool_input":{"command":"node bridge/incidents/cli.mjs add --evidence \\"git merge 재현\\""},"tool_response":{"is_error":false}}' "$S" | node "$HOOK/post-tool-ledger.mjs" >/dev/null
+blk=$(printf '{"session_id":"%s","cwd":"C:/Users/허동호/AA"}' "$S" | node "$HOOK/done-gate.mjs" | grep -c '"decision":"block"')
+[ "$blk" = "0" ] && ok "인용된 git merge 를 상태변경으로 안 셈" "정상" || xf "N26 인용 명령 오분류 재현됨" "미해결"
+
+echo
+echo "════ 회귀 PASS $P / FAIL $F / 미해결추적 $XFAIL ════"
+exit $F
