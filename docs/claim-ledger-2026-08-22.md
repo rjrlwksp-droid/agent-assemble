@@ -42,3 +42,6 @@
 - **secret 게이트 non-bypassable**(SECRET_SCAN_OFF 제거).
 - **5/14**: ROOT 정준(결정적), clone 3/14(git상태 게이트) — "과소평가" 철회.
 - 위 표의 개별 수치는 이 갱신·§12·현재 bench 출력으로 대체된다(SUPERSEDED).
+
+## R4 현행 (current HEAD, 커밋 207)
+원 동결(03d652d/130)과 3차 갱신(1c1152b)은 과거 시점이다. **번들 base = current HEAD**. E1 verifier 는 fail-closed(빈corpus reject·ignored 오염 감지·secret allowlist)로 갱신됐고, regression 11/0, e1-report.base_sha 는 번들 HEAD 와 일치한다. 위 표의 개별 수치는 §12·현재 bench 출력으로 대체(SUPERSEDED).

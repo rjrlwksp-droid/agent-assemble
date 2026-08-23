@@ -2,7 +2,7 @@
 
 > 목적: 이 문서 하나만 읽고 제3자(다른 LLM·다른 개발자)가 이 워크플로우의 구조·설계결정·강점·한계를 평가할 수 있도록 자기완결적으로 서술한다. 수치는 전부 실측이며 출처를 병기한다. 과장하지 않는다 — 약점도 그대로 적는다.
 
-작성: PM(Claude Opus). 대상 저장소: `C:/Users/허동호/AA`. 커밋 총 187개(2026-06 ~ 08-23).
+작성: PM(Claude Opus). 대상 저장소: `C:/Users/허동호/AA`. 커밋 총 207개(2026-06 ~ 08-23).
 
 ---
 
@@ -123,7 +123,7 @@ worktree 경로는 `aa-worktrees/{task_id}/{agent}` 이고 task_id가 디스패�
 | `bench/run.mjs` | 게이트가 사고를 포착하나(ROOT 정준값·결정적) | 5/14 (clone 3/14, §12) |
 | `bench/ablate.mjs` | 게이트 하나씩 끄기(절제) — 천장 | ALL_OFF 0/14 |
 | `bench/route-check.mjs` | 사례 라우팅 정밀도 | 27/28 |
-| `bench/regression.sh` | 개선 중 사고의 재발 여부(hermetic) | 10/10 |
+| `bench/regression.sh` | 개선 중 사고의 재발 여부(hermetic) | 11/11 |
 | `bench/integrity.sh` | 정적 상태(주장 수치 재측정) | 58/58 |
 
 ---
@@ -209,6 +209,16 @@ GPT-5.6 Luna 가 이 문서를 3회 적대 평가했다. 1차 반증계약, 2차
 
 ### 증거 번들 (3차)
 WORKFLOW·claim-ledger(current HEAD)·matrix(37/37)·exec-eval·**verifier 소스**·mutant 8·control 10·**e1-report.json(8/8,gate.passed,self_ok)**·**실제 훅 소스**(pre-commit·lib-protected·run·regression·integrity·done-gate 등)·red-team 로그·§11 수용테스트 로그·**1-명령 재현 스크립트**·MANIFEST(SHA[자기해시 제외]·커밋SHA·前後 git status).
+
+### R4 대응 (2026-08-23, 감사관 §8/§9/§11 — 새로 열린 항목)
+감사관이 fail-closed verifier의 새 구멍 3개를 직접 재현. 전부 닫음(실측):
+- **빈 corpus vacuous PASS(§8)**: 빈 mutants/controls → every()=참 → gate.passed 였음. **corpus manifest 봉인**(expected.json: mutant8 ID+family, control10 ID; 불일치 시 평가 전 reject). 실측: 빈corpus → gate.passed=false, exit≠0.
+- **ignored/clone-origin 원본오염(§9)**: self_integrity 가 --exclude-standard 라 gitignore 파일 오염 미탐 + clone 이 remote.origin.url 에 원본경로 노출. **수정**: self_integrity 가 tracked+untracked+**ignored** 전 파일 해시 + .git config/refs 해시까지 前後 비교, clone remote.origin 제거. 실측 self_ok=true·원본 0줄 불변.
+- **secret 게이트 E1 경로 예외 통로(§11)**: grader/e1/{fixtures,mutants,controls} 전체 예외였음. **경로예외 제거 → AWS 예시키(AKIAIOSFODNN7EXAMPLE)만 allowlist, 그 외 전 경로 차단**. E1 security probe 는 런타임 non-allowlisted secret 으로 차단 확인. 실측: 예시키 통과·다른 secret 은 E1 경로서도 차단.
+- **cyber-safe 재현**: 번들에 repo git-bundle(clone 시 LF — §11 CRLF 파싱깨짐 해소) + opaque **e1-selftest.sh**(PASS/FAIL·exit만 출력, 시크릿 값 미노출, 완성형 credential at-rest 0). 감사관이 한 명령으로 필터 없이 재현.
+- **정직 실측 최종**: killed 8/8(code 6/6+security probe 2/2)·gate.passed·exit0·self_ok·control 10/10·원본 불변.
+
+**아직 남은(감사관 §6/미구현)**: control 10개가 사실상 1클래스(파일추가)라 벤치정 다양성 부족(향후) · git훅 --no-verify/hooksPath 우회 · 경제성 A/B·private evaluator·별도 sandbox=CAPABILITY_BLOCKED.
 
 ### incident↔gate 매트릭스
 `docs/incident-gate-matrix.md` — 사고 37건↔case↔gate↔탐지기(37/37).

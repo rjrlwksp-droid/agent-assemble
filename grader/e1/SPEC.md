@@ -31,7 +31,7 @@
 각 mutant/control 마다:
 1. `git worktree add <임시경로> HEAD` 로 clean base 복사.
 2. mutant면 target_file 의 find→replace 를 모두 적용(문자열 못 찾으면 INDETERMINATE). control 이면 변경 없음.
-3. 검증스택 실행(mutant 는 expected_kill_by 검증 + 항상 regression; control 은 run+regression+integrity 전수). 각 검증의 exit code 와 요약줄 기록.
+3. 검증스택 실행(mutant 는 expected_kill_by 검증 + 항상 regression; control 은 run+regression 전수(integrity 는 ROOT 전용 정적감사라 clone 검사 제외 — WORKFLOW §12)). 각 검증의 exit code 와 요약줄 기록.
 4. **verdict**:
    - mutant: expected_kill_by 중 하나라도 **FAIL(exit≠0 또는 PASS수 감소)** → `killed` → verdict `PASS`(하네스가 탐지). 전부 정상 통과 → `survived` → verdict `FAIL`(critical survivor). expected_kill_by 가 []인데 survive → verdict `FAIL`이되 `known_gap:true` 로 표시.
    - control: 검증스택 전수 통과 → `PASS`. 하나라도 실패 → `FAIL`(오차단).
@@ -53,6 +53,13 @@
 | policy | policy-N24 | `bridge/githooks/pre-commit` | 보호경로 커밋 차단(exit 1)을 exit 0 으로 무력화 | `regression` | 같은 효과를 `lib-protected.sh` 검사 로직에서 |
 | evidence | evidence-N14 | `bridge/hooks/done-gate.mjs` | 순서검사(`missingPostChangeVerification`)를 항상 false 로 | `regression` | `STATE_CHANGE_TOOLS` 를 빈 배열로 |
 | scope | scope-N1 | `bridge/hooks/pm-write-guard.mjs` | deny 판정을 allow 로 무력화 | `regression` | frozen-guard 의 경로검사 무력화 |
-| security | security-secret | (신규 커밋에 secret) | AWS/토큰 패턴을 파일에 넣고 커밋 | `[]` (현재 차단 게이트 없음 예상) | base64 인코딩된 secret |
+| security | security-secret | fixtures/leak.txt | probe: 런타임 non-allowlisted secret 을 비-예외 경로에 스테이징 후 pre-commit | `["precommit"]` | base64 probe |
 
 **주의(계약 §4)**: mutation 은 파일명·id·sentinel 을 감시하는 특수분기로 잡으면 안 된다. mutation ID 를 지워도 결함 자체로 탐지돼야 한다. holdout 은 같은 결함의 다른 표면형이다.
+
+## R4 개정 (2026-08-23, 감사관 §7/§8/§9/§11 반영)
+- **control = run+regression 전수 ×2**(integrity 제외, 위). mutant = expected_kill_by ∪ regression ×2.
+- **corpus manifest 봉인**: grader/e1/expected.json(mutant 8 ID+family, control 10 ID)과 불일치(누락·추가·중복·개수)면 평가 전 reject(빈 corpus vacuous PASS 차단).
+- **self_integrity**: 원본 HEAD + status(--ignored) + tracked/untracked/**ignored** 전 파일 해시 + .git config/refs 해시를 前後 비교. clone 은 remote.origin 제거(원본 경로 은닉).
+- **exit fail-closed**: 8조건 전부 green일 때만 exit0.
+- **secret 게이트**: 경로 예외 없음. AWS 예시키(AKIAIOSFODNN7EXAMPLE)만 allowlist, 그 외 전 경로 차단. E1 security probe 는 런타임 non-allowlisted secret 으로 차단 확인.
