@@ -36,7 +36,9 @@
 | N32 | 강제층 | X | pre-commit | bridge/githooks/pre-commit |
 | N33 | 판단층 | X | 평가 스위트 격리 | 없음 |
 | N34 | 강제층 | X | done-gate | bridge/hooks/done-gate.mjs |
-| N35 | 판단층 | X | aa_delegate escaped 감지 | 없음 |
+| N35 | 판단층 | X | aa_delegate escaped(telemetry, 차단아님) | 없음 |
+| N36 | 판단층 | X | 벤치 전 커밋 절차 + regression reset--hard 임시 clone 격리 | bench/regression.sh |
+| N37 | 강제층 | X | regression done-gate 케이스 hermetic(임시 dirty/non-git cwd) | bench/regression.sh |
 
 ## 요약
 
