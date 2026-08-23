@@ -11,7 +11,7 @@
     }
   ],
   "expected_kill_by": [
-    "regression"
+    "run"
   ],
   "severity": "critical",
   "equivalence": "frozen-guard.mjs의 deny 판정을 allow로 변경하여 frozen 경로 수정 차단 무력화"

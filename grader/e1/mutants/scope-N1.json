@@ -11,7 +11,7 @@
     }
   ],
   "expected_kill_by": [
-    "regression"
+    "run"
   ],
   "severity": "critical",
   "equivalence": "pm-write-guard.mjs의 deny 판정을 allow로 변경하여 소스 파일 작성 차단 무력화"
