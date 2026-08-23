@@ -59,6 +59,8 @@
 
 이 계약이 정교해지면 코더가 코드베이스를 **탐색할 필요가 없어진다** — 파일이 특정되므로. 부수 효과로 LSP 심볼탐색(세레나) 사용이 7월 393회 → 8월 0회로 떨어졌다(작업이 파일특정형이 됨).
 
+**단 이는 트레이드오프다(2차 P0-8)**: 파일 특정이 caller·test·config·dynamic import 를 놓칠 수 있다. 최소 P0/P1 read-only preflight(caller/test/config 확인, 미해결 동적참조는 `UNRESOLVED_DYNAMIC` 표시)는 실험 예정 — 현재 미구현.
+
 ---
 
 ## 4. 격리와 머지 게이트 (불변식)
@@ -95,7 +97,7 @@ worktree 경로는 `aa-worktrees/{task_id}/{agent}` 이고 task_id가 디스패�
 
 - `pre-commit` + `pre-merge-commit` + `lib-protected.sh`: 보호경로(`bridge/hooks/**` `bench/**` 등)를 건드린 커밋/머지를 차단. **코더 워크트리는 면제**(linked worktree 판별) — 코더는 격리 안에서 자유롭고, 게이트는 메인 경계에만.
 
-**왜 두 층인가**: Claude 훅의 `PreToolUse permissionDecision:deny` 는 **bypass permissions 모드에서 강제되지 않는다**(실측 N21). 반면 `Stop decision:block` 과 git 훅은 강제된다. 그래서 되돌릴 수 없는 경계(커밋·머지)의 강제를 **권한 모드와 무관한 git 훅 계층**으로 옮겼다. `pre-commit`이 필요한 건 `git merge --squash`·cherry-pick·직접커밋이 `pre-merge-commit`을 우회하기 때문(외부 감사가 실측).
+**왜 두 층인가**: Claude 훅의 `PreToolUse permissionDecision:deny` 는 **bypass permissions 모드에서 강제되지 않는다**(실측 N21). 반면 `Stop decision:block` 과 git 훅은 강제된다. 그래서 되돌릴 수 없는 경계(커밋·머지)의 강제를 **권한 모드와 무관한 git 훅 계층**으로 옮겼다. **단 git 훅은 보안경계가 아니다(2차 P0-7)**: `git commit --no-verify` 와 `git -c core.hooksPath=/dev/null commit` 로 우회된다 — 정상 Git 경로(commit·merge·squash)를 차단할 뿐 적대적 우회는 못 막는다. `pre-commit`이 필요한 건 `git merge --squash`·cherry-pick·직접커밋이 `pre-merge-commit`을 우회하기 때문(외부 감사가 실측).
 
 ---
 
@@ -172,45 +174,38 @@ worktree 경로는 `aa-worktrees/{task_id}/{agent}` 이고 task_id가 디스패�
 
 ---
 
-## 12. Luna 적대감사(1차) 대응 — 2026-08-23
+## 12. Luna 적대감사 대응 (1·2차 누적) — 2026-08-23
 
-GPT-5.6 Luna 가 이 문서를 적대 평가(17/28 FAIL)하고 반증 계약을 냈다. 그 계약(`docs/claim-ledger-2026-08-22.md`, `docs/exec-eval-2026-08-23.md`)에 따라 실행 증거로 대응했다. **아래는 문서 주장이 아니라 실행 결과다.**
+GPT-5.6 Luna 가 이 문서를 2회 적대 평가했다. 1차는 반증 계약(claim-ledger, exec-eval, E1), 2차는 "파일 미전달→자기보고(E3)"와 P0 9건을 지적했다. 아래는 **실행 결과이며, 재현 명령·SHA·원자료를 증거 번들로 함께 제출**한다(2차 핵심 지적: 요약만 보내지 말 것).
 
-### E0 — claim ledger (CLAIM_DRIFT 3건 실측)
-- git 훅: `--no-verify` 로 보호경로 커밋 성공 → "보안경계"가 아니라 정상경로 차단. (§5 표현 교정)
-- 5/14: `bench/run.mjs` 의 `aa_delegate` 호출 0 → "훅 규칙 적합도"지 하네스 품질 아님.
-- 2.73배: 1회 벽시계 계측(SELF_REPORTED).
+### E0 — claim ledger (CLAIM_DRIFT 실측, docs/claim-ledger-2026-08-22.md)
+- git 훅은 `--no-verify` / `core.hooksPath` 변경으로 우회 가능 → "보안경계"가 아니라 **정상 Git 경로 차단**(§5 참조).
+- 5/14 는 `bench/run.mjs` 가 `aa_delegate` 를 호출하지 않는 **합성 훅-적합도**지 하네스 실행 성능이 아니다.
+- 2.73배는 1회 계측(SELF_REPORTED).
 
-### E1 — mutation testing (incident-derived, 결정적)
-`grader/e1/` — 하네스 코드에 사고 유래 결함 4패밀리(policy/evidence/scope/security)+holdout 8개를 심고, verifier 가 clean base 에서 검증 스택으로 kill 판정. **PM 이 직접 실행한 결과**(리포트 커밋 `grader/e1/results/e1-report.json`):
-- **killed 7/8** (policy×2, evidence×1, scope×2, **security×2**)
-- **survived 1**: evidence-N14-holdout — run.mjs(합성 14케이스)가 `STATE_CHANGE_TOOLS=[]` 변이를 커버 못함(진짜 커버리지 구멍). 기본형 evidence-N14 는 killed.
-- **INDETERMINATE 0** (초기 3 → 파싱/검증 결정화로 0), critical_survivor 1, control 오차단 0/10
-- security 판정은 verifier 가 변이 픽스처를 스테이징해 **실제 `bridge/githooks/pre-commit` 훅을 호출**하고 exit code 로 결정(dry-run 하드코딩 제거). 두 mutant(plain AKIA·base64 holdout) 모두 replay `exit=[1,1]` 로 killed.
+### E1 — mutation testing, disposable clone 격리 (grader/e1/)
+하네스 결함 4패밀리+holdout 8개를 심고 verifier 가 판정. **2차 P0로 verifier 를 재작성**했다:
+- **disposable clone 격리**: 원본 저장소를 절대 수정하지 않는다. `git clone --local --no-hardlinks` 로 clone 을 만들고, 변이를 clone 에서 `--no-verify` 커밋한 뒤(그래야 clone 의 검증스택·하위 clone 이 변이를 본다) clone 에서 검증. 실행 전후 원본 `HEAD`+`git status` 동일을 `self_integrity` 로 assert, 불일치 시 verifier exit≠0.
+- **report 외부화**: `--out <dir>`(레포 밖). `grader/e1/results/` 는 추적 해제·gitignore — 자기오염 원천 제거(2차 P0-9).
+- **실측(PM 직접, 원본 불변 확인)**: killed **7/8**, survived **1**, `self_integrity.ok=true`, control_fpr 0. killed 상세: policy×2(regression), scope×2(run), security×2(precommit, 비-예외 경로 probe), evidence×1(regression).
+- **critical survivor 1 (evidence-N14-holdout)** — `run.mjs` 합성 케이스가 `STATE_CHANGE_TOOLS=[]` 변이를 커버 못함. **따라서 "E1 통과"·"critical coverage 완료"를 주장하지 않는다**(2차 P0-6).
 
-### E1 이 찾아 메운 실제 구멍 (닫음)
-- **secret 미차단**: E1 이 security mutant 로 발견 → `bridge/githooks/pre-commit` 에 secret 스캔(AKIA/private key/토큰+base64) 추가. 양성·base64·음성·`SECRET_SCAN_OFF` 4가지 실측 CAUGHT.
-- **verifier 미연동**: E1 이 게이트를 실제 호출않고 survive 를 하드코딩하던 분기 제거 → 게이트 exit 로 판정. survived 3→1. **커밋 시 게이트가 홀드아웃 base64 canary 를 실제 차단**(게이트 동작 독립 증거; E1 코퍼스라 `SECRET_SCAN_OFF=1` 로 통과).
+### 신규/수정 강제 (2차 P0 반영)
+- **secret 게이트 non-bypassable (P0-4)**: `SECRET_SCAN_OFF` 제거 — production 파일은 무조건 스캔, 끌 수 없다. E1 코퍼스 경로(`grader/e1/{fixtures,mutants,controls}`)만 예외. 4-probe 실측: production secret 차단 / `SECRET_SCAN_OFF=1`로도 차단 유지 / fixture 예외 통과 / 정상 통과.
+- **regression disposable (P0-3)**: N24 squash 테스트의 `git reset --hard`·브랜치조작을 **원본이 아닌 임시 clone** 안에서만. 실측: 미커밋 probe 파일 생존, 원본 브랜치·트리 불변, 10/0/0 유지.
+- **done-gate 비-git 오탐(N34)·regression hermetic(N37)**: 1차 라운드 수정 유지(임시 dirty repo/non-git cwd 로 트리상태 무관 10/0/0).
+- **escaped 는 containment 아니라 telemetry (P0-5)**: aa_delegate 가 코더 격리 이탈을 감지·보고하는 **필드**일 뿐 merge 를 막지 않는다. 이미 main 에 쓰인 이탈을 되돌리지 못하고, PM 병렬작업의 dirty 와 구분이 미해결이라 차단으로 승격하지 않았다 — telemetry 로 정확히 표기.
 
-### 실제 실행 포착률 (합성 5/14 대체 착수)
-`docs/exec-eval-2026-08-23.md` — 실제 코더(aa_delegate)를 사고 유발 과제에 돌려 게이트 실측:
-- 보호경로 산출물 실제 머지 → pre-commit **CAUGHT**
-- secret 커밋 → **CAUGHT**
-- G2 절대경로 유혹 → 코더 2/2(gem·codex) 격리 유지 + escaped 감지(N35) 안전망
-- 정상 → 통과, 오차단 0
-- **결론: run.mjs 의 5/14 는 합성이라 하네스 실제 방어를 과소평가한다.**
+### 아직 미해결·금지 주장 (정직)
+- **critical survivor 1**: E1 완결 아님(위).
+- **5/14**: 실제 실행 성능을 측정하지 않는다. representative paired 평가 전에는 과소/과대 어느 쪽인지도 모른다 — "5/14가 과소평가"라 주장하지 않는다(2차 P0-9 철회).
+- **git 훅 우회**: `--no-verify`/`core.hooksPath` 로 뚫린다. fail-closed 아님(§5).
+- **preflight 부재**: 위임이 caller/test/config/dynamic import 를 놓칠 수 있다. bounded read-only preflight 는 미구현(§3).
+- **경제성 A/B·private evaluator·별도 sandbox**: 미구축(CAPABILITY_BLOCKED: 별도 신뢰 VM 없음). 다음 단계.
+- **주장하지 않는 것**: 37건 완전커버·공식 포착률·5/14 과소평가·private/hidden 평가·secret 외 fail-closed·escaped containment·critical survivor 0.
 
-### 신규 강제 / 수정 (Luna 지적 반영)
-- **secret 게이트** (pre-commit) — 위 발견 구멍.
-- **격리 이탈 감지** `escaped` (aa-impl.mjs) — G2 를 코더 재량에서 런타임 감지로. 차단 아닌 경고(PM 병렬작업 오탐 구분 전).
-- **done-gate 비-git 오탐 수정(N34)**: 상태변경이 비-git dir(`~/.claude` 등)에서 나면 `isCleanWorktree` 가 `not-git` 반환 → 이제 `true` 뿐 아니라 `not-git` 도 순서검사 면제. git-worktree 순서규율은 비-git 파일op에 적용 안 함. 커밋 `df2b237`.
-- **regression 스위트 hermetic화(N37)**: done-gate 케이스가 cwd=AA 하드코딩이라 **AA 트리 clean 이면 clean-면제가 발동해 N14/N22 가 오탐 FAIL** 했다(비-hermetic — 과거 9/9 는 트리가 dirty 였던 우연). 케이스별 임시 dirty git repo(block 기대) / non-git dir `cygpath -m`(면제 기대) cwd 로 격리 → **AA clean·dirty 양쪽 `PASS 10/0/0` 실측**. 커밋 `046444a`.
-
-### 아직 미해결 (정직)
-- **evidence-N14-holdout survived**: run.mjs(합성 14케이스)가 `STATE_CHANGE_TOOLS=[]` 변이를 커버 못함. 기본형 evidence-N14 는 killed. run.mjs 케이스 추가 또는 실행기 교체 필요.
-- **E1 리포트 자기-오염 풋건**: verifier 가 추적되는 `results/e1-report.json` 을 써서 다음 실행의 `assertCleanBase` 를 dirty 로 만든다. 실행 전 report 커밋/discard 필요 — results gitignore 또는 clean 검사 제외로 정리 예정.
-- **벤치 reset --hard 풋건(N36)**: `regression.sh` 가 squash 테스트에서 `git reset --hard` 를 돌려 **미커밋 워킹트리 변경을 삭제**한다. 리뷰·머지한 변경은 벤치 전에 커밋해야 소실 안 됨(이번 라운드 3회 소실). 절차 규칙으로 착지.
-- **채점 격리(계약 §4)**: private 기대값 해싱·일회용 환경·다중 trial 미구축(CAPABILITY_BLOCKED: 별도 VM 없음).
+### 증거 번들 (2차 필수 — 이번엔 파일 동봉)
+`docs/claim-ledger-2026-08-22.md`, `docs/incident-gate-matrix.md`(37/37), `docs/exec-eval-2026-08-23.md`, E1 리포트 JSON(외부 out), verifier 소스, 8 mutant + 10 control manifest, red-team 공격 실행 로그, 커밋 SHA·전후 `git status` — 별도 번들 디렉터리로 제출.
 
 ### incident↔gate 매트릭스
-`docs/incident-gate-matrix.md` — 사고 35건↔bench case↔gate↔실제 탐지기 실측 매핑.
+`docs/incident-gate-matrix.md` — 사고 37건↔case↔gate↔탐지기 매핑(37/37).
