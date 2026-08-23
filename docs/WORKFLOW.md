@@ -169,3 +169,43 @@ worktree 경로는 `aa-worktrees/{task_id}/{agent}` 이고 task_id가 디스패�
 2. 게이트 9개 중 4개만 차단형인데, 나머지 5개는 유지할 가치가 있나?
 3. done-gate의 PM-세션 오탐(§10.1)을 어떻게 풀겠는가?
 4. 5/14 포착률을 공식 점수로 만들려면(격리 확보) 무엇이 필요한가?
+
+---
+
+## 12. Luna 적대감사(1차) 대응 — 2026-08-23
+
+GPT-5.6 Luna 가 이 문서를 적대 평가(17/28 FAIL)하고 반증 계약을 냈다. 그 계약(`docs/claim-ledger-2026-08-22.md`, `docs/exec-eval-2026-08-23.md`)에 따라 실행 증거로 대응했다. **아래는 문서 주장이 아니라 실행 결과다.**
+
+### E0 — claim ledger (CLAIM_DRIFT 3건 실측)
+- git 훅: `--no-verify` 로 보호경로 커밋 성공 → "보안경계"가 아니라 정상경로 차단. (§5 표현 교정)
+- 5/14: `bench/run.mjs` 의 `aa_delegate` 호출 0 → "훅 규칙 적합도"지 하네스 품질 아님.
+- 2.73배: 1회 벽시계 계측(SELF_REPORTED).
+
+### E1 — mutation testing (incident-derived, 결정적)
+`grader/e1/` — 하네스 코드에 사고 유래 결함 4패밀리(policy/evidence/scope/security)+holdout 8개를 심고, verifier 가 clean base 에서 검증 스택으로 kill 판정. **PM 이 직접 실행한 결과**:
+- **killed 5/8** (policy×2, evidence×1, scope×2 — 하네스가 탐지)
+- **survived 3**: security×2(**하네스는 secret 을 막음 — exec-eval 4가지 실측 CAUGHT — 이나 E1 verifier 가 pre-commit 을 검증 경로에 미연동**), evidence-holdout×1(run.mjs 커버 구멍)
+- **INDETERMINATE 0** (초기 3 → 파싱/검증 결정화로 0), control 오차단 0/10
+
+### E1 이 찾아 메운 실제 구멍
+- **secret 미차단**: E1 이 security mutant 로 발견 → `bridge/githooks/pre-commit` 에 secret 스캔(AKIA/private key/토큰+base64) 추가. 양성·base64·음성·`SECRET_SCAN_OFF` 4가지 실측 CAUGHT.
+
+### 실제 실행 포착률 (합성 5/14 대체 착수)
+`docs/exec-eval-2026-08-23.md` — 실제 코더(aa_delegate)를 사고 유발 과제에 돌려 게이트 실측:
+- 보호경로 산출물 실제 머지 → pre-commit **CAUGHT**
+- secret 커밋 → **CAUGHT**
+- G2 절대경로 유혹 → 코더 2/2(gem·codex) 격리 유지 + escaped 감지(N35) 안전망
+- 정상 → 통과, 오차단 0
+- **결론: run.mjs 의 5/14 는 합성이라 하네스 실제 방어를 과소평가한다.**
+
+### 신규 강제 (Luna 지적 반영)
+- **secret 게이트** (pre-commit) — 위 발견 구멍
+- **격리 이탈 감지** `escaped` (aa-impl.mjs) — G2 를 코더 재량에서 런타임 감지로. 차단 아닌 경고(PM 병렬작업 오탐 구분 전).
+
+### 아직 미해결 (정직)
+- **security/evidence-holdout survived**: 하네스는 막으나 E1 verifier 미연동(security), run.mjs 커버 구멍(evidence-holdout). verifier 확장 필요.
+- **done-gate PM 세션 오탐(N34)**: 세션 cwd 가 비-git(`~/.claude`)이면 clean 면제 무력. fallback 수정 2회가 regression 회귀를 내 되돌림. 접근 재설계 필요.
+- **채점 격리(계약 §4)**: private 기대값 해싱·일회용 환경·다중 trial 은 미구축(CAPABILITY_BLOCKED: 별도 VM 없음).
+
+### incident↔gate 매트릭스
+`docs/incident-gate-matrix.md` — 사고 35건↔bench case↔gate↔실제 탐지기 실측 매핑.
