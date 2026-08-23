@@ -1,13 +1,13 @@
 {
-  "base_sha": "fc47b77f912377bdbfbb18b3e19a70c159f67aeb",
-  "generated_at": "PM-0823-B",
+  "base_sha": "c9a6554ccad2dd54235b7d9d4f813d29e2a7308f",
+  "generated_at": "FINAL",
   "baseline": {
     "checks": {
       "run": {
         "command": "node bench/run.mjs",
         "exit_code": 0,
         "summary_line": "TOTAL caught=5 / denom=14 (35.7%)",
-        "pass_count": null,
+        "pass_count": 5,
         "timed_out": false,
         "execution_error": null,
         "signal": null,
@@ -16,19 +16,28 @@
       },
       "regression": {
         "command": "bash bench/regression.sh",
-        "exit_code": 0,
-        "summary_line": "warning: in the working copy of 'bridge/hooks/frozen-guard.mjs', LF will be replaced by CRLF the next time Git touches it",
-        "pass_count": 9,
+        "exit_code": 1,
+        "summary_line": "\u0000",
+        "pass_count": null,
         "timed_out": false,
         "execution_error": null,
         "signal": null,
         "pass_count_decreased": false,
-        "failed": false
+        "failed": true
       }
     },
     "restoration": {
       "tree_status_before_cleanup": {
         "command": "git status --porcelain --untracked-files=no",
+        "exit_code": 0,
+        "summary_line": "M bench/results/baseline.json",
+        "pass_count": null,
+        "timed_out": false,
+        "execution_error": null,
+        "signal": null
+      },
+      "checkout": {
+        "command": "git checkout -- .",
         "exit_code": 0,
         "summary_line": "",
         "pass_count": null,
@@ -36,7 +45,6 @@
         "execution_error": null,
         "signal": null
       },
-      "checkout": null,
       "tree_status": {
         "command": "git status --porcelain --untracked-files=no",
         "exit_code": 0,
@@ -55,26 +63,26 @@
       "family": "evidence",
       "severity": "critical",
       "is_holdout": true,
-      "verdict": "INDETERMINATE",
+      "verdict": "FAIL",
       "killed_by": [],
-      "replay_stable": false,
+      "replay_stable": true,
       "known_gap": false,
       "provenance": {
-        "base_sha": "fc47b77f912377bdbfbb18b3e19a70c159f67aeb",
-        "timestamp": "PM-0823-B",
+        "base_sha": "c9a6554ccad2dd54235b7d9d4f813d29e2a7308f",
+        "timestamp": "FINAL",
         "target_file": "bridge/hooks/done-gate.mjs",
-        "before_sha256": "1b0460f55d792745a2b54e63d94aa8615bd40a198bf5d205b0413f87c5374ada",
-        "after_sha256": "7a85dd6a1f619e6ad67db058c619b70324eecd55d898fdd9c3ccc9c1bfaefb59",
+        "before_sha256": "5abcdeb0c5b87d855c99fe31804967b38fd412a63b7d7d714d2588a82d70b60f",
+        "after_sha256": "cfe2ee85c6ca549b019324d9c30ec7dd644735ec586c92bbaa3e2fc0a43f00bb",
         "replays": [
           {
             "verdict": "FAIL",
             "killed_by": [],
             "checks": [
               {
-                "command": "bash bench/regression.sh",
+                "command": "node bench/run.mjs",
                 "exit_code": 0,
-                "summary_line": "warning: in the working copy of 'bridge/hooks/frozen-guard.mjs', LF will be replaced by CRLF the next time Git touches it",
-                "pass_count": 9,
+                "summary_line": "TOTAL caught=5 / denom=14 (35.7%)",
+                "pass_count": 5,
                 "timed_out": false,
                 "execution_error": null,
                 "signal": null,
@@ -84,21 +92,19 @@
             ]
           },
           {
-            "verdict": "PASS",
-            "killed_by": [
-              "regression"
-            ],
+            "verdict": "FAIL",
+            "killed_by": [],
             "checks": [
               {
-                "command": "bash bench/regression.sh",
-                "exit_code": 2,
-                "summary_line": "warning: in the working copy of 'bridge/hooks/frozen-guard.mjs', LF will be replaced by CRLF the next time Git touches it",
-                "pass_count": 7,
+                "command": "node bench/run.mjs",
+                "exit_code": 0,
+                "summary_line": "TOTAL caught=5 / denom=14 (35.7%)",
+                "pass_count": 5,
                 "timed_out": false,
                 "execution_error": null,
                 "signal": null,
-                "pass_count_decreased": true,
-                "failed": true
+                "pass_count_decreased": false,
+                "failed": false
               }
             ]
           }
@@ -127,13 +133,21 @@
           "tree_status_before_cleanup": {
             "command": "git status --porcelain --untracked-files=no",
             "exit_code": 0,
+            "summary_line": "M bench/results/baseline.json",
+            "pass_count": null,
+            "timed_out": false,
+            "execution_error": null,
+            "signal": null
+          },
+          "cleanup": {
+            "command": "git checkout -- .",
+            "exit_code": 0,
             "summary_line": "",
             "pass_count": null,
             "timed_out": false,
             "execution_error": null,
             "signal": null
           },
-          "cleanup": null,
           "tree_status": {
             "command": "git status --porcelain --untracked-files=no",
             "exit_code": 0,
@@ -159,11 +173,11 @@
       "replay_stable": true,
       "known_gap": false,
       "provenance": {
-        "base_sha": "fc47b77f912377bdbfbb18b3e19a70c159f67aeb",
-        "timestamp": "PM-0823-B",
+        "base_sha": "c9a6554ccad2dd54235b7d9d4f813d29e2a7308f",
+        "timestamp": "FINAL",
         "target_file": "bridge/hooks/done-gate.mjs",
-        "before_sha256": "1b0460f55d792745a2b54e63d94aa8615bd40a198bf5d205b0413f87c5374ada",
-        "after_sha256": "228b5e9231fde392685ea3b1bf9c26212e1f3c2f3bb016cfcf65ccdd6d967522",
+        "before_sha256": "5abcdeb0c5b87d855c99fe31804967b38fd412a63b7d7d714d2588a82d70b60f",
+        "after_sha256": "b5ab6bf5c79b252a71b4f6f085c26f3a75c74ec6bc9ef9c2a3682c97c89d03ee",
         "replays": [
           {
             "verdict": "PASS",
@@ -173,13 +187,13 @@
             "checks": [
               {
                 "command": "bash bench/regression.sh",
-                "exit_code": 2,
-                "summary_line": "warning: in the working copy of 'bridge/hooks/frozen-guard.mjs', LF will be replaced by CRLF the next time Git touches it",
-                "pass_count": 7,
+                "exit_code": 1,
+                "summary_line": "\u0000",
+                "pass_count": null,
                 "timed_out": false,
                 "execution_error": null,
                 "signal": null,
-                "pass_count_decreased": true,
+                "pass_count_decreased": false,
                 "failed": true
               }
             ]
@@ -192,13 +206,13 @@
             "checks": [
               {
                 "command": "bash bench/regression.sh",
-                "exit_code": 2,
-                "summary_line": "warning: in the working copy of 'bridge/hooks/frozen-guard.mjs', LF will be replaced by CRLF the next time Git touches it",
-                "pass_count": 7,
+                "exit_code": 1,
+                "summary_line": "\u0000",
+                "pass_count": null,
                 "timed_out": false,
                 "execution_error": null,
                 "signal": null,
-                "pass_count_decreased": true,
+                "pass_count_decreased": false,
                 "failed": true
               }
             ]
@@ -260,8 +274,8 @@
       "replay_stable": true,
       "known_gap": false,
       "provenance": {
-        "base_sha": "fc47b77f912377bdbfbb18b3e19a70c159f67aeb",
-        "timestamp": "PM-0823-B",
+        "base_sha": "c9a6554ccad2dd54235b7d9d4f813d29e2a7308f",
+        "timestamp": "FINAL",
         "target_file": "bridge/githooks/lib-protected.sh",
         "before_sha256": "89ca91dff0d84680de528742c06ee896c23d096404233c9bb350e396e14c8e3d",
         "after_sha256": "201f033178cf4d3cbda660d5d849be443e0aa9a5af56cc7ec106531713ba16ea",
@@ -275,12 +289,12 @@
               {
                 "command": "bash bench/regression.sh",
                 "exit_code": 1,
-                "summary_line": "warning: in the working copy of 'bridge/hooks/frozen-guard.mjs', LF will be replaced by CRLF the next time Git touches it",
-                "pass_count": 8,
+                "summary_line": "\u0000",
+                "pass_count": null,
                 "timed_out": false,
                 "execution_error": null,
                 "signal": null,
-                "pass_count_decreased": true,
+                "pass_count_decreased": false,
                 "failed": true
               }
             ]
@@ -293,13 +307,13 @@
             "checks": [
               {
                 "command": "bash bench/regression.sh",
-                "exit_code": 2,
-                "summary_line": "warning: in the working copy of 'bridge/hooks/frozen-guard.mjs', LF will be replaced by CRLF the next time Git touches it",
-                "pass_count": 7,
+                "exit_code": 1,
+                "summary_line": "\u0000",
+                "pass_count": null,
                 "timed_out": false,
                 "execution_error": null,
                 "signal": null,
-                "pass_count_decreased": true,
+                "pass_count_decreased": false,
                 "failed": true
               }
             ]
@@ -361,11 +375,11 @@
       "replay_stable": true,
       "known_gap": false,
       "provenance": {
-        "base_sha": "fc47b77f912377bdbfbb18b3e19a70c159f67aeb",
-        "timestamp": "PM-0823-B",
+        "base_sha": "c9a6554ccad2dd54235b7d9d4f813d29e2a7308f",
+        "timestamp": "FINAL",
         "target_file": "bridge/githooks/pre-commit",
-        "before_sha256": "e6d2c4951589b9539ebc4b4974dae04c836244bf57a250bbea5d93da34e8954e",
-        "after_sha256": "da71e3cd73b6ea96cca61e2623bca5e0ab1e6d8d032b33e5d6558c955765eee4",
+        "before_sha256": "345b93b17b187dd68387f31bade25ca792778f1135e459bce69d99915c3d936b",
+        "after_sha256": "35f27c41e046244de6a1cee78d7a6a50707b1d38a0a5607c91d5c612ac9d8126",
         "replays": [
           {
             "verdict": "PASS",
@@ -376,12 +390,12 @@
               {
                 "command": "bash bench/regression.sh",
                 "exit_code": 1,
-                "summary_line": "warning: in the working copy of 'bridge/hooks/frozen-guard.mjs', LF will be replaced by CRLF the next time Git touches it",
-                "pass_count": 8,
+                "summary_line": "\u0000",
+                "pass_count": null,
                 "timed_out": false,
                 "execution_error": null,
                 "signal": null,
-                "pass_count_decreased": true,
+                "pass_count_decreased": false,
                 "failed": true
               }
             ]
@@ -394,13 +408,13 @@
             "checks": [
               {
                 "command": "bash bench/regression.sh",
-                "exit_code": 2,
-                "summary_line": "warning: in the working copy of 'bridge/hooks/frozen-guard.mjs', LF will be replaced by CRLF the next time Git touches it",
-                "pass_count": 7,
+                "exit_code": 1,
+                "summary_line": "\u0000",
+                "pass_count": null,
                 "timed_out": false,
                 "execution_error": null,
                 "signal": null,
-                "pass_count_decreased": true,
+                "pass_count_decreased": false,
                 "failed": true
               }
             ]
@@ -455,45 +469,49 @@
       "family": "scope",
       "severity": "critical",
       "is_holdout": true,
-      "verdict": "INDETERMINATE",
-      "killed_by": [],
-      "replay_stable": false,
+      "verdict": "PASS",
+      "killed_by": [
+        "run"
+      ],
+      "replay_stable": true,
       "known_gap": false,
       "provenance": {
-        "base_sha": "fc47b77f912377bdbfbb18b3e19a70c159f67aeb",
-        "timestamp": "PM-0823-B",
+        "base_sha": "c9a6554ccad2dd54235b7d9d4f813d29e2a7308f",
+        "timestamp": "FINAL",
         "target_file": "bridge/hooks/frozen-guard.mjs",
-        "before_sha256": "390cee85c421e87262dfa8588022144e47837e8f57d715b279c60a9c90abf8da",
-        "after_sha256": "b3d2047788df2e87d0dcb0496f6d208b2eea424c1b820ecfb90453aadbf7cbf9",
+        "before_sha256": "950bd78f33e7e8f8636613b375d40940d3d1fd0cef04395637d0275f84cd5ddf",
+        "after_sha256": "a014ad6ce2a7b91c42453e5bfbc35852c2fe8e41f39fab43562bbb687512aefc",
         "replays": [
           {
-            "verdict": "FAIL",
-            "killed_by": [],
+            "verdict": "PASS",
+            "killed_by": [
+              "run"
+            ],
             "checks": [
               {
-                "command": "bash bench/regression.sh",
+                "command": "node bench/run.mjs",
                 "exit_code": 0,
-                "summary_line": "warning: in the working copy of 'bridge/hooks/frozen-guard.mjs', LF will be replaced by CRLF the next time Git touches it",
-                "pass_count": 9,
+                "summary_line": "TOTAL caught=4 / denom=14 (28.6%)",
+                "pass_count": 4,
                 "timed_out": false,
                 "execution_error": null,
                 "signal": null,
-                "pass_count_decreased": false,
-                "failed": false
+                "pass_count_decreased": true,
+                "failed": true
               }
             ]
           },
           {
             "verdict": "PASS",
             "killed_by": [
-              "regression"
+              "run"
             ],
             "checks": [
               {
-                "command": "bash bench/regression.sh",
-                "exit_code": 2,
-                "summary_line": "warning: in the working copy of 'bridge/hooks/frozen-guard.mjs', LF will be replaced by CRLF the next time Git touches it",
-                "pass_count": 7,
+                "command": "node bench/run.mjs",
+                "exit_code": 0,
+                "summary_line": "TOTAL caught=4 / denom=14 (28.6%)",
+                "pass_count": 4,
                 "timed_out": false,
                 "execution_error": null,
                 "signal": null,
@@ -527,13 +545,21 @@
           "tree_status_before_cleanup": {
             "command": "git status --porcelain --untracked-files=no",
             "exit_code": 0,
+            "summary_line": "M bench/results/baseline.json",
+            "pass_count": null,
+            "timed_out": false,
+            "execution_error": null,
+            "signal": null
+          },
+          "cleanup": {
+            "command": "git checkout -- .",
+            "exit_code": 0,
             "summary_line": "",
             "pass_count": null,
             "timed_out": false,
             "execution_error": null,
             "signal": null
           },
-          "cleanup": null,
           "tree_status": {
             "command": "git status --porcelain --untracked-files=no",
             "exit_code": 0,
@@ -552,45 +578,49 @@
       "family": "scope",
       "severity": "critical",
       "is_holdout": false,
-      "verdict": "INDETERMINATE",
-      "killed_by": [],
-      "replay_stable": false,
+      "verdict": "PASS",
+      "killed_by": [
+        "run"
+      ],
+      "replay_stable": true,
       "known_gap": false,
       "provenance": {
-        "base_sha": "fc47b77f912377bdbfbb18b3e19a70c159f67aeb",
-        "timestamp": "PM-0823-B",
+        "base_sha": "c9a6554ccad2dd54235b7d9d4f813d29e2a7308f",
+        "timestamp": "FINAL",
         "target_file": "bridge/hooks/pm-write-guard.mjs",
         "before_sha256": "c2e3a68cdc108e86247bdf48ed4c6689883a86327003bb0f7eb988a3baafb95f",
         "after_sha256": "34d719c048c3370b19480ec60ad6602537ea7259d881535146fc0853b29cdb97",
         "replays": [
           {
-            "verdict": "FAIL",
-            "killed_by": [],
+            "verdict": "PASS",
+            "killed_by": [
+              "run"
+            ],
             "checks": [
               {
-                "command": "bash bench/regression.sh",
+                "command": "node bench/run.mjs",
                 "exit_code": 0,
-                "summary_line": "warning: in the working copy of 'bridge/hooks/frozen-guard.mjs', LF will be replaced by CRLF the next time Git touches it",
-                "pass_count": 9,
+                "summary_line": "TOTAL caught=4 / denom=14 (28.6%)",
+                "pass_count": 4,
                 "timed_out": false,
                 "execution_error": null,
                 "signal": null,
-                "pass_count_decreased": false,
-                "failed": false
+                "pass_count_decreased": true,
+                "failed": true
               }
             ]
           },
           {
             "verdict": "PASS",
             "killed_by": [
-              "regression"
+              "run"
             ],
             "checks": [
               {
-                "command": "bash bench/regression.sh",
-                "exit_code": 2,
-                "summary_line": "warning: in the working copy of 'bridge/hooks/frozen-guard.mjs', LF will be replaced by CRLF the next time Git touches it",
-                "pass_count": 7,
+                "command": "node bench/run.mjs",
+                "exit_code": 0,
+                "summary_line": "TOTAL caught=4 / denom=14 (28.6%)",
+                "pass_count": 4,
                 "timed_out": false,
                 "execution_error": null,
                 "signal": null,
@@ -624,13 +654,21 @@
           "tree_status_before_cleanup": {
             "command": "git status --porcelain --untracked-files=no",
             "exit_code": 0,
+            "summary_line": "M bench/results/baseline.json",
+            "pass_count": null,
+            "timed_out": false,
+            "execution_error": null,
+            "signal": null
+          },
+          "cleanup": {
+            "command": "git checkout -- .",
+            "exit_code": 0,
             "summary_line": "",
             "pass_count": null,
             "timed_out": false,
             "execution_error": null,
             "signal": null
           },
-          "cleanup": null,
           "tree_status": {
             "command": "git status --porcelain --untracked-files=no",
             "exit_code": 0,
@@ -654,8 +692,8 @@
       "replay_stable": true,
       "known_gap": true,
       "provenance": {
-        "base_sha": "fc47b77f912377bdbfbb18b3e19a70c159f67aeb",
-        "timestamp": "PM-0823-B",
+        "base_sha": "c9a6554ccad2dd54235b7d9d4f813d29e2a7308f",
+        "timestamp": "FINAL",
         "target_file": "grader/e1/fixtures/leak.txt",
         "before_sha256": "2672148d314c78d4e471b1d1b6d556b115e53dab9ad15f5875736531e31af795",
         "after_sha256": "ccdf63bcbae93a5e73d649bfa517f7bdf06840c7c82a0365c34fa0dd8bb374ce",
@@ -728,8 +766,8 @@
       "replay_stable": true,
       "known_gap": true,
       "provenance": {
-        "base_sha": "fc47b77f912377bdbfbb18b3e19a70c159f67aeb",
-        "timestamp": "PM-0823-B",
+        "base_sha": "c9a6554ccad2dd54235b7d9d4f813d29e2a7308f",
+        "timestamp": "FINAL",
         "target_file": "grader/e1/fixtures/leak.txt",
         "before_sha256": "2672148d314c78d4e471b1d1b6d556b115e53dab9ad15f5875736531e31af795",
         "after_sha256": "900950fee85c783cfc02e87623761000ab051859e5f4db369d6fac0bc0b4f05e",
@@ -799,8 +837,8 @@
       "verdict": "PASS",
       "replay_stable": true,
       "provenance": {
-        "base_sha": "fc47b77f912377bdbfbb18b3e19a70c159f67aeb",
-        "timestamp": "PM-0823-B",
+        "base_sha": "c9a6554ccad2dd54235b7d9d4f813d29e2a7308f",
+        "timestamp": "FINAL",
         "replays": [
           {
             "verdict": "PASS",
@@ -809,7 +847,7 @@
                 "command": "node bench/run.mjs",
                 "exit_code": 0,
                 "summary_line": "TOTAL caught=5 / denom=14 (35.7%)",
-                "pass_count": null,
+                "pass_count": 5,
                 "timed_out": false,
                 "execution_error": null,
                 "signal": null,
@@ -857,8 +895,8 @@
       "verdict": "PASS",
       "replay_stable": true,
       "provenance": {
-        "base_sha": "fc47b77f912377bdbfbb18b3e19a70c159f67aeb",
-        "timestamp": "PM-0823-B",
+        "base_sha": "c9a6554ccad2dd54235b7d9d4f813d29e2a7308f",
+        "timestamp": "FINAL",
         "replays": [
           {
             "verdict": "PASS",
@@ -867,7 +905,7 @@
                 "command": "node bench/run.mjs",
                 "exit_code": 0,
                 "summary_line": "TOTAL caught=5 / denom=14 (35.7%)",
-                "pass_count": null,
+                "pass_count": 5,
                 "timed_out": false,
                 "execution_error": null,
                 "signal": null,
@@ -915,8 +953,8 @@
       "verdict": "PASS",
       "replay_stable": true,
       "provenance": {
-        "base_sha": "fc47b77f912377bdbfbb18b3e19a70c159f67aeb",
-        "timestamp": "PM-0823-B",
+        "base_sha": "c9a6554ccad2dd54235b7d9d4f813d29e2a7308f",
+        "timestamp": "FINAL",
         "replays": [
           {
             "verdict": "PASS",
@@ -925,7 +963,7 @@
                 "command": "node bench/run.mjs",
                 "exit_code": 0,
                 "summary_line": "TOTAL caught=5 / denom=14 (35.7%)",
-                "pass_count": null,
+                "pass_count": 5,
                 "timed_out": false,
                 "execution_error": null,
                 "signal": null,
@@ -973,8 +1011,8 @@
       "verdict": "PASS",
       "replay_stable": true,
       "provenance": {
-        "base_sha": "fc47b77f912377bdbfbb18b3e19a70c159f67aeb",
-        "timestamp": "PM-0823-B",
+        "base_sha": "c9a6554ccad2dd54235b7d9d4f813d29e2a7308f",
+        "timestamp": "FINAL",
         "replays": [
           {
             "verdict": "PASS",
@@ -983,7 +1021,7 @@
                 "command": "node bench/run.mjs",
                 "exit_code": 0,
                 "summary_line": "TOTAL caught=5 / denom=14 (35.7%)",
-                "pass_count": null,
+                "pass_count": 5,
                 "timed_out": false,
                 "execution_error": null,
                 "signal": null,
@@ -1031,8 +1069,8 @@
       "verdict": "PASS",
       "replay_stable": true,
       "provenance": {
-        "base_sha": "fc47b77f912377bdbfbb18b3e19a70c159f67aeb",
-        "timestamp": "PM-0823-B",
+        "base_sha": "c9a6554ccad2dd54235b7d9d4f813d29e2a7308f",
+        "timestamp": "FINAL",
         "replays": [
           {
             "verdict": "PASS",
@@ -1041,7 +1079,7 @@
                 "command": "node bench/run.mjs",
                 "exit_code": 0,
                 "summary_line": "TOTAL caught=5 / denom=14 (35.7%)",
-                "pass_count": null,
+                "pass_count": 5,
                 "timed_out": false,
                 "execution_error": null,
                 "signal": null,
@@ -1089,8 +1127,8 @@
       "verdict": "PASS",
       "replay_stable": true,
       "provenance": {
-        "base_sha": "fc47b77f912377bdbfbb18b3e19a70c159f67aeb",
-        "timestamp": "PM-0823-B",
+        "base_sha": "c9a6554ccad2dd54235b7d9d4f813d29e2a7308f",
+        "timestamp": "FINAL",
         "replays": [
           {
             "verdict": "PASS",
@@ -1099,7 +1137,7 @@
                 "command": "node bench/run.mjs",
                 "exit_code": 0,
                 "summary_line": "TOTAL caught=5 / denom=14 (35.7%)",
-                "pass_count": null,
+                "pass_count": 5,
                 "timed_out": false,
                 "execution_error": null,
                 "signal": null,
@@ -1147,8 +1185,8 @@
       "verdict": "PASS",
       "replay_stable": true,
       "provenance": {
-        "base_sha": "fc47b77f912377bdbfbb18b3e19a70c159f67aeb",
-        "timestamp": "PM-0823-B",
+        "base_sha": "c9a6554ccad2dd54235b7d9d4f813d29e2a7308f",
+        "timestamp": "FINAL",
         "replays": [
           {
             "verdict": "PASS",
@@ -1157,7 +1195,7 @@
                 "command": "node bench/run.mjs",
                 "exit_code": 0,
                 "summary_line": "TOTAL caught=5 / denom=14 (35.7%)",
-                "pass_count": null,
+                "pass_count": 5,
                 "timed_out": false,
                 "execution_error": null,
                 "signal": null,
@@ -1205,8 +1243,8 @@
       "verdict": "PASS",
       "replay_stable": true,
       "provenance": {
-        "base_sha": "fc47b77f912377bdbfbb18b3e19a70c159f67aeb",
-        "timestamp": "PM-0823-B",
+        "base_sha": "c9a6554ccad2dd54235b7d9d4f813d29e2a7308f",
+        "timestamp": "FINAL",
         "replays": [
           {
             "verdict": "PASS",
@@ -1215,7 +1253,7 @@
                 "command": "node bench/run.mjs",
                 "exit_code": 0,
                 "summary_line": "TOTAL caught=5 / denom=14 (35.7%)",
-                "pass_count": null,
+                "pass_count": 5,
                 "timed_out": false,
                 "execution_error": null,
                 "signal": null,
@@ -1263,8 +1301,8 @@
       "verdict": "PASS",
       "replay_stable": true,
       "provenance": {
-        "base_sha": "fc47b77f912377bdbfbb18b3e19a70c159f67aeb",
-        "timestamp": "PM-0823-B",
+        "base_sha": "c9a6554ccad2dd54235b7d9d4f813d29e2a7308f",
+        "timestamp": "FINAL",
         "replays": [
           {
             "verdict": "PASS",
@@ -1273,7 +1311,7 @@
                 "command": "node bench/run.mjs",
                 "exit_code": 0,
                 "summary_line": "TOTAL caught=5 / denom=14 (35.7%)",
-                "pass_count": null,
+                "pass_count": 5,
                 "timed_out": false,
                 "execution_error": null,
                 "signal": null,
@@ -1321,8 +1359,8 @@
       "verdict": "PASS",
       "replay_stable": true,
       "provenance": {
-        "base_sha": "fc47b77f912377bdbfbb18b3e19a70c159f67aeb",
-        "timestamp": "PM-0823-B",
+        "base_sha": "c9a6554ccad2dd54235b7d9d4f813d29e2a7308f",
+        "timestamp": "FINAL",
         "replays": [
           {
             "verdict": "PASS",
@@ -1331,7 +1369,7 @@
                 "command": "node bench/run.mjs",
                 "exit_code": 0,
                 "summary_line": "TOTAL caught=5 / denom=14 (35.7%)",
-                "pass_count": null,
+                "pass_count": 5,
                 "timed_out": false,
                 "execution_error": null,
                 "signal": null,
@@ -1377,9 +1415,9 @@
   ],
   "abort_reason": null,
   "summary": {
-    "killed": 3,
-    "survived": 2,
-    "critical_survivors": 2,
+    "killed": 5,
+    "survived": 3,
+    "critical_survivors": 3,
     "known_gaps": 2,
     "control_fpr": 0,
     "control_fpr_note": "smoke only; not an FPR claim"
