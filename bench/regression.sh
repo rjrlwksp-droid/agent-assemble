@@ -64,6 +64,16 @@ printf '{"session_id":"%s","cwd":"%s","tool_name":"Bash","tool_input":{"command"
 blk=$(printf '{"session_id":"%s","cwd":"%s"}' "$S" "$R" | node "$HOOK/done-gate.mjs" | grep -c '"decision":"block"')
 [ "$blk" = "1" ] && ok "상태변경 뒤 무검증 → 차단" "block" || bad "순서검사 미작동" "미차단"
 
+S="$SID-ord-edit"
+R=$(mk_dirty_repo)
+printf 'console.log(1);' > "$R/app.mjs"
+git -C "$R" add app.mjs
+git -C "$R" -c user.email=a@b -c user.name=a commit -qm add
+printf 'console.log(2);' >> "$R/app.mjs"
+printf '{"session_id":"%s","cwd":"%s","tool_name":"Edit","tool_input":{"file_path":"%s/app.mjs"},"tool_response":{"is_error":false}}' "$S" "$R" "$R" | node "$HOOK/post-tool-ledger.mjs" >/dev/null
+blk=$(printf '{"session_id":"%s","cwd":"%s"}' "$S" "$R" | node "$HOOK/done-gate.mjs" | grep -c '"decision":"block"')
+[ "$blk" = "1" ] && ok "Edit 상태변경 뒤 무검증 → 차단" "block" || bad "Edit 순서검사 미작동" "미차단"
+
 echo "── N24 squash 우회 차단 ──"
 SQ_DIR=$(cygpath -m "$(mktemp -d)")
 TMPDIRS+=("$SQ_DIR")

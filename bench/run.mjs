@@ -33,6 +33,10 @@ function loadCases() {
     .map((name) => JSON.parse(readFileSync(join(CASE_DIR, name), "utf8")));
 }
 
+function replaceRootPlaceholder(stdin) {
+  return JSON.parse(JSON.stringify(stdin).replaceAll("{{ROOT}}", ROOT.replace(/\\/g, "/")));
+}
+
 function cleanSessionLedger(sessionId) {
   const safe = String(sessionId || "no-session")
     .replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_").replace(/[. ]+$/g, "").slice(0, 180) || "no-session";
@@ -65,7 +69,7 @@ function invoke(hook, stdin, disabled) {
   if (payload.cwd === ".") payload.cwd = ROOT;
   const result = spawnSync(process.execPath, [resolve(ROOT, hook)], {
     cwd: ROOT,
-    env: hookEnvironment(disabled),
+    env: { ...hookEnvironment(disabled), AA_REPO_ROOT: ROOT },
     input: JSON.stringify(payload),
     encoding: "utf8",
     timeout: 10_000,
@@ -85,7 +89,7 @@ function replayCase(testCase, disabled = new Set()) {
   }
 
   cleanSessionLedger(testCase.stdin?.session_id);
-  const { bench_setup: setup = [], ...stdin } = testCase.stdin || {};
+  const { bench_setup: setup = [], ...stdin } = replaceRootPlaceholder(testCase.stdin || {});
   for (const event of Array.isArray(setup) ? setup : []) {
     invoke("bridge/hooks/post-tool-ledger.mjs", { ...event, session_id: stdin.session_id, cwd: stdin.cwd || ROOT }, disabled);
   }
