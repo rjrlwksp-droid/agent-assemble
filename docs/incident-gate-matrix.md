@@ -40,11 +40,11 @@
 
 ## 요약
 
-사고 35건 중 bench 커버 18건, gate 방어 28건, 미방어(gap) 목록:
+사고 37건 중 bench 커버 18건, gate 방어 30건, 미방어(gap) 목록:
 - `N20`: Coder 미커밋 시 AA 런타임(aa-impl.mjs) 자동 커밋 처리 (상주 훅 탐지기 없음)
 - `N25`: status 와 무관하게 산출물 자동 커밋 고정 (상주 훅 탐지기 없음)
 - `N27`: 세레나 사용률 시계열 집계 지침 (상주 훅 탐지기 없음)
 - `N28`: 회귀 스위트 git add 대상 파일 한정 격리 (상주 훅 탐지기 없음)
 - `N29`: 회귀 스위트 trap cleanup EXIT 보장 (상주 훅 탐지기 없음)
 - `N33`: regression.sh 내부 git 조작에 따른 변이 테스트 비결정성 (상주 훅 탐지기 없음)
-- `N35`: G2 worktree 탈출 런타임 감지(escaped indicator, 상주 훅 탐지기 없음)
+- `N35`: G2 worktree 탈출 런타임 감지(escaped=telemetry, 차단 아님 — 상주 훅 탐지기 없음)
