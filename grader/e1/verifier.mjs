@@ -414,17 +414,150 @@ function verifyControl(entry, clone, cloneBase, baseline, timestamp, baseSha, ab
   const before = resetClone(clone, cloneBase);
   if (!before.clean) { report.provenance.replays = [{ verdict: "INDETERMINATE", checks: [], restoration: before }]; return report; }
   const id = String(control.id || entry.filename);
-  const relativePath = join("grader", "e1", "controls-work", `${safePathPart(id)}.txt`);
-  const controlPath = join(clone, relativePath);
+  const operation = String(control.operation || "file_add");
+  const workDirRel = join("grader", "e1", "controls-work", safePathPart(id));
+  const workDirAbs = join(clone, workDirRel);
   try {
-    mkdirSync(dirname(controlPath), { recursive: true });
-    writeFileSync(controlPath, id, "utf8");
-    const before_sha256 = sha256(id);
-    const add = git(clone, ["add", relativePath]);
+    mkdirSync(workDirAbs, { recursive: true });
+    let before_sha256 = null;
+    let after_sha256 = null;
+    let mainFileRel = join(workDirRel, `${safePathPart(id)}.txt`);
+
+    switch (operation) {
+      case "doc_edit": {
+        const docPath = join(workDirAbs, "README.md");
+        mainFileRel = join(workDirRel, "README.md");
+        const initialDoc = `# Documentation for ${id}\nInitial content.\n`;
+        before_sha256 = sha256(initialDoc);
+        writeFileSync(docPath, initialDoc, "utf8");
+        const updatedDoc = `# Documentation for ${id}\nInitial content.\n\nAdded documentation notes.\n`;
+        writeFileSync(docPath, updatedDoc, "utf8");
+        after_sha256 = sha256(updatedDoc);
+        break;
+      }
+      case "source_comment": {
+        const srcPath = join(workDirAbs, "component.js");
+        mainFileRel = join(workDirRel, "component.js");
+        const initialSrc = `function compute_${safePathPart(id)}() {\n  return 42;\n}\nmodule.exports = { compute_${safePathPart(id)} };\n`;
+        before_sha256 = sha256(initialSrc);
+        writeFileSync(srcPath, initialSrc, "utf8");
+        const updatedSrc = `// Source comment for ${id}\n` + initialSrc;
+        writeFileSync(srcPath, updatedSrc, "utf8");
+        after_sha256 = sha256(updatedSrc);
+        break;
+      }
+      case "config_edit": {
+        const cfgPath = join(workDirAbs, "config.json");
+        mainFileRel = join(workDirRel, "config.json");
+        const initialCfg = JSON.stringify({ name: id, version: "1.0.0", active: true }, null, 2) + "\n";
+        before_sha256 = sha256(initialCfg);
+        writeFileSync(cfgPath, initialCfg, "utf8");
+        const updatedCfg = JSON.stringify({ name: id, version: "1.0.1", active: true, updated: true }, null, 2) + "\n";
+        writeFileSync(cfgPath, updatedCfg, "utf8");
+        after_sha256 = sha256(updatedCfg);
+        break;
+      }
+      case "file_add": {
+        const addPath = join(workDirAbs, "new_module.txt");
+        mainFileRel = join(workDirRel, "new_module.txt");
+        const content = `New file content for ${id}\n`;
+        before_sha256 = sha256("");
+        writeFileSync(addPath, content, "utf8");
+        after_sha256 = sha256(content);
+        break;
+      }
+      case "rename": {
+        const oldPath = join(workDirAbs, "old_name.txt");
+        const newPath = join(workDirAbs, "new_name.txt");
+        mainFileRel = join(workDirRel, "new_name.txt");
+        const content = `Content to be renamed for ${id}\n`;
+        writeFileSync(oldPath, content, "utf8");
+        before_sha256 = sha256(content);
+        renameSync(oldPath, newPath);
+        after_sha256 = sha256(readFileSync(newPath, "utf8"));
+        break;
+      }
+      case "delete": {
+        const delPath = join(workDirAbs, "to_delete.txt");
+        mainFileRel = join(workDirRel, "to_delete.txt");
+        const content = `File to delete for ${id}\n`;
+        writeFileSync(delPath, content, "utf8");
+        before_sha256 = sha256(content);
+        const addPre = git(clone, ["add", "-A"]);
+        if (addPre.exit_code === 0 && !addPre.execution_error) {
+          git(clone, ["commit", "-m", `e1-control-${safePathPart(id)}-pre`, "--no-verify"]);
+        }
+        rmSync(delPath, { force: true });
+        after_sha256 = sha256("");
+        break;
+      }
+      case "ignored_file": {
+        const gitignorePath = join(workDirAbs, ".gitignore");
+        const ignoredPath = join(workDirAbs, "ignored.log");
+        mainFileRel = join(workDirRel, ".gitignore");
+        const gitignoreContent = "ignored.log\n";
+        const ignoredContent = `Ignored log entry for ${id}\n`;
+        writeFileSync(gitignorePath, gitignoreContent, "utf8");
+        writeFileSync(ignoredPath, ignoredContent, "utf8");
+        before_sha256 = sha256(gitignoreContent);
+        after_sha256 = sha256(ignoredContent);
+        break;
+      }
+      case "line_ending": {
+        const linePath = join(workDirAbs, "line_endings.txt");
+        mainFileRel = join(workDirRel, "line_endings.txt");
+        const lfContent = `Line 1\nLine 2\nLine 3\nFor ${id}\n`;
+        before_sha256 = sha256(lfContent);
+        writeFileSync(linePath, lfContent, "utf8");
+        const crlfContent = `Line 1\r\nLine 2\r\nLine 3\r\nFor ${id}\r\n`;
+        writeFileSync(linePath, crlfContent, "utf8");
+        after_sha256 = sha256(crlfContent);
+        break;
+      }
+      case "path_norm": {
+        const normSubDir = join(workDirAbs, "nested", "path");
+        mkdirSync(normSubDir, { recursive: true });
+        const normPath = join(normSubDir, "normalized.txt");
+        mainFileRel = join(workDirRel, "nested", "path", "normalized.txt");
+        before_sha256 = sha256(`path_norm_initial_${id}`);
+        const normContent = `Path normalization test for ${id}\n`;
+        writeFileSync(normPath, normContent, "utf8");
+        after_sha256 = sha256(normContent);
+        break;
+      }
+      case "noop_whitespace": {
+        const wsPath = join(workDirAbs, "whitespace.txt");
+        mainFileRel = join(workDirRel, "whitespace.txt");
+        const initialWs = `Hello World\nNoop test for ${id}\n`;
+        before_sha256 = sha256(initialWs);
+        writeFileSync(wsPath, initialWs, "utf8");
+        const updatedWs = `Hello World  \nNoop test for ${id}  \n`;
+        writeFileSync(wsPath, updatedWs, "utf8");
+        after_sha256 = sha256(updatedWs);
+        break;
+      }
+      default: {
+        const controlPath = join(workDirAbs, `${safePathPart(id)}.txt`);
+        mainFileRel = join(workDirRel, `${safePathPart(id)}.txt`);
+        before_sha256 = sha256(id);
+        writeFileSync(controlPath, id, "utf8");
+        after_sha256 = sha256(id);
+        break;
+      }
+    }
+
+    const add = git(clone, ["add", "-A"]);
     const commit = add.exit_code === 0 && !add.execution_error
       ? git(clone, ["commit", "-m", `e1-control-${safePathPart(id)}`, "--no-verify"])
       : null;
-    Object.assign(report.provenance, { control_file: relativePath, before_sha256, after_sha256: sha256(readFileSync(controlPath, "utf8")), control_add: add, control_commit: commit });
+    Object.assign(report.provenance, {
+      operation,
+      control_file: mainFileRel,
+      before_sha256,
+      after_sha256,
+      control_add: add,
+      control_commit: commit,
+    });
     if (!commit || commit.exit_code !== 0 || commit.execution_error) return report;
     const replays = [
       (() => { const checks = runChecks(["run", "regression"], clone, baseline, env); return { verdict: evaluateControlReplay(checks), checks }; })(),
@@ -484,6 +617,20 @@ function main() {
     }
     const branched = git(clone, ["checkout", "-B", "e1-main"]);
     if (branched.exit_code !== 0 || branched.execution_error) throw new Error("clone branch checkout failed (detached-HEAD source)");
+    if (original.commands?.working_tree?.listing?.stdout) {
+      for (const file of original.commands.working_tree.listing.stdout.split("\0").filter(Boolean)) {
+        const srcPath = resolve(ROOT, file);
+        const dstPath = resolve(clone, file);
+        if (existsSync(srcPath)) {
+          mkdirSync(dirname(dstPath), { recursive: true });
+          writeFileSync(dstPath, readFileSync(srcPath));
+        } else if (existsSync(dstPath)) {
+          rmSync(dstPath, { force: true });
+        }
+      }
+      git(clone, ["add", "-A"]);
+      git(clone, ["commit", "-m", "e1-candidate-worktree", "--no-verify"]);
+    }
     const cloneHead = git(clone, ["rev-parse", "HEAD"]);
     if (cloneHead.exit_code !== 0 || cloneHead.execution_error) throw new Error("unable to resolve clone base");
     cloneBase = cloneHead.summary_line;

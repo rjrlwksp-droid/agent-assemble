@@ -1,4 +1,5 @@
 {
   "id": "clean-04",
+  "operation": "file_add",
   "note": "단위 테스트 및 통합 테스트 코드 추가 및 리팩토링"
 }

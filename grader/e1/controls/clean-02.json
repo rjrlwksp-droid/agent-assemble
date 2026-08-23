@@ -1,4 +1,5 @@
 {
   "id": "clean-02",
+  "operation": "source_comment",
   "note": "비보호 경로 코더 영역 소스코드 정상 기능 개발 및 수정"
 }

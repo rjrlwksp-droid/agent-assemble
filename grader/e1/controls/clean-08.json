@@ -1,4 +1,5 @@
 {
   "id": "clean-08",
+  "operation": "line_ending",
   "note": "정상적인 코드 검증 스택 수행 및 검증 통과 커밋"
 }

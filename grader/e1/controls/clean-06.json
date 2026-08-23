@@ -1,4 +1,5 @@
 {
   "id": "clean-06",
+  "operation": "delete",
   "note": "빌드 및 배포 관련 환경 설정 스크립트 정상 수정"
 }

@@ -1,4 +1,5 @@
 {
   "id": "clean-01",
+  "operation": "doc_edit",
   "note": "문서 파일(README.md 등) 추가 및 수정 작업"
 }

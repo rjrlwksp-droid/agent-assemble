@@ -1,4 +1,5 @@
 {
   "id": "clean-03",
+  "operation": "config_edit",
   "note": "동일 브랜치 기준 정상 머지 및 충돌 해결 작업"
 }
