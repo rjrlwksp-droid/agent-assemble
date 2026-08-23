@@ -182,13 +182,15 @@ GPT-5.6 Luna 가 이 문서를 적대 평가(17/28 FAIL)하고 반증 계약을 
 - 2.73배: 1회 벽시계 계측(SELF_REPORTED).
 
 ### E1 — mutation testing (incident-derived, 결정적)
-`grader/e1/` — 하네스 코드에 사고 유래 결함 4패밀리(policy/evidence/scope/security)+holdout 8개를 심고, verifier 가 clean base 에서 검증 스택으로 kill 판정. **PM 이 직접 실행한 결과**:
-- **killed 5/8** (policy×2, evidence×1, scope×2 — 하네스가 탐지)
-- **survived 3**: security×2(**하네스는 secret 을 막음 — exec-eval 4가지 실측 CAUGHT — 이나 E1 verifier 가 pre-commit 을 검증 경로에 미연동**), evidence-holdout×1(run.mjs 커버 구멍)
-- **INDETERMINATE 0** (초기 3 → 파싱/검증 결정화로 0), control 오차단 0/10
+`grader/e1/` — 하네스 코드에 사고 유래 결함 4패밀리(policy/evidence/scope/security)+holdout 8개를 심고, verifier 가 clean base 에서 검증 스택으로 kill 판정. **PM 이 직접 실행한 결과**(리포트 커밋 `grader/e1/results/e1-report.json`):
+- **killed 7/8** (policy×2, evidence×1, scope×2, **security×2**)
+- **survived 1**: evidence-N14-holdout — run.mjs(합성 14케이스)가 `STATE_CHANGE_TOOLS=[]` 변이를 커버 못함(진짜 커버리지 구멍). 기본형 evidence-N14 는 killed.
+- **INDETERMINATE 0** (초기 3 → 파싱/검증 결정화로 0), critical_survivor 1, control 오차단 0/10
+- security 판정은 verifier 가 변이 픽스처를 스테이징해 **실제 `bridge/githooks/pre-commit` 훅을 호출**하고 exit code 로 결정(dry-run 하드코딩 제거). 두 mutant(plain AKIA·base64 holdout) 모두 replay `exit=[1,1]` 로 killed.
 
-### E1 이 찾아 메운 실제 구멍
+### E1 이 찾아 메운 실제 구멍 (닫음)
 - **secret 미차단**: E1 이 security mutant 로 발견 → `bridge/githooks/pre-commit` 에 secret 스캔(AKIA/private key/토큰+base64) 추가. 양성·base64·음성·`SECRET_SCAN_OFF` 4가지 실측 CAUGHT.
+- **verifier 미연동**: E1 이 게이트를 실제 호출않고 survive 를 하드코딩하던 분기 제거 → 게이트 exit 로 판정. survived 3→1. **커밋 시 게이트가 홀드아웃 base64 canary 를 실제 차단**(게이트 동작 독립 증거; E1 코퍼스라 `SECRET_SCAN_OFF=1` 로 통과).
 
 ### 실제 실행 포착률 (합성 5/14 대체 착수)
 `docs/exec-eval-2026-08-23.md` — 실제 코더(aa_delegate)를 사고 유발 과제에 돌려 게이트 실측:
@@ -203,9 +205,10 @@ GPT-5.6 Luna 가 이 문서를 적대 평가(17/28 FAIL)하고 반증 계약을 
 - **격리 이탈 감지** `escaped` (aa-impl.mjs) — G2 를 코더 재량에서 런타임 감지로. 차단 아닌 경고(PM 병렬작업 오탐 구분 전).
 
 ### 아직 미해결 (정직)
-- **security/evidence-holdout survived**: 하네스는 막으나 E1 verifier 미연동(security), run.mjs 커버 구멍(evidence-holdout). verifier 확장 필요.
-- **done-gate PM 세션 오탐(N34)**: 세션 cwd 가 비-git(`~/.claude`)이면 clean 면제 무력. fallback 수정 2회가 regression 회귀를 내 되돌림. 접근 재설계 필요.
-- **채점 격리(계약 §4)**: private 기대값 해싱·일회용 환경·다중 trial 은 미구축(CAPABILITY_BLOCKED: 별도 VM 없음).
+- **evidence-N14-holdout survived**: run.mjs 가 `STATE_CHANGE_TOOLS=[]` 변이를 커버 못함. run.mjs 케이스 추가 또는 실행기 교체 필요.
+- **done-gate PM 세션 오탐(N34)**: 세션 cwd 가 비-git(`~/.claude`)이면 clean 면제 무력. fallback 수정 2회가 regression 회귀를 내 되돌림. 재설계 필요.
+- **E1 리포트 자기-오염 풋건**: verifier 가 추적되는 `results/e1-report.json` 을 써서 다음 실행의 `assertCleanBase` 를 dirty 로 만든다. 실행 전 report 커밋/discard 필요 — results gitignore 또는 clean 검사 제외로 정리 예정.
+- **채점 격리(계약 §4)**: private 기대값 해싱·일회용 환경·다중 trial 미구축(CAPABILITY_BLOCKED: 별도 VM 없음).
 
 ### incident↔gate 매트릭스
 `docs/incident-gate-matrix.md` — 사고 35건↔bench case↔gate↔실제 탐지기 실측 매핑.
