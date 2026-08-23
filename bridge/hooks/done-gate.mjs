@@ -249,9 +249,10 @@ function main() {
   const stopCwdClean = isCleanWorktree(stopCwd);
   const stateChangeCwd = typeof lastStateChange?.record?.cwd === "string"
     && lastStateChange.record.cwd.trim() ? lastStateChange.record.cwd : null;
+  const stateChangeCwdClean = stateChangeCwd ? isCleanWorktree(stateChangeCwd) : null;
   if (stopCwdClean === true
       || (stopCwdClean === "not-git" && stateChangeCwd
-        && isCleanWorktree(stateChangeCwd) === true)) {
+        && (stateChangeCwdClean === true || stateChangeCwdClean === "not-git"))) {
     missingPostChangeVerification = false;
   }
   const shouldBlock = uncovered.length || missingPostChangeVerification;

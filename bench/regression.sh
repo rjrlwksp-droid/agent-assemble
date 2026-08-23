@@ -16,10 +16,12 @@ cleanup() {
   for b in $bs; do
     git branch -D "$b" 2>/dev/null
   done
+  [ -n "$N34_TMP" ] && rm -rf "$N34_TMP"
 }
 trap cleanup EXIT
 
 P=0; F=0; XFAIL=0
+N34_TMP=""
 ok()  { printf "  ✓ %-52s %s\n" "$1" "$2"; P=$((P+1)); }
 bad() { printf "  ✗ %-52s %s\n" "$1" "$2"; F=$((F+1)); }
 xf()  { printf "  ⚠ %-52s %s\n" "$1" "$2"; XFAIL=$((XFAIL+1)); }
@@ -74,6 +76,15 @@ S="$SID-n26"
 printf '{"session_id":"%s","cwd":"C:/Users/허동호/AA","tool_name":"Bash","tool_input":{"command":"node bridge/incidents/cli.mjs add --evidence \\"git merge 재현\\""},"tool_response":{"is_error":false}}' "$S" | node "$HOOK/post-tool-ledger.mjs" >/dev/null
 blk=$(printf '{"session_id":"%s","cwd":"C:/Users/허동호/AA"}' "$S" | node "$HOOK/done-gate.mjs" | grep -c '"decision":"block"')
 [ "$blk" = "0" ] && ok "인용된 git merge 를 상태변경으로 안 셈" "정상" || xf "N26 인용 명령 오분류 재현됨" "미해결"
+
+echo "── N34 non-git 상태변경 순서검사 면제 ──"
+S="$SID-n34"
+N34_TMP=$(mktemp -d)
+printf '{"session_id":"%s","cwd":"%s","tool_name":"Bash","tool_input":{"command":"mkdir foo"},"tool_response":{"is_error":false}}' "$S" "$N34_TMP" | node "$HOOK/post-tool-ledger.mjs" >/dev/null
+blk=$(printf '{"session_id":"%s","cwd":"%s"}' "$S" "$N34_TMP" | node "$HOOK/done-gate.mjs" | grep -c '"decision":"block"')
+[ "$blk" = "0" ] && ok "비-git 상태변경 뒤 순서검사 면제" "정상" || bad "비-git 순서검사 오탐" "block"
+rm -rf "$N34_TMP"
+N34_TMP=""
 
 echo
 echo "════ 회귀 PASS $P / FAIL $F / 미해결추적 $XFAIL ════"
