@@ -22,6 +22,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
@@ -302,6 +303,25 @@ async function computeDiff(worktree) {
   const names = await run(['--no-pager', 'diff', 'HEAD', '--name-only', '--', '.', ':!.serena', ':!.agents']);
   const files = names.stdout.split('\n').map(s => s.trim()).filter(Boolean);
   return { diff: diff.stdout, files };
+}
+
+// ─── review diff ─────────────────────────────────────────────────────────────
+// Reviews compare immutable commits so a coder auto-commit cannot erase the patch.
+export async function computeReviewDiff(worktree, baseSha, candidateSha) {
+  const ref = `${baseSha}..${candidateSha}`;
+  const [diff, names] = await Promise.all([
+    runGit(worktree, ['--no-pager', 'diff', ref, '--', '.', ':!.serena', ':!.agents']),
+    runGit(worktree, ['--no-pager', 'diff', '--name-only', ref, '--', '.', ':!.serena', ':!.agents']),
+  ]);
+  if (diff.code !== 0 || names.code !== 0) {
+    throw new Error(`Unable to calculate review diff ${ref}.`);
+  }
+  const files = names.stdout.split('\n').map(s => s.trim()).filter(Boolean);
+  return {
+    diff: diff.stdout,
+    files,
+    diff_sha256: createHash('sha256').update(diff.stdout).digest('hex'),
+  };
 }
 
 async function runGit(worktree, args) {
@@ -1223,9 +1243,9 @@ async function runBackgroundTask(taskId) {
 }
 
 // ─── aa_review ────────────────────────────────────────────────────────────────
-// { agent?, cwd, worktree?, focus? }
+// { agent?, cwd, worktree?, focus?, base_sha?, candidate_sha?, author_vendor? }
 // agent defaults to first review_only:true node; error if none found.
-function buildReviewPrompt({ target, focus, diffInfo }) {
+function buildReviewPrompt({ target, focus, diffInfo, baseSha, candidateSha }) {
   const cap = Number(process.env.AA_REVIEW_DIFF_CAP || 20_000);
   const changedFiles = diffInfo?.files?.length ? diffInfo.files.join('\n') : '(none)';
   const initialDiff = diffInfo?.diff
@@ -1236,14 +1256,12 @@ function buildReviewPrompt({ target, focus, diffInfo }) {
 
   return [
     'You are the QA reviewer. Review code changes for correctness, robustness, and security bugs.',
-    `Run git -C "${target}" status --short and git -C "${target}" diff HEAD before deciding.`,
-    'Treat HEAD in the review workspace as the base and the working tree as the candidate change.',
-    'Do not rewrite wholesale or refactor broadly.',
-    'Apply only minimal, safe fixes when a defect is clear and the fix is localized.',
-    'Write findings to REVIEW.md at the repository root.',
+    `Review only the fixed commit range ${baseSha}..${candidateSha}.`,
+    'Do not modify files, git refs, the index, or the candidate worktree.',
+    'Write findings only to stdout; do not create or update any files.',
     'Use severity tags [CRITICAL], [HIGH], [MED], and [LOW] for each finding.',
-    'End REVIEW.md with a single PASS / WARNING / FAIL verdict line.',
-    'If no issues are found, write REVIEW.md with a concise no-findings summary.',
+    'End stdout with a single standalone PASS, WARNING, or FAIL verdict line.',
+    'If no issues are found, print a concise no-findings summary followed by PASS.',
     focus ? `Focus area: ${focus}` : null,
     '',
     `Review workspace: ${target}`,
@@ -1258,17 +1276,73 @@ function buildReviewPrompt({ target, focus, diffInfo }) {
   ].filter(v => v !== null).join('\n');
 }
 
+export function parseReviewVerdict(stdout, executionStatus = 'OK') {
+  const status = typeof executionStatus === 'object'
+    ? executionStatus.execution_status
+    : executionStatus;
+  if (status !== 'OK') return 'INDETERMINATE';
+  const lines = String(stdout || '').split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const match = lines[i].match(/^\s*(PASS|WARNING|FAIL)(?:\s*(?::|-)?\s*.*)?\s*$/i);
+    if (match) return match[1].toUpperCase();
+  }
+  return 'INDETERMINATE';
+}
+
+function reviewProvider(vendor) {
+  const normalized = normalizeVendor(vendor);
+  return normalized === 'gemini' ? 'antigravity' : normalized;
+}
+
+export function reviewDiversityOk(authorVendor, reviewerVendor) {
+  if (!authorVendor) return null;
+  return reviewProvider(authorVendor) !== reviewProvider(reviewerVendor);
+}
+
+export function selectReviewVendor(authorVendor, reviewerVendors) {
+  const candidates = reviewerVendors.map(reviewProvider).filter(Boolean);
+  if (!authorVendor) return candidates[0] || null;
+  const author = reviewProvider(authorVendor);
+  const preferred = author === 'codex'
+    ? ['antigravity', 'claude']
+    : (author === 'antigravity' || author === 'claude' ? ['codex'] : []);
+  return preferred.find(vendor => candidates.includes(vendor))
+    || candidates.find(vendor => vendor !== author)
+    || candidates[0]
+    || null;
+}
+
+function selectReviewAgentId(authorVendor) {
+  const candidates = Object.entries(CONFIG.agents)
+    .filter(([, def]) => def.review_only === true && def.chain?.[0]?.vendor)
+    .map(([id, def]) => ({ id, vendor: def.chain[0].vendor }));
+  const selectedVendor = selectReviewVendor(authorVendor, candidates.map(candidate => candidate.vendor));
+  return candidates.find(candidate => reviewProvider(candidate.vendor) === selectedVendor)?.id || null;
+}
+
+function reviewExecutionStatus(out) {
+  const result = out?.result || {};
+  if (result.timedOut || result.idleTimedOut) return 'TIMEOUT';
+  if (result.code === 0) return 'OK';
+  if (out?.verdict?.verdict === 'DEAD') return 'AUTH_ERROR';
+  return 'FAILED';
+}
+
+function reviewStatus(reviewVerdict) {
+  return reviewVerdict === 'PASS' || reviewVerdict === 'WARNING' ? 'SUCCESS' : 'FAIL';
+}
+
 async function reviewTask(args) {
   if (CONFIG_ERROR) return { error: CONFIG_ERROR };
 
-  const { cwd, worktree, focus } = args;
+  const { cwd, worktree, focus, base_sha: requestedBaseSha, candidate_sha: requestedCandidateSha, author_vendor: authorVendor } = args;
   let agentId = args.agent;
 
   if (!cwd) return { error: 'cwd is required.' };
 
   // Resolve review agent
   if (!agentId) {
-    agentId = Object.keys(CONFIG.agents).find(id => CONFIG.agents[id].review_only === true);
+    agentId = selectReviewAgentId(authorVendor);
     if (!agentId) return { error: 'No agent specified and no review_only:true agent found in config.' };
   }
 
@@ -1286,6 +1360,19 @@ async function reviewTask(args) {
   try {
     await gitCheck(cwd, 'cwd');
     if (worktree) await gitCheck(target, 'worktree');
+  } catch (e) {
+    return { error: e.message };
+  }
+
+  const resolveCommit = async (ref, label) => {
+    const resolved = await runGit(target, ['rev-parse', `${ref}^{commit}`]);
+    if (resolved.code !== 0) throw new Error(`Unable to resolve review ${label}: ${ref}`);
+    return resolved.stdout.trim();
+  };
+  let baseSha, candidateSha;
+  try {
+    candidateSha = await resolveCommit(requestedCandidateSha || 'HEAD', 'candidate_sha');
+    baseSha = await resolveCommit(requestedBaseSha || 'HEAD~1', 'base_sha');
   } catch (e) {
     return { error: e.message };
   }
@@ -1311,10 +1398,14 @@ async function reviewTask(args) {
   const entry = overrideResult.effectiveChain[0];
   if (!entry) return { error: `Agent '${agentId}' has no chain entries.` };
 
-  let initialDiffInfo = { diff: '', files: [] };
-  try { initialDiffInfo = await computeDiff(target); } catch (e) { log(`initial review diff failed: ${e.message}`); }
+  let initialDiffInfo;
+  try {
+    initialDiffInfo = await computeReviewDiff(target, baseSha, candidateSha);
+  } catch (e) {
+    return { error: e.message };
+  }
 
-  const task = buildReviewPrompt({ target, focus, diffInfo: initialDiffInfo });
+  const task = buildReviewPrompt({ target, focus, diffInfo: initialDiffInfo, baseSha, candidateSha });
   const taskId = newTaskId();
   const sessionId = taskId.replace(/[^a-zA-Z0-9_-]/g, '');
 
@@ -1336,10 +1427,12 @@ async function reviewTask(args) {
       cliModel: entry.cliModel || entry.model || '',
       effort: entry.effort || null,
     };
-    out = await dispatchAgy(tierObj, task, target, sessionId, computeDiff, { ...timerOpts, inPlace: true });
+    out = await dispatchAgy(tierObj, task, target, sessionId, computeDiff, { ...timerOpts, inPlace: true, reviewMode: true });
   } else if (entry.vendor === 'codex') {
-    const tierObj = { id: `${agentId}-review`, vendor: entry.vendor, model: entry.model || 'gpt-5.5', effort: entry.effort || null };
-    out = await dispatchCodex(tierObj, task, target, sessionId, computeDiff, { ...timerOpts, inPlace: true, reviewMode: true });
+    const tierObj = { id: `${agentId}-review`, vendor: entry.vendor, model: entry.model || null, effort: entry.effort || null };
+    out = await dispatchCodex(tierObj, task, target, sessionId, computeDiff, {
+      ...timerOpts, inPlace: true, reviewMode: true, baseSha, candidateSha,
+    });
   } else if (entry.vendor === 'claude') {
     const tierObj = { id: `${agentId}-review`, vendor: entry.vendor, model: entry.model || null, effort: entry.effort || null };
     out = await dispatchClaude(tierObj, task, target, sessionId, computeDiff, { ...timerOpts, inPlace: true, reviewMode: true });
@@ -1353,10 +1446,12 @@ async function reviewTask(args) {
     };
   }
 
-  const verdict = out.verdict.verdict;
-  const status = verdictToStatus(verdict);
+  const executionStatus = reviewExecutionStatus(out);
+  const reviewVerdict = parseReviewVerdict(out.result?.stdout, executionStatus);
+  const status = reviewStatus(reviewVerdict);
+  const diversityOk = reviewDiversityOk(authorVendor, entry.vendor);
   updateState(state => {
-    updateAgentState(agentId, verdict, out.verdict.reset_hint, state);
+    updateAgentState(agentId, executionStatus === 'OK' ? 'OK' : out.verdict.verdict, out.verdict.reset_hint, state);
     state.tasks[taskId] = {
       ...(state.tasks[taskId] || {}),
       status, worktree: out.worktree, branch: out.branch,
@@ -1372,13 +1467,22 @@ async function reviewTask(args) {
     model_used: entry.model || null,
     override_applied: overrideApplied,
     review_target: target,
+    base_sha: baseSha,
+    candidate_sha: candidateSha,
+    diff_sha256: initialDiffInfo.diff_sha256,
     files_reviewed: initialDiffInfo.files,
+    execution_status: executionStatus,
+    review_verdict: reviewVerdict,
+    review_warning: reviewVerdict === 'WARNING',
+    review_adapter: out.review_adapter || null,
+    diversity_ok: diversityOk,
+    review_stdout: out.result?.stdout || '',
     exit_reason: out.verdict.reason,
     duration_ms: Date.now() - started,
     raw_tail: out.rawTail,
     note: status === 'SUCCESS'
-      ? 'Review complete. Check REVIEW.md in the review workspace for findings and verdict.'
-      : 'Review dispatch failed. Inspect raw_tail and exit_reason for details.',
+      ? 'Review complete. Findings and verdict are captured from reviewer stdout.'
+      : 'Review did not produce a PASS/WARNING verdict. Inspect raw_tail and exit_reason for details.',
   };
 }
 
@@ -1512,7 +1616,7 @@ export const TOOLS = [
   },
   {
     name: 'aa_review',
-    description: 'Dispatch a code review to a review_only agent (or a specified agent). Returns severity findings and PASS/WARNING/FAIL verdict written to REVIEW.md. Supports vendor/model/effort override for the review tier.',
+    description: 'Dispatch a read-only code review to a review_only agent (or a specified agent). Returns execution_status, parsed PASS/WARNING/FAIL review_verdict, fixed commit range, diff hash, and stdout tail.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1520,6 +1624,9 @@ export const TOOLS = [
         cwd:      { type: 'string', description: 'Absolute path to the git repository.' },
         worktree: { type: 'string', description: 'Optional absolute path of a coder worktree to review in-place.' },
         focus:    { type: 'string', description: 'Optional review focus area.' },
+        base_sha: { type: 'string', description: 'Optional immutable base commit. Defaults to target HEAD~1.' },
+        candidate_sha: { type: 'string', description: 'Optional immutable candidate commit. Defaults to target HEAD.' },
+        author_vendor: { type: 'string', description: 'Optional coding-author provider; auto-selection prefers a different review provider.' },
         vendor:   { type: 'string', description: 'Override vendor for the review tier. Supported: claude|codex|chatgpt|antigravity.' },
         model:    { type: 'string', description: 'Override model for the review tier. Example: "Gemini 3.5 Flash (High)".' },
         effort:   { type: 'string', description: 'Override effort for the review tier. Example: "high".' },

@@ -174,17 +174,12 @@ export async function dispatchCodex(tier, task, cwd, sessionId, computeDiff, opt
     task,
     '',
     `Work only inside this workspace: ${worktree}`,
-    `When finished, include RESULT_OK::${sessionId} in your final response.`,
+    ...(options.reviewMode ? [] : [`When finished, include RESULT_OK::${sessionId} in your final response.`]),
   ].join('\n');
 
-  // Build codex exec args.
-  // Sandbox: workspace-write for delegate, read-only for review.
+  // Sandbox: workspace-write for delegate, read-only for prompt-review fallback.
   const sandbox = options.reviewMode ? 'read-only' : 'workspace-write';
   const targetDir = options.reviewMode ? cwd : worktree;
-
-  const args = ['exec', '-C', targetDir, '-s', sandbox, '--color', 'never', '--skip-git-repo-check', '-m', tier.model || 'gpt-5.5'];
-  if (tier.effort) args.push('-c', `model_reasoning_effort="${tier.effort}"`);
-  args.push('-'); // read prompt from stdin
 
   // PATH: prepend codexDir so the binary is always found by child processes.
   const env = {
@@ -192,14 +187,40 @@ export async function dispatchCodex(tier, task, cwd, sessionId, computeDiff, opt
     PATH: [codexDir, process.env.PATH || ''].filter(Boolean).join(delimiter),
   };
 
-  log(`dispatch ${tier.id} (${tier.vendor}) via codex exec -C ${targetDir} -s ${sandbox} -m ${tier.model || 'gpt-5.5'}${tier.effort ? ` -c model_reasoning_effort="${tier.effort}"` : ''}`);
+  let args;
+  let reviewAdapter = null;
+  if (options.reviewMode) {
+    const capability = await runProc(codexBin, ['review', '--help'], {
+      cwd: targetDir, env, wallMs: 30_000, idleMs: 30_000,
+    });
+    const helpText = stripAnsi(`${capability.stdout}\n${capability.stderr}`);
+    if (capability.code === 0 && /\b--base\b/.test(helpText) && options.baseSha) {
+      reviewAdapter = 'native';
+      args = ['review', '--base', options.baseSha, '-s', 'read-only', '--color', 'never'];
+      if (tier.model) args.push('-m', tier.model);
+      if (tier.effort) args.push('-c', `model_reasoning_effort="${tier.effort}"`);
+      args.push(prompt);
+    } else {
+      reviewAdapter = 'prompt';
+      args = ['exec', '-C', targetDir, '-s', sandbox, '--color', 'never', '--skip-git-repo-check'];
+      if (tier.model) args.push('-m', tier.model);
+      if (tier.effort) args.push('-c', `model_reasoning_effort="${tier.effort}"`);
+      args.push('-');
+    }
+  } else {
+    args = ['exec', '-C', targetDir, '-s', sandbox, '--color', 'never', '--skip-git-repo-check', '-m', tier.model || 'gpt-5.5'];
+    if (tier.effort) args.push('-c', `model_reasoning_effort="${tier.effort}"`);
+    args.push('-');
+  }
+
+  log(`dispatch ${tier.id} (${tier.vendor}) via codex ${options.reviewMode ? `review (${reviewAdapter})` : 'exec'} -C ${targetDir} -s ${sandbox}${tier.model ? ` -m ${tier.model}` : ''}${tier.effort ? ` -c model_reasoning_effort="${tier.effort}"` : ''}`);
 
   const res = await runProc(codexBin, args, {
     cwd: targetDir,
     env,
     wallMs: options.wallMs || 1_800_000,
     idleMs: options.idleMs || 240_000,
-    stdin: prompt,
+    stdin: reviewAdapter === 'native' ? undefined : prompt,
   });
 
   let diffInfo = { diff: '', files: [] };
@@ -216,6 +237,7 @@ export async function dispatchCodex(tier, task, cwd, sessionId, computeDiff, opt
     branch,
     verdict,
     diffInfo,
+    review_adapter: reviewAdapter,
     rawTail: clean.split('\n').slice(-8).join('\n'),
   };
 }
