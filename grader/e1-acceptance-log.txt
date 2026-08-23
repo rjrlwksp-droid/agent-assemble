@@ -11,3 +11,8 @@ base=00b2030
   malformed verdict=INDETERMINATE gate.passed=false verifier_exit=1 -> PASS(INDETERMINATE+exit!=0)
 
 === fail-CLOSED 종합: clean->exit0, survivor->exit1, malformed->INDETERMINATE+exit!=0, --out내부->exit2 ===
+
+## clean-POSIX 실측 (Hermes Debian 12, dash, node v22.23.0) — 2026-08-24
+unchanged bundle(base_sha 5f18903) → sh e1-selftest.sh: RESULT PASS=6 FAIL=0 exit0
+  clean 8/8·원본불변(ignored포함)·빈corpus reject·malformed reject·--out exit2·secret allowlist
+dual-platform: Windows PASS=6 + Linux/dash PASS=6 (감사관 P0-B 충족)
