@@ -200,14 +200,16 @@ GPT-5.6 Luna 가 이 문서를 적대 평가(17/28 FAIL)하고 반증 계약을 
 - 정상 → 통과, 오차단 0
 - **결론: run.mjs 의 5/14 는 합성이라 하네스 실제 방어를 과소평가한다.**
 
-### 신규 강제 (Luna 지적 반영)
-- **secret 게이트** (pre-commit) — 위 발견 구멍
+### 신규 강제 / 수정 (Luna 지적 반영)
+- **secret 게이트** (pre-commit) — 위 발견 구멍.
 - **격리 이탈 감지** `escaped` (aa-impl.mjs) — G2 를 코더 재량에서 런타임 감지로. 차단 아닌 경고(PM 병렬작업 오탐 구분 전).
+- **done-gate 비-git 오탐 수정(N34)**: 상태변경이 비-git dir(`~/.claude` 등)에서 나면 `isCleanWorktree` 가 `not-git` 반환 → 이제 `true` 뿐 아니라 `not-git` 도 순서검사 면제. git-worktree 순서규율은 비-git 파일op에 적용 안 함. 커밋 `df2b237`.
+- **regression 스위트 hermetic화(N37)**: done-gate 케이스가 cwd=AA 하드코딩이라 **AA 트리 clean 이면 clean-면제가 발동해 N14/N22 가 오탐 FAIL** 했다(비-hermetic — 과거 9/9 는 트리가 dirty 였던 우연). 케이스별 임시 dirty git repo(block 기대) / non-git dir `cygpath -m`(면제 기대) cwd 로 격리 → **AA clean·dirty 양쪽 `PASS 10/0/0` 실측**. 커밋 `046444a`.
 
 ### 아직 미해결 (정직)
-- **evidence-N14-holdout survived**: run.mjs 가 `STATE_CHANGE_TOOLS=[]` 변이를 커버 못함. run.mjs 케이스 추가 또는 실행기 교체 필요.
-- **done-gate PM 세션 오탐(N34)**: 세션 cwd 가 비-git(`~/.claude`)이면 clean 면제 무력. fallback 수정 2회가 regression 회귀를 내 되돌림. 재설계 필요.
+- **evidence-N14-holdout survived**: run.mjs(합성 14케이스)가 `STATE_CHANGE_TOOLS=[]` 변이를 커버 못함. 기본형 evidence-N14 는 killed. run.mjs 케이스 추가 또는 실행기 교체 필요.
 - **E1 리포트 자기-오염 풋건**: verifier 가 추적되는 `results/e1-report.json` 을 써서 다음 실행의 `assertCleanBase` 를 dirty 로 만든다. 실행 전 report 커밋/discard 필요 — results gitignore 또는 clean 검사 제외로 정리 예정.
+- **벤치 reset --hard 풋건(N36)**: `regression.sh` 가 squash 테스트에서 `git reset --hard` 를 돌려 **미커밋 워킹트리 변경을 삭제**한다. 리뷰·머지한 변경은 벤치 전에 커밋해야 소실 안 됨(이번 라운드 3회 소실). 절차 규칙으로 착지.
 - **채점 격리(계약 §4)**: private 기대값 해싱·일회용 환경·다중 trial 미구축(CAPABILITY_BLOCKED: 별도 VM 없음).
 
 ### incident↔gate 매트릭스
