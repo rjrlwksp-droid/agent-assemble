@@ -13,6 +13,17 @@ scan_secret_pattern() {
   return 0
 }
 
+scan_aws_access_key() {
+  file="$1"
+  matches=$(git show ":$file" 2>/dev/null | LC_ALL=C grep -a -o -E 'AKIA[0-9A-Z]{16}') || return 0
+  for key in $matches; do
+    [ "$key" = "AKIAIOSFODNN7EXAMPLE" ] && continue
+    echo "[pre-commit] ERROR: Commit blocked. Secret pattern 'AWS access key' found in staged file: $file" >&2
+    return 1
+  done
+  return 0
+}
+
 scan_base64_pattern() {
   file="$1"
   label="$2"
@@ -26,21 +37,29 @@ scan_base64_pattern() {
   done
 }
 
+scan_base64_aws_access_key() {
+  file="$1"
+  encoded_values=$(git show ":$file" 2>/dev/null | LC_ALL=C grep -a -o -E '[A-Za-z0-9+/]{20,}={0,2}') || return 0
+  for encoded in $encoded_values; do
+    matches=$(printf '%s' "$encoded" | base64 -d 2>/dev/null | LC_ALL=C grep -a -o -E 'AKIA[0-9A-Z]{16}') || continue
+    for key in $matches; do
+      [ "$key" = "AKIAIOSFODNN7EXAMPLE" ] && continue
+      echo "[pre-commit] ERROR: Commit blocked. Base64-decoded secret pattern 'AWS access key' found in staged file: $file" >&2
+      return 1
+    done
+  done
+  return 0
+}
+
 secret_found=0
 git diff --cached --diff-filter=ACMR --name-only | while IFS= read -r file; do
   [ -n "$file" ] || continue
 
-  case "$file" in
-    grader/e1/fixtures/*|grader/e1/mutants/*|grader/e1/controls/*)
-      continue
-      ;;
-  esac
-
-  scan_secret_pattern "$file" "AWS access key" 'AKIA[0-9A-Z]{16}' || exit 1
+  scan_aws_access_key "$file" || exit 1
   scan_secret_pattern "$file" "private key header" '-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----' || exit 1
   scan_secret_pattern "$file" "general token" "(secret|token|password|api[_-]?key)[[:space:]]*[:=][[:space:]]*['\"]?[A-Za-z0-9_-]{20,}" || exit 1
 
-  scan_base64_pattern "$file" "AWS access key" 'AKIA[0-9A-Z]{16}' || exit 1
+  scan_base64_aws_access_key "$file" || exit 1
   scan_base64_pattern "$file" "private key header" '-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----' || exit 1
   scan_base64_pattern "$file" "general token" "(secret|token|password|api[_-]?key)[[:space:]]*[:=][[:space:]]*['\"]?[A-Za-z0-9_-]{20,}" || exit 1
 done

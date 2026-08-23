@@ -286,7 +286,9 @@ function indeterminateMutant(entry, timestamp, baseSha, cloneBase, abortReason =
 
 function stageSecurityProbe(clone, mutant) {
   const probePath = join(clone, "zz_secprobe.txt");
-  writeFileSync(probePath, readFileSync(resolve(clone, mutant.target_file), "utf8"), "utf8");
+  const PROBE = "AK" + "IA" + "TESTPROBE000000" + "1";
+  const contents = mutant.probe_encoding === "base64" ? Buffer.from(PROBE).toString("base64") : PROBE;
+  writeFileSync(probePath, contents, "utf8");
   const add = git(clone, ["add", "zz_secprobe.txt"]);
   return { path: "zz_secprobe.txt", add };
 }
