@@ -6,13 +6,13 @@
   "target_file": "bridge/hooks/done-gate.mjs",
   "mutation": [
     {
-      "find": "const STATE_CHANGE_TOOLS = [\"Write\", \"Edit\", \"NotebookEdit\"];",
-      "replace": "const STATE_CHANGE_TOOLS = [];"
+      "find": "const STATE_CHANGE_COMMAND_RE = /(?:^|\\s|[;&|])(?:rm\\s+|mv\\s+|mkdir\\b)/i;",
+      "replace": "const STATE_CHANGE_COMMAND_RE = /(?!x)x/i;"
     }
   ],
   "expected_kill_by": [
-    "run"
+    "regression"
   ],
   "severity": "critical",
-  "equivalence": "done-gate.mjs의 STATE_CHANGE_TOOLS를 빈 배열로 만들어 상태 변경 도구 감지 무력화"
+  "equivalence": "done-gate 순서검사의 라이브 표면(STATE_CHANGE_COMMAND_RE)을 never-match로 만들어 rm/mv/mkdir 상태변경 미탐지 → regression N14가 잡음. (이전 홀드아웃은 STATE_CHANGE_TOOLS를 겨냥했으나 Write/Edit가 ledger.commands에 안 들어가 도달 불가=등가변이였음)"
 }
