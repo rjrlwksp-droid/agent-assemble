@@ -31,3 +31,14 @@
 - **확인**: 훅 소스 존재, `--no-verify` 우회, bench의 코더 미실행, incident↔case 매핑, 5종 스택 현재값.
 - **못 함(CAPABILITY_BLOCKED)**: 보안 경계(외부 코더 OS 권한·secret·network) — 별도 disposable 환경·trust identity 없이 hostile red-team 불가. 계약 E3은 운영 Oracle(`100.95.145.114`)에 hostile runner 설치를 REJECT함.
 - **못 함(설계 부재)**: 실제 outcome 기반 포착률(실행기 없음), Net Benefit(Claude 토큰·비용 A/B), holdout 일반화.
+
+---
+
+## 3차 갱신 (2026-08-23, current HEAD 1c1152b / 커밋 202 / 사고 37)
+
+원 동결(03d652d/130/30)은 1차 시점이다. 현재 값으로 재측정한 핵심(§12 상세):
+- **E1 verifier fail-CLOSED**: killed 8/8·gate.passed·exit0·self_ok, survivor시 exit≠0, --out ROOT내부 exit2 (실측).
+- **regression 11/0**(hermetic), **integrity 별도 ROOT 감사**(clone 부적합 판명).
+- **secret 게이트 non-bypassable**(SECRET_SCAN_OFF 제거).
+- **5/14**: ROOT 정준(결정적), clone 3/14(git상태 게이트) — "과소평가" 철회.
+- 위 표의 개별 수치는 이 갱신·§12·현재 bench 출력으로 대체된다(SUPERSEDED).
