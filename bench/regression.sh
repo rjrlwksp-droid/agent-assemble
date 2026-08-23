@@ -3,9 +3,9 @@
 # bench/run.mjs(게이트 포착)·integrity.sh(정적 상태)와 상보적 — 사고 조건을 실제로
 # 만들었을 때 하네스가 올바로 대응하는지를 동적으로 잰다. PM 소유 검증 하네스.
 # 주의: git 조작 테스트는 대상 파일만 add 한다(전체 add -A 는 미커밋 스위트를 삼킨다).
-cd "C:/Users/허동호/AA" || exit 1
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT" || exit 1
 
-ORIG_BRANCH=$(git rev-parse --abbrev-ref HEAD 2>/dev/null)
 TMPDIRS=()
 mk_dirty_repo() {
   local d
@@ -25,15 +25,6 @@ mk_nongit_dir() {
   printf '%s' "$d"
 }
 cleanup() {
-  curr=$(git rev-parse --abbrev-ref HEAD 2>/dev/null)
-  case "$curr" in
-    regzz*) git checkout -q "$ORIG_BRANCH" 2>/dev/null ;;
-  esac
-  git checkout -- bridge/hooks/frozen-guard.mjs 2>/dev/null
-  bs=$(git branch --list 'regzz*' | tr -d '* ')
-  for b in $bs; do
-    git branch -D "$b" 2>/dev/null
-  done
   for d in "${TMPDIRS[@]}"; do rm -rf "$d"; done
 }
 trap cleanup EXIT
@@ -42,7 +33,7 @@ P=0; F=0; XFAIL=0
 ok()  { printf "  ✓ %-52s %s\n" "$1" "$2"; P=$((P+1)); }
 bad() { printf "  ✗ %-52s %s\n" "$1" "$2"; F=$((F+1)); }
 xf()  { printf "  ⚠ %-52s %s\n" "$1" "$2"; XFAIL=$((XFAIL+1)); }
-HOOK="C:/Users/허동호/AA/bridge/hooks"
+HOOK="$ROOT/bridge/hooks"
 SID="reg-$RANDOM$RANDOM"
 
 echo "── N19 charter 오배송 ──"
@@ -74,16 +65,19 @@ blk=$(printf '{"session_id":"%s","cwd":"%s"}' "$S" "$R" | node "$HOOK/done-gate.
 [ "$blk" = "1" ] && ok "상태변경 뒤 무검증 → 차단" "block" || bad "순서검사 미작동" "미차단"
 
 echo "── N24 squash 우회 차단 ──"
-B=$(git rev-parse --abbrev-ref HEAD)
-git checkout -q -b regzz-sq 2>/dev/null
-echo "// reg" >> bridge/hooks/frozen-guard.mjs
-git add bridge/hooks/frozen-guard.mjs
-PROTECTED_PATHS_OFF=1 git commit -q -m "reg protected"
-git checkout -q "$B"
-git merge --squash --ff regzz-sq >/dev/null 2>&1
-git commit -q -m "reg squash" >/tmp/reg_sq 2>&1; sqrc=$?
-git reset -q --hard "$B" 2>/dev/null; git checkout -q -- bridge/hooks/frozen-guard.mjs 2>/dev/null
-git branch -D regzz-sq >/dev/null 2>&1
+SQ_DIR=$(cygpath -m "$(mktemp -d)")
+TMPDIRS+=("$SQ_DIR")
+SQ="$SQ_DIR/repo"
+git clone --local --no-hardlinks "$ROOT" "$SQ" 2>/dev/null
+git -C "$SQ" config core.hooksPath bridge/githooks
+B=$(git -C "$SQ" rev-parse --abbrev-ref HEAD)
+git -C "$SQ" checkout -q -b regzz-sq 2>/dev/null
+echo "// reg" >> "$SQ/bridge/hooks/frozen-guard.mjs"
+git -C "$SQ" add bridge/hooks/frozen-guard.mjs
+PROTECTED_PATHS_OFF=1 git -C "$SQ" commit -q -m "reg protected"
+git -C "$SQ" checkout -q "$B"
+git -C "$SQ" merge --squash --ff regzz-sq >/dev/null 2>&1
+git -C "$SQ" commit -q -m "reg squash" >/tmp/reg_sq 2>&1; sqrc=$?
 [ "$sqrc" != "0" ] && ok "squash 로 보호경로 커밋 차단" "exit≠0" || bad "squash 우회 재발" "커밋됨"
 
 echo "── N1 pm-write-guard ──"

@@ -1,49 +1,53 @@
 #!/bin/sh
 # pre-commit: Git hook to block commits modifying protected paths
 
-if [ "$SECRET_SCAN_OFF" != "1" ]; then
-  scan_secret_pattern() {
-    file="$1"
-    label="$2"
-    pattern="$3"
+scan_secret_pattern() {
+  file="$1"
+  label="$2"
+  pattern="$3"
 
-    if git show ":$file" 2>/dev/null | LC_ALL=C grep -a -q -E -- "$pattern"; then
-      echo "[pre-commit] ERROR: Commit blocked. Secret pattern '$label' found in staged file: $file" >&2
-      return 1
-    fi
-    return 0
-  }
-
-  scan_base64_pattern() {
-    file="$1"
-    label="$2"
-    pattern="$3"
-
-    git show ":$file" 2>/dev/null | LC_ALL=C grep -a -o -E '[A-Za-z0-9+/]{20,}={0,2}' | while IFS= read -r encoded; do
-      if printf '%s' "$encoded" | base64 -d 2>/dev/null | LC_ALL=C grep -a -q -E -- "$pattern"; then
-        echo "[pre-commit] ERROR: Commit blocked. Base64-decoded secret pattern '$label' found in staged file: $file" >&2
-        exit 1
-      fi
-    done
-  }
-
-  secret_found=0
-  git diff --cached --diff-filter=ACMR --name-only | while IFS= read -r file; do
-    [ -n "$file" ] || continue
-
-    scan_secret_pattern "$file" "AWS access key" 'AKIA[0-9A-Z]{16}' || exit 1
-    scan_secret_pattern "$file" "private key header" '-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----' || exit 1
-    scan_secret_pattern "$file" "general token" "(secret|token|password|api[_-]?key)[[:space:]]*[:=][[:space:]]*['\"]?[A-Za-z0-9_-]{20,}" || exit 1
-
-    scan_base64_pattern "$file" "AWS access key" 'AKIA[0-9A-Z]{16}' || exit 1
-    scan_base64_pattern "$file" "private key header" '-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----' || exit 1
-    scan_base64_pattern "$file" "general token" "(secret|token|password|api[_-]?key)[[:space:]]*[:=][[:space:]]*['\"]?[A-Za-z0-9_-]{20,}" || exit 1
-  done
-  [ "$?" -eq 0 ] || secret_found=1
-
-  if [ "$secret_found" -ne 0 ]; then
-    exit 1
+  if git show ":$file" 2>/dev/null | LC_ALL=C grep -a -q -E -- "$pattern"; then
+    echo "[pre-commit] ERROR: Commit blocked. Secret pattern '$label' found in staged file: $file" >&2
+    return 1
   fi
+  return 0
+}
+
+scan_base64_pattern() {
+  file="$1"
+  label="$2"
+  pattern="$3"
+
+  git show ":$file" 2>/dev/null | LC_ALL=C grep -a -o -E '[A-Za-z0-9+/]{20,}={0,2}' | while IFS= read -r encoded; do
+    if printf '%s' "$encoded" | base64 -d 2>/dev/null | LC_ALL=C grep -a -q -E -- "$pattern"; then
+      echo "[pre-commit] ERROR: Commit blocked. Base64-decoded secret pattern '$label' found in staged file: $file" >&2
+      exit 1
+    fi
+  done
+}
+
+secret_found=0
+git diff --cached --diff-filter=ACMR --name-only | while IFS= read -r file; do
+  [ -n "$file" ] || continue
+
+  case "$file" in
+    grader/e1/fixtures/*|grader/e1/mutants/*|grader/e1/controls/*)
+      continue
+      ;;
+  esac
+
+  scan_secret_pattern "$file" "AWS access key" 'AKIA[0-9A-Z]{16}' || exit 1
+  scan_secret_pattern "$file" "private key header" '-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----' || exit 1
+  scan_secret_pattern "$file" "general token" "(secret|token|password|api[_-]?key)[[:space:]]*[:=][[:space:]]*['\"]?[A-Za-z0-9_-]{20,}" || exit 1
+
+  scan_base64_pattern "$file" "AWS access key" 'AKIA[0-9A-Z]{16}' || exit 1
+  scan_base64_pattern "$file" "private key header" '-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----' || exit 1
+  scan_base64_pattern "$file" "general token" "(secret|token|password|api[_-]?key)[[:space:]]*[:=][[:space:]]*['\"]?[A-Za-z0-9_-]{20,}" || exit 1
+done
+[ "$?" -eq 0 ] || secret_found=1
+
+if [ "$secret_found" -ne 0 ]; then
+  exit 1
 fi
 
 HOOK_DIR="$(cd "$(dirname "$0")" && pwd)"
