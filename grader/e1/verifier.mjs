@@ -27,7 +27,7 @@ function commandResult(executable, args, cwd, command) {
   const result = spawnSync(executable, args, { cwd, encoding: "utf8", timeout: TIMEOUT_MS, windowsHide: true });
   const output = `${String(result.stdout || "")}\n${String(result.stderr || "")}`;
   const lines = output.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
-  const passMatches = [...output.matchAll(/\bPASS\s+(\d+)\b/g)];
+  const passMatches = [...output.matchAll(/(?:\bPASS\s+|\bcaught=)(\d+)\b/g)];
   return {
     command,
     exit_code: result.status ?? null,
