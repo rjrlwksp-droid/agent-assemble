@@ -449,6 +449,8 @@ function main() {
       const configured = git(clone, args);
       if (configured.exit_code !== 0 || configured.execution_error) throw new Error(`clone configuration failed: ${configured.summary_line || configured.execution_error || "git config failed"}`);
     }
+    const branched = git(clone, ["checkout", "-B", "e1-main"]);
+    if (branched.exit_code !== 0 || branched.execution_error) throw new Error("clone branch checkout failed (detached-HEAD source)");
     const cloneHead = git(clone, ["rev-parse", "HEAD"]);
     if (cloneHead.exit_code !== 0 || cloneHead.execution_error) throw new Error("unable to resolve clone base");
     cloneBase = cloneHead.summary_line;
