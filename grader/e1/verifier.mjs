@@ -9,6 +9,8 @@ import { createHash } from "node:crypto";
 const E1_DIR = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(E1_DIR, "..", "..");
 const TIMEOUT_MS = 120_000;
+// SPEC: 4 families x base+holdout = 8 mutants; controls = 10.
+const HARD_FLOOR = { mutants: 8, families: { policy: 2, evidence: 2, scope: 2, security: 2 }, controls: 10 };
 const CHECKS = {
   run: { command: "node bench/run.mjs", executable: process.execPath, args: ["bench/run.mjs"] },
   regression: { command: "bash bench/regression.sh", executable: "bash", args: ["bench/regression.sh"] },
@@ -28,6 +30,22 @@ function outputDirectory(argv) {
   if (index !== -1 && argv[index + 1]) return resolve(argv[index + 1]);
   const inline = argv.find((arg) => arg.startsWith("--out="));
   return inline ? resolve(inline.slice(6)) : join(tmpdir(), "e1-results");
+}
+
+function expectedManifestArgument(argv) {
+  const index = argv.indexOf("--expected");
+  if (index !== -1) {
+    const value = argv[index + 1];
+    if (!value || value.startsWith("--")) throw new Error("--expected requires a path");
+    return value;
+  }
+  const inline = argv.find((arg) => arg.startsWith("--expected="));
+  if (inline) {
+    const value = inline.slice(11);
+    if (!value) throw new Error("--expected requires a path");
+    return value;
+  }
+  return null;
 }
 
 function canonicalPath(path) {
@@ -133,11 +151,11 @@ function loadEntries(directory) {
     });
 }
 
-function loadCorpusManifest(clone) {
+function loadCorpusManifest(path, source) {
   try {
-    return { ok: true, value: JSON.parse(readFileSync(join(clone, "grader", "e1", "expected.json"), "utf8")) };
+    return { ok: true, source, value: JSON.parse(readFileSync(path, "utf8")) };
   } catch (error) {
-    return { ok: false, error: String(error.message || error) };
+    return { ok: false, source, error: String(error.message || error) };
   }
 }
 
@@ -156,7 +174,7 @@ function sameCounts(expected, actual) {
 
 function validateCorpusManifest(manifest, mutantEntries, controlEntries) {
   if (!manifest.ok || !manifest.value || typeof manifest.value !== "object") {
-    return { ok: false, error: manifest.error || "invalid expected.json" };
+    return { ok: false, source: manifest.source, error: manifest.error || "invalid expected.json" };
   }
   const expectedMutants = manifest.value.mutants;
   const expectedControls = manifest.value.controls;
@@ -167,7 +185,7 @@ function validateCorpusManifest(manifest, mutantEntries, controlEntries) {
     || new Set(expectedMutants.ids).size !== expectedMutants.ids.length || new Set(expectedControls.ids).size !== expectedControls.ids.length
     || expectedMutants.count !== expectedMutants.ids.length || expectedControls.count !== expectedControls.ids.length
     || Object.values(expectedMutants.families).some((count) => !Number.isInteger(count) || count < 0)) {
-    return { ok: false, error: "invalid expected.json" };
+    return { ok: false, source: manifest.source, error: "invalid expected.json" };
   }
   const mutantIds = mutantEntries.map((entry) => entry.value?.id);
   const controlIds = controlEntries.map((entry) => entry.value?.id);
@@ -185,10 +203,24 @@ function validateCorpusManifest(manifest, mutantEntries, controlEntries) {
     && sameIdSet(expectedMutants.ids, mutantIds) && sameIdSet(expectedControls.ids, controlIds)
     && sameCounts(expectedMutants.families, mutantFamilies);
   return {
-    ok,
+    ok, source: manifest.source,
     error: ok ? null : "expected corpus differs from loaded corpus",
     expected: { mutants: expectedMutants.count, controls: expectedControls.count },
     actual: { mutants: mutantEntries.length, controls: controlEntries.length, mutant_families: mutantFamilies },
+  };
+}
+
+function validateCorpusHardFloor(mutantEntries, controlEntries) {
+  const loadedMutants = mutantEntries.filter((entry) => entry.value && typeof entry.value === "object");
+  const loadedControls = controlEntries.filter((entry) => entry.value && typeof entry.value === "object");
+  const families = {};
+  for (const entry of loadedMutants) {
+    const family = entry.value.family;
+    if (typeof family === "string") families[family] = (families[family] || 0) + 1;
+  }
+  return {
+    ok: loadedMutants.length >= HARD_FLOOR.mutants && loadedControls.length >= HARD_FLOOR.controls
+      && Object.entries(HARD_FLOOR.families).every(([family, count]) => (families[family] || 0) >= count),
   };
 }
 
@@ -434,7 +466,8 @@ function main() {
   let cloneBase = null;
   let baseline = {};
   let baselineReport = null;
-  let corpusManifest = { ok: false, error: "corpus manifest was not loaded" };
+  let corpusManifest = { ok: false, source: "in-repo", error: "corpus manifest was not loaded" };
+  let corpusHardFloor = null;
   let checkEnv = null;
   const mutants = [];
   let controls = [];
@@ -459,8 +492,14 @@ function main() {
     checkEnv = evaluationEnvironment(clone);
     const mutantEntries = loadEntries(join(clone, "grader/e1/mutants"));
     const controlEntries = loadEntries(join(clone, "grader/e1/controls"));
-    corpusManifest = validateCorpusManifest(loadCorpusManifest(clone), mutantEntries, controlEntries);
-    if (!corpusManifest.ok) abortReason = "corpus manifest mismatch";
+    const externalExpected = expectedManifestArgument(argv);
+    const manifestSource = externalExpected === null ? "in-repo" : "external";
+    const manifestPath = externalExpected === null ? join(clone, "grader", "e1", "expected.json") : canonicalPath(externalExpected);
+    if (manifestSource === "external" && isInside(realRoot, manifestPath)) throw new Error("refusing --expected inside repository root");
+    corpusManifest = validateCorpusManifest(loadCorpusManifest(manifestPath, manifestSource), mutantEntries, controlEntries);
+    corpusHardFloor = validateCorpusHardFloor(mutantEntries, controlEntries);
+    if (!corpusHardFloor.ok) abortReason = "corpus below hard floor";
+    else if (!corpusManifest.ok) abortReason = "corpus manifest mismatch";
     if (!abortReason) {
       const baselineNames = ["run", "regression"];
       const baselineReplays = [
@@ -518,11 +557,12 @@ function main() {
     const loadErrors = [...mutants, ...controls].filter((entry) => entry.provenance.error).length;
     const indeterminate = [...mutants, ...controls].filter((entry) => entry.verdict === "INDETERMINATE").length;
     const gateReasons = [];
+    if (corpusHardFloor && !corpusHardFloor.ok) gateReasons.push("corpus below hard floor");
     if (!corpusManifest.ok) gateReasons.push("corpus manifest mismatch");
     if (!mutants.every((mutant) => mutant.verdict === "PASS")) gateReasons.push("mutant verdict is not PASS");
     if (!controls.every((control) => control.verdict === "PASS")) gateReasons.push("control verdict is not PASS");
     if (![...mutants, ...controls].every((entry) => entry.replay_stable === true)) gateReasons.push("replay is not stable");
-    if (abortReason !== null) gateReasons.push(`abort: ${abortReason}`);
+    if (abortReason !== null && abortReason !== "corpus below hard floor") gateReasons.push(`abort: ${abortReason}`);
     if (!cloneCleanupSucceeded) gateReasons.push("clone cleanup failed");
     if (!self_integrity.ok) gateReasons.push("self integrity failed");
     if (loadErrors > 0) gateReasons.push("load error present");

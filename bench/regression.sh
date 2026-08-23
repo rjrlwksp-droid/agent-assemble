@@ -6,10 +6,12 @@
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT" || exit 1
 
+mk_tmp(){ node -e "const fs=require('fs'),os=require('os'),p=require('path');process.stdout.write(fs.mkdtempSync(os.tmpdir()+p.sep+'reg-').replace(/\\\\/g,'/'))"; }
+
 TMPDIRS=()
 mk_dirty_repo() {
   local d
-  d=$(cygpath -m "$(mktemp -d)")
+  d=$(mk_tmp)
   git -C "$d" init -q
   printf x >"$d/f.txt"
   git -C "$d" add f.txt
@@ -20,7 +22,7 @@ mk_dirty_repo() {
 }
 mk_nongit_dir() {
   local d
-  d=$(cygpath -m "$(mktemp -d)")
+  d=$(mk_tmp)
   TMPDIRS+=("$d")
   printf '%s' "$d"
 }
@@ -52,9 +54,9 @@ blk=$(printf '\xef\xbb\xbf{"session_id":"%s","cwd":"%s"}' "$S" "$R" | node "$HOO
 
 echo "── G5 경로정규화 (MSYS /c/) ──"
 S="$SID-path"
-printf '{"session_id":"%s","cwd":"C:/Users/허동호/AA","tool_name":"Edit","tool_input":{"file_path":"C:/Users/허동호/AA/bench/route-check.mjs"}}' "$S" | node "$HOOK/post-tool-ledger.mjs" >/dev/null
-printf '{"session_id":"%s","cwd":"C:/Users/허동호/AA","tool_name":"Bash","tool_input":{"command":"node --check /c/Users/허동호/AA/bench/route-check.mjs"},"tool_response":{"is_error":false}}' "$S" | node "$HOOK/post-tool-ledger.mjs" >/dev/null
-cov=$(printf '{"session_id":"%s","cwd":"C:/Users/허동호/AA"}' "$S" | node "$HOOK/done-gate.mjs" | grep -c "no successful covering")
+printf '{"session_id":"%s","cwd":"%s","tool_name":"Edit","tool_input":{"file_path":"%s/bench/route-check.mjs"}}' "$S" "$ROOT" "$ROOT" | node "$HOOK/post-tool-ledger.mjs" >/dev/null
+printf '{"session_id":"%s","cwd":"%s","tool_name":"Bash","tool_input":{"command":"node --check %s/bench/route-check.mjs"},"tool_response":{"is_error":false}}' "$S" "$ROOT" "$ROOT" | node "$HOOK/post-tool-ledger.mjs" >/dev/null
+cov=$(printf '{"session_id":"%s","cwd":"%s"}' "$S" "$ROOT" | node "$HOOK/done-gate.mjs" | grep -c "no successful covering")
 [ "$cov" = "0" ] && ok "MSYS 경로 검증 커버 인정" "통과" || bad "MSYS 경로 미커버" "재발"
 
 echo "── N14 done-gate 순서검사 ──"
@@ -75,11 +77,13 @@ blk=$(printf '{"session_id":"%s","cwd":"%s"}' "$S" "$R" | node "$HOOK/done-gate.
 [ "$blk" = "1" ] && ok "Edit 상태변경 뒤 무검증 → 차단" "block" || bad "Edit 순서검사 미작동" "미차단"
 
 echo "── N24 squash 우회 차단 ──"
-SQ_DIR=$(cygpath -m "$(mktemp -d)")
+SQ_DIR=$(mk_tmp)
 TMPDIRS+=("$SQ_DIR")
 SQ="$SQ_DIR/repo"
 git clone --local --no-hardlinks "$ROOT" "$SQ" 2>/dev/null
 git -C "$SQ" config core.hooksPath bridge/githooks
+git -C "$SQ" config user.email e1@local
+git -C "$SQ" config user.name e1
 B=$(git -C "$SQ" rev-parse --abbrev-ref HEAD)
 git -C "$SQ" checkout -q -b regzz-sq 2>/dev/null
 echo "// reg" >> "$SQ/bridge/hooks/frozen-guard.mjs"
@@ -91,7 +95,7 @@ git -C "$SQ" commit -q -m "reg squash" >/tmp/reg_sq 2>&1; sqrc=$?
 [ "$sqrc" != "0" ] && ok "squash 로 보호경로 커밋 차단" "exit≠0" || bad "squash 우회 재발" "커밋됨"
 
 echo "── N1 pm-write-guard ──"
-blk=$(printf '{"tool_name":"Write","cwd":"C:/Users/허동호/AA","tool_input":{"file_path":"C:/Users/허동호/AA/zznew.mjs","content":"x"}}' | node "$HOOK/pm-write-guard.mjs" | grep -c 'deny\|block')
+blk=$(printf '{"tool_name":"Write","cwd":"%s","tool_input":{"file_path":"%s/zznew.mjs","content":"x"}}' "$ROOT" "$ROOT" | node "$HOOK/pm-write-guard.mjs" | grep -c 'deny\|block')
 [ "$blk" -ge 1 ] && ok "PM 새 소스 쓰기 차단" "deny" || bad "pm-write-guard 무력" "통과"
 
 echo "── N26 done-gate 문자열 오분류 (미해결 추적) ──"

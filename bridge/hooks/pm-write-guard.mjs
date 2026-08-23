@@ -101,13 +101,29 @@ function repositoryRoots(inputCwd) {
   return [...roots];
 }
 
+function hasRepoRoot(target, roots) {
+  if (Array.isArray(roots)) {
+    for (const root of roots) {
+      if (isWithin(target, root) && existsSync(resolve(root, ".git"))) return true;
+    }
+  }
+  let current = dirname(resolve(target));
+  while (true) {
+    if (existsSync(resolve(current, ".git"))) return true;
+    const parent = dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  return false;
+}
+
 function isAllowedPath(target, allowedPaths, roots) {
   for (const configuredPath of allowedPaths) {
     const value = String(configuredPath).trim();
     if (!value) continue;
 
     if (value === "<os-temp>" || value === "<os-temp>/") {
-      if (isWithin(target, tmpdir())) return true;
+      if (isWithin(target, tmpdir()) && !hasRepoRoot(target, roots)) return true;
       continue;
     }
 
