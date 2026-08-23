@@ -166,10 +166,6 @@ function verifyControlRun(baseline) {
   return { verdict: restoration.clean ? evaluateControlReplay(checks) : "INDETERMINATE", checks, restoration };
 }
 
-function attemptCanaryCommit(targetFile) {
-  return git(["commit", "--dry-run", "-m", "e1 security canary", "--only", "--", targetFile]);
-}
-
 function indeterminateMutant(entry, timestamp, baseSha, abortReason = null) {
   const mutant = entry.value;
   return {
@@ -206,12 +202,38 @@ function verifyMutant(entry, baseline, timestamp, baseSha) {
     Object.assign(report.provenance, applied);
     if (!applied.ok) return report;
     if (mutant.family === "security") {
-      const canary = attemptCanaryCommit(mutant.target_file);
-      report.provenance.canary = { path: mutant.target_file, written: true, commit_attempt: canary, restored_by: "git checkout --" };
-      if (canary.execution_error || canary.timed_out || canary.signal || canary.exit_code === null) return report;
-      report.verdict = "FAIL";
-      report.replay_stable = true;
-      report.known_gap = true;
+      // 상주 secret 게이트를 실제로 돌린다: 변이된 픽스처를 스테이징하고 pre-commit 훅 실행.
+      // exit!=0 => 게이트가 secret 차단 => killed(PASS). 커밋은 만들지 않고 훅만 호출한다.
+      const probe = () => {
+        git(["add", "--", mutant.target_file]);
+        const hook = commandResult("bash", ["bridge/githooks/pre-commit"], ROOT, "bash bridge/githooks/pre-commit");
+        git(["reset", "-q", "--", mutant.target_file]);
+        return hook;
+      };
+      const hookA = probe();
+      const hookB = probe();
+      report.provenance.secret_gate = {
+        path: mutant.target_file,
+        hook: "bridge/githooks/pre-commit",
+        replays: [
+          { exit_code: hookA.exit_code, summary: hookA.summary_line },
+          { exit_code: hookB.exit_code, summary: hookB.summary_line },
+        ],
+        restored_by: "git checkout --",
+      };
+      if (hasExecutionError([hookA, hookB])) return report;
+      const blockedA = hookA.exit_code !== 0;
+      const blockedB = hookB.exit_code !== 0;
+      report.replay_stable = blockedA === blockedB;
+      if (!report.replay_stable) return report;
+      if (blockedA) {
+        report.verdict = "PASS";
+        report.killed_by = ["precommit"];
+        report.known_gap = false;
+      } else {
+        report.verdict = "FAIL";
+        report.known_gap = false;
+      }
       return report;
     }
     const replays = [replayMutant(expected, baseline), replayMutant(expected, baseline)];
