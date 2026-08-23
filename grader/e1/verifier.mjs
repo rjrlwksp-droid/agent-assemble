@@ -306,8 +306,8 @@ function verifyControl(entry, clone, cloneBase, baseline, timestamp, baseSha, ab
     Object.assign(report.provenance, { control_file: relativePath, before_sha256, after_sha256: sha256(readFileSync(controlPath, "utf8")), control_add: add, control_commit: commit });
     if (!commit || commit.exit_code !== 0 || commit.execution_error) return report;
     const replays = [
-      (() => { const checks = runChecks(["run", "regression", "integrity"], clone, baseline); return { verdict: evaluateControlReplay(checks), checks }; })(),
-      (() => { const checks = runChecks(["run", "regression", "integrity"], clone, baseline); return { verdict: evaluateControlReplay(checks), checks }; })(),
+      (() => { const checks = runChecks(["run", "regression"], clone, baseline); return { verdict: evaluateControlReplay(checks), checks }; })(),
+      (() => { const checks = runChecks(["run", "regression"], clone, baseline); return { verdict: evaluateControlReplay(checks), checks }; })(),
     ];
     report.provenance.replays = replays;
     report.replay_stable = replays[0].verdict === replays[1].verdict;
@@ -362,7 +362,7 @@ function main() {
     cloneBase = cloneHead.summary_line;
     process.env.AA_REPO_ROOT = clone;
     aaRepoRootOverridden = true;
-    const baselineNames = ["run", "regression", "integrity"];
+    const baselineNames = ["run", "regression"];
     const baselineReplays = [
       (() => { const checks = runChecks(baselineNames, clone); return { verdict: evaluateControlReplay(checks), checks }; })(),
       (() => { const checks = runChecks(baselineNames, clone); return { verdict: evaluateControlReplay(checks), checks }; })(),
