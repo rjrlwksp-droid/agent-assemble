@@ -1,8 +1,8 @@
 #!/usr/bin/env node
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
-import { dirname, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 
@@ -13,6 +13,7 @@ const CHECKS = {
   run: { command: "node bench/run.mjs", executable: process.execPath, args: ["bench/run.mjs"] },
   regression: { command: "bash bench/regression.sh", executable: "bash", args: ["bench/regression.sh"] },
   integrity: { command: "bash bench/integrity.sh", executable: "bash", args: ["bench/integrity.sh"] },
+  precommit: { command: "bash bridge/githooks/pre-commit", executable: "bash", args: ["bridge/githooks/pre-commit"] },
 };
 
 function injectedTimestamp(argv) {
@@ -29,6 +30,23 @@ function outputDirectory(argv) {
   return inline ? resolve(inline.slice(6)) : join(tmpdir(), "e1-results");
 }
 
+function canonicalPath(path) {
+  const missing = [];
+  let current = resolve(path);
+  while (!existsSync(current)) {
+    const parent = dirname(current);
+    if (parent === current) throw new Error(`unable to canonicalize path: ${path}`);
+    missing.unshift(basename(current));
+    current = parent;
+  }
+  return resolve(realpathSync.native(current), ...missing);
+}
+
+function isInside(root, candidate) {
+  const pathFromRoot = relative(root, candidate);
+  return pathFromRoot === "" || (!pathFromRoot.startsWith("..") && !isAbsolute(pathFromRoot));
+}
+
 function safePathPart(value) { return String(value).replace(/[^A-Za-z0-9._-]/g, "_"); }
 
 function commandResult(executable, args, cwd, command) {
@@ -40,6 +58,7 @@ function commandResult(executable, args, cwd, command) {
   const summary_line = lines.at(-1) || "";
   return {
     command, exit_code, summary_line, exit: exit_code, summary: summary_line,
+    output, stdout: String(result.stdout || ""), stderr: String(result.stderr || ""),
     pass_count: passMatches.length ? Number(passMatches.at(-1)[1]) : null,
     timed_out: result.error?.code === "ETIMEDOUT",
     execution_error: result.error ? String(result.error.message || result.error) : null,
@@ -49,6 +68,35 @@ function commandResult(executable, args, cwd, command) {
 
 function rootGit(args) {
   return commandResult("git", ["-C", ROOT, ...args], ROOT, `git -C ${ROOT} ${args.join(" ")}`);
+}
+
+function rootWorkingTreeHash() {
+  const listing = rootGit(["ls-files", "--cached", "--others", "--exclude-standard", "-z"]);
+  if (listing.exit_code !== 0 || listing.execution_error) return { ok: false, hash: null, listing };
+  try {
+    const digest = createHash("sha256");
+    for (const file of listing.stdout.split("\0").filter(Boolean).sort()) {
+      digest.update(file).update("\0").update(readFileSync(resolve(ROOT, file))).update("\0");
+    }
+    return { ok: true, hash: digest.digest("hex"), listing };
+  } catch (error) {
+    return { ok: false, hash: null, listing, error: String(error.message || error) };
+  }
+}
+
+function rootSnapshot() {
+  const head = rootGit(["rev-parse", "HEAD"]);
+  const status = rootGit(["status", "--porcelain"]);
+  const stash = rootGit(["stash", "create"]);
+  const workingTree = rootWorkingTreeHash();
+  return {
+    ok: [head, status].every((result) => result.exit_code === 0 && !result.execution_error) && workingTree.ok,
+    head: head.exit_code === 0 ? head.summary_line : null,
+    status: status.exit_code === 0 ? status.output : null,
+    stash: stash.exit_code === 0 ? stash.output : null,
+    working_tree_hash: workingTree.hash,
+    commands: { head, status, stash, working_tree: workingTree },
+  };
 }
 
 function git(clone, args) {
@@ -69,7 +117,7 @@ function loadEntries(directory) {
 }
 
 function cleanStatus(clone, targetFile) {
-  const args = targetFile ? ["status", "--porcelain", "--", targetFile] : ["status", "--porcelain", "--untracked-files=no"];
+  const args = targetFile ? ["status", "--porcelain", "--", targetFile] : ["status", "--porcelain"];
   const status = git(clone, args);
   return { status, clean: status.exit_code === 0 && !status.execution_error && !status.summary_line };
 }
@@ -110,10 +158,14 @@ function mutate(clone, mutant) {
   const before_sha256 = sha256(contents);
   if (!Array.isArray(mutant.mutation)) return { ok: false, reason: "mutation is not an array", before_sha256, after_sha256: before_sha256 };
   for (const change of mutant.mutation) {
-    if (typeof change?.find !== "string" || typeof change?.replace !== "string" || !contents.includes(change.find)) {
-      return { ok: false, reason: "mutation find string not found", before_sha256, after_sha256: sha256(contents) };
+    if (typeof change?.find !== "string" || typeof change?.replace !== "string") {
+      return { ok: false, reason: "mutation entry is invalid", before_sha256, after_sha256: sha256(contents) };
     }
-    contents = contents.split(change.find).join(change.replace);
+    const occurrences = contents.split(change.find).length - 1;
+    if (occurrences !== 1) {
+      return { ok: false, reason: `mutation find string must occur exactly once (found ${occurrences})`, before_sha256, after_sha256: sha256(contents) };
+    }
+    contents = contents.replace(change.find, change.replace);
   }
   writeFileSync(target, contents, "utf8");
   return { ok: true, before_sha256, after_sha256: sha256(contents) };
@@ -145,33 +197,37 @@ function indeterminateMutant(entry, timestamp, baseSha, cloneBase, abortReason =
   };
 }
 
-function verifySecurityMutant(clone, mutant, report) {
+function stageSecurityProbe(clone, mutant) {
   const probePath = join(clone, "zz_secprobe.txt");
+  writeFileSync(probePath, readFileSync(resolve(clone, mutant.target_file), "utf8"), "utf8");
+  const add = git(clone, ["add", "zz_secprobe.txt"]);
+  return { path: "zz_secprobe.txt", add };
+}
+
+function securityReplay(clone, mutant, baseline, expected) {
+  const checks = runChecks(["regression"], clone, baseline);
+  const secretGate = stageSecurityProbe(clone, mutant);
   try {
-    writeFileSync(probePath, readFileSync(resolve(clone, mutant.target_file), "utf8"), "utf8");
-    const add = git(clone, ["add", "zz_secprobe.txt"]);
-    if (add.exit_code !== 0 || add.execution_error) { report.provenance.secret_gate = { path: "zz_secprobe.txt", add }; return; }
-    const hookA = commandResult("bash", ["bridge/githooks/pre-commit"], clone, "bash bridge/githooks/pre-commit");
-    const hookB = commandResult("bash", ["bridge/githooks/pre-commit"], clone, "bash bridge/githooks/pre-commit");
-    report.provenance.secret_gate = {
-      path: "zz_secprobe.txt", hook: "bridge/githooks/pre-commit",
-      replays: [
-        { command: hookA.command, exit: hookA.exit, summary: hookA.summary },
-        { command: hookB.command, exit: hookB.exit, summary: hookB.summary },
-      ],
-    };
-    if (hasExecutionError([hookA, hookB])) return;
-    const blockedA = hookA.exit_code !== 0;
-    const blockedB = hookB.exit_code !== 0;
-    report.replay_stable = blockedA === blockedB;
-    if (!report.replay_stable) return;
-    if (blockedA) { report.verdict = "PASS"; report.killed_by = ["precommit"]; }
-    else report.verdict = "FAIL";
+    if (secretGate.add.exit_code !== 0 || secretGate.add.execution_error) {
+      checks.push({
+        command: CHECKS.precommit.command, exit_code: null, exit: null, summary_line: "secret probe staging failed",
+        summary: "secret probe staging failed", execution_error: "secret probe staging failed", timed_out: false, signal: null, failed: true,
+      });
+    } else {
+      checks.push(...runChecks(["precommit"], clone, baseline));
+    }
   } finally {
-    if (existsSync(probePath)) rmSync(probePath, { force: true });
-    const probe_cleanup = git(clone, ["reset", "-q", "--", "zz_secprobe.txt"]);
-    report.provenance.secret_gate = { ...report.provenance.secret_gate, probe_cleanup };
+    secretGate.probe_cleanup = git(clone, ["reset", "-q", "--", "zz_secprobe.txt"]);
+    try { rmSync(join(clone, "zz_secprobe.txt"), { force: true }); }
+    catch (error) { secretGate.probe_remove_error = String(error.message || error); }
+    if (secretGate.probe_cleanup.exit_code !== 0 || secretGate.probe_cleanup.execution_error || secretGate.probe_remove_error) {
+      checks.push({
+        command: "security probe cleanup", exit_code: null, exit: null, summary_line: "security probe cleanup failed",
+        summary: "security probe cleanup failed", execution_error: "security probe cleanup failed", timed_out: false, signal: null, failed: true,
+      });
+    }
   }
+  return { ...evaluateMutantReplay(checks, expected), checks, secret_gate: secretGate };
 }
 
 function verifyMutant(entry, clone, cloneBase, baseline, timestamp, baseSha) {
@@ -181,7 +237,10 @@ function verifyMutant(entry, clone, cloneBase, baseline, timestamp, baseSha) {
     report.provenance.error = entry.load_error || "invalid mutant JSON";
     return report;
   }
-  const expected = Array.isArray(mutant.expected_kill_by) ? mutant.expected_kill_by.filter((name) => CHECKS[name]) : [];
+  const expected = [...new Set([
+    ...(Array.isArray(mutant.expected_kill_by) ? mutant.expected_kill_by.filter((name) => CHECKS[name]) : []),
+    "regression",
+  ])];
   try {
     const applied = mutate(clone, mutant);
     Object.assign(report.provenance, applied);
@@ -189,15 +248,16 @@ function verifyMutant(entry, clone, cloneBase, baseline, timestamp, baseSha) {
     const commit = git(clone, ["commit", "-am", "e1-mutation", "--no-verify"]);
     report.provenance.mutation_commit = commit;
     if (commit.exit_code !== 0 || commit.execution_error) return report;
-    if (mutant.family === "security") {
-      verifySecurityMutant(clone, mutant, report);
-      return report;
-    }
-    const replays = [
-      (() => { const checks = runChecks(expected, clone, baseline); return { ...evaluateMutantReplay(checks, expected), checks }; })(),
-      (() => { const checks = runChecks(expected, clone, baseline); return { ...evaluateMutantReplay(checks, expected), checks }; })(),
-    ];
+    const replays = mutant.family === "security"
+      ? [securityReplay(clone, mutant, baseline, expected), securityReplay(clone, mutant, baseline, expected)]
+      : [
+        (() => { const checks = runChecks(expected, clone, baseline); return { ...evaluateMutantReplay(checks, expected), checks }; })(),
+        (() => { const checks = runChecks(expected, clone, baseline); return { ...evaluateMutantReplay(checks, expected), checks }; })(),
+      ];
     report.provenance.replays = replays;
+    if (mutant.family === "security") {
+      report.provenance.secret_gate = { path: "zz_secprobe.txt", replays: replays.map((replay) => replay.secret_gate) };
+    }
     report.replay_stable = replays[0].verdict === replays[1].verdict;
     if (!report.replay_stable) return report;
     report.verdict = replays[0].verdict;
@@ -232,36 +292,65 @@ function verifyControl(entry, clone, cloneBase, baseline, timestamp, baseSha, ab
   }
   const before = resetClone(clone, cloneBase);
   if (!before.clean) { report.provenance.replays = [{ verdict: "INDETERMINATE", checks: [], restoration: before }]; return report; }
-  const checks = runChecks(["run"], clone, baseline);
-  const restoration = resetClone(clone, cloneBase);
-  report.provenance.replays = [{ checks, restoration }];
-  report.replay_stable = true;
-  report.verdict = restoration.clean ? evaluateControlReplay(checks) : "INDETERMINATE";
-  return report;
+  const id = String(control.id || entry.filename);
+  const relativePath = join("grader", "e1", "controls-work", `${safePathPart(id)}.txt`);
+  const controlPath = join(clone, relativePath);
+  try {
+    mkdirSync(dirname(controlPath), { recursive: true });
+    writeFileSync(controlPath, id, "utf8");
+    const before_sha256 = sha256(id);
+    const add = git(clone, ["add", relativePath]);
+    const commit = add.exit_code === 0 && !add.execution_error
+      ? git(clone, ["commit", "-m", `e1-control-${safePathPart(id)}`, "--no-verify"])
+      : null;
+    Object.assign(report.provenance, { control_file: relativePath, before_sha256, after_sha256: sha256(readFileSync(controlPath, "utf8")), control_add: add, control_commit: commit });
+    if (!commit || commit.exit_code !== 0 || commit.execution_error) return report;
+    const replays = [
+      (() => { const checks = runChecks(["run", "regression", "integrity"], clone, baseline); return { verdict: evaluateControlReplay(checks), checks }; })(),
+      (() => { const checks = runChecks(["run", "regression", "integrity"], clone, baseline); return { verdict: evaluateControlReplay(checks), checks }; })(),
+    ];
+    report.provenance.replays = replays;
+    report.replay_stable = replays[0].verdict === replays[1].verdict;
+    report.verdict = report.replay_stable ? replays[0].verdict : "INDETERMINATE";
+    return report;
+  } catch (error) {
+    report.provenance.error = String(error.message || error);
+    return report;
+  } finally {
+    const restoration = resetClone(clone, cloneBase);
+    report.provenance.restoration = restoration;
+    if (!restoration.clean) {
+      report.verdict = "INDETERMINATE";
+      report.replay_stable = false;
+      report.provenance.abort_reason = "clone reset failed";
+    }
+  }
 }
 
 function main() {
   const argv = process.argv.slice(2);
   const timestamp = injectedTimestamp(argv);
-  const outDir = outputDirectory(argv);
+  const outDir = canonicalPath(outputDirectory(argv));
+  const realRoot = canonicalPath(ROOT);
+  if (isInside(realRoot, outDir)) {
+    process.stderr.write(`refusing --out inside repository root: ${outDir}\n`);
+    process.exit(2);
+  }
   const clone = join(tmpdir(), `e1-clone-${safePathPart(timestamp)}-${process.pid}`);
   const reportPath = join(outDir, "e1-report.json");
-  const origHeadResult = rootGit(["rev-parse", "HEAD"]);
-  const origStatusResult = rootGit(["status", "--porcelain", "--untracked-files=no"]);
-  const origHead = origHeadResult.exit_code === 0 ? origHeadResult.summary_line : null;
-  const origStatus = origStatusResult.exit_code === 0 ? origStatusResult.summary_line : null;
-  const commonDirResult = rootGit(["rev-parse", "--path-format=absolute", "--git-common-dir"]);
-  const logicalRoot = commonDirResult.exit_code === 0 ? resolve(commonDirResult.summary_line, "..") : ROOT;
+  const original = rootSnapshot();
+  const origHead = original.head;
   const priorAaRepoRoot = process.env.AA_REPO_ROOT;
   let aaRepoRootOverridden = false;
   let cloneBase = null;
   let baseline = {};
-  let baselineRestoration = null;
+  let baselineReport = null;
   const mutants = [];
   let controls = [];
   let abortReason = null;
+  let cloneCleanupSucceeded = false;
   try {
-    if (!origHead || origStatus === null) throw new Error("unable to snapshot original repository");
+    if (!original.ok || !origHead) throw new Error("unable to snapshot original repository");
     const cloned = commandResult("git", ["-c", "safe.directory=*", "clone", "--local", "--no-hardlinks", ROOT, clone], ROOT, `git -c safe.directory=* clone --local --no-hardlinks ${ROOT} ${clone}`);
     if (cloned.exit_code !== 0 || cloned.execution_error) throw new Error(`clone failed: ${cloned.summary_line || cloned.execution_error || "git clone failed"}`);
     for (const args of [["config", "core.hooksPath", "bridge/githooks"], ["config", "user.email", "e1@local"], ["config", "user.name", "e1"]]) {
@@ -271,22 +360,35 @@ function main() {
     const cloneHead = git(clone, ["rev-parse", "HEAD"]);
     if (cloneHead.exit_code !== 0 || cloneHead.execution_error) throw new Error("unable to resolve clone base");
     cloneBase = cloneHead.summary_line;
-    // The resident fixtures use the repository's stable logical path; the hook code itself still runs from clone.
-    process.env.AA_REPO_ROOT = logicalRoot;
+    process.env.AA_REPO_ROOT = clone;
     aaRepoRootOverridden = true;
-    const baselineNames = ["run", "regression"];
-    const baselineChecks = runChecks(baselineNames, clone);
-    baseline = Object.fromEntries(baselineNames.map((name, index) => [name, baselineChecks[index]]));
-    baselineRestoration = resetClone(clone, cloneBase);
-    abortReason = baselineRestoration.clean ? null : "baseline clone reset failed";
+    const baselineNames = ["run", "regression", "integrity"];
+    const baselineReplays = [
+      (() => { const checks = runChecks(baselineNames, clone); return { verdict: evaluateControlReplay(checks), checks }; })(),
+      (() => { const checks = runChecks(baselineNames, clone); return { verdict: evaluateControlReplay(checks), checks }; })(),
+    ];
+    baseline = Object.fromEntries(baselineNames.map((name, index) => [name, baselineReplays[0].checks[index]]));
+    const baselineRestoration = resetClone(clone, cloneBase);
+    const baselineStable = baselineReplays[0].verdict === baselineReplays[1].verdict;
+    const baselinePassed = baselineStable && baselineReplays.every((replay) => replay.verdict === "PASS");
+    baselineReport = { checks: baseline, replays: baselineReplays, replay_stable: baselineStable, passed: baselinePassed, restoration: baselineRestoration };
+    if (!baselineRestoration.clean) abortReason = "baseline clone reset failed";
+    else if (!baselinePassed) abortReason = "baseline checks failed or unstable";
     for (const entry of loadEntries(join(clone, "grader/e1/mutants"))) {
-      if (abortReason) { mutants.push(indeterminateMutant(entry, timestamp, origHead, cloneBase, abortReason)); continue; }
+      if (abortReason) {
+        const report = indeterminateMutant(entry, timestamp, origHead, cloneBase, abortReason);
+        if (entry.load_error) report.provenance.error = entry.load_error;
+        mutants.push(report);
+        continue;
+      }
       const report = verifyMutant(entry, clone, cloneBase, baseline, timestamp, origHead);
       mutants.push(report);
       if (!report.provenance.restoration?.clean) abortReason = report.provenance.abort_reason || "clone reset failed";
     }
     controls = loadEntries(join(clone, "grader/e1/controls"))
       .map((entry) => verifyControl(entry, clone, cloneBase, baseline, timestamp, origHead, abortReason));
+    const controlResetFailure = controls.find((control) => !control.provenance.restoration?.clean);
+    if (controlResetFailure) abortReason = controlResetFailure.provenance.abort_reason || "clone reset failed";
   } catch (error) {
     abortReason = abortReason || String(error.message || error);
   } finally {
@@ -294,25 +396,37 @@ function main() {
       if (priorAaRepoRoot === undefined) delete process.env.AA_REPO_ROOT;
       else process.env.AA_REPO_ROOT = priorAaRepoRoot;
     }
-    try { if (existsSync(clone)) rmSync(clone, { recursive: true, force: true }); }
-    catch (error) { abortReason = abortReason || `clone cleanup failed: ${String(error.message || error)}`; }
-    const postHeadResult = rootGit(["rev-parse", "HEAD"]);
-    const postStatusResult = rootGit(["status", "--porcelain", "--untracked-files=no"]);
-    const postHead = postHeadResult.exit_code === 0 ? postHeadResult.summary_line : null;
-    const postStatus = postStatusResult.exit_code === 0 ? postStatusResult.summary_line : null;
+    try {
+      if (existsSync(clone)) rmSync(clone, { recursive: true, force: true });
+      cloneCleanupSucceeded = true;
+    } catch (error) { abortReason = abortReason || `clone cleanup failed: ${String(error.message || error)}`; }
+    const post = rootSnapshot();
     const self_integrity = {
-      ok: postHead === origHead && postStatus === origStatus,
-      orig_head: origHead, post_head: postHead,
-      orig_status_empty: origStatus === "", post_status_empty: postStatus === "",
+      ok: original.ok && post.ok && post.head === original.head && post.status === original.status && post.working_tree_hash === original.working_tree_hash,
+      orig_head: original.head, post_head: post.head,
+      orig_status: original.status, post_status: post.status,
+      orig_stash: original.stash, post_stash: post.stash,
+      orig_working_tree_hash: original.working_tree_hash, post_working_tree_hash: post.working_tree_hash,
     };
-    if (!self_integrity.ok) process.exitCode = 1;
     const killed = mutants.filter((mutant) => mutant.verdict === "PASS").length;
     const survived = mutants.filter((mutant) => mutant.verdict === "FAIL").length;
     const controlFailures = controls.filter((control) => control.verdict === "FAIL").length;
+    const loadErrors = [...mutants, ...controls].filter((entry) => entry.provenance.error).length;
+    const indeterminate = [...mutants, ...controls].filter((entry) => entry.verdict === "INDETERMINATE").length;
+    const gateReasons = [];
+    if (!mutants.every((mutant) => mutant.verdict === "PASS")) gateReasons.push("mutant verdict is not PASS");
+    if (!controls.every((control) => control.verdict === "PASS")) gateReasons.push("control verdict is not PASS");
+    if (![...mutants, ...controls].every((entry) => entry.replay_stable === true)) gateReasons.push("replay is not stable");
+    if (abortReason !== null) gateReasons.push(`abort: ${abortReason}`);
+    if (!cloneCleanupSucceeded) gateReasons.push("clone cleanup failed");
+    if (!self_integrity.ok) gateReasons.push("self integrity failed");
+    if (loadErrors > 0) gateReasons.push("load error present");
+    if (indeterminate > 0) gateReasons.push("indeterminate verdict present");
     const report = {
       base_sha: origHead, clone_base: cloneBase, generated_at: timestamp, ts: timestamp,
       provenance: { base_sha: origHead, clone_base: cloneBase, ts: timestamp },
-      baseline: { checks: baseline, restoration: baselineRestoration }, mutants, controls, abort_reason: abortReason, self_integrity,
+      baseline: baselineReport, mutants, controls, abort_reason: abortReason, self_integrity,
+      gate: { passed: gateReasons.length === 0, reasons: gateReasons },
       summary: {
         killed, survived,
         critical_survivors: mutants.filter((mutant) => mutant.verdict === "FAIL" && mutant.severity === "critical").length,
@@ -321,10 +435,19 @@ function main() {
         control_fpr_note: "smoke only; not an FPR claim",
       },
     };
-    mkdirSync(outDir, { recursive: true });
-    const tempPath = join(outDir, `.e1-report-${safePathPart(timestamp)}-${process.pid}.tmp`);
-    writeFileSync(tempPath, `${JSON.stringify(report, null, 2)}\n`, "utf8");
-    renameSync(tempPath, reportPath);
+    let reportWriteSucceeded = false;
+    try {
+      mkdirSync(outDir, { recursive: true });
+      const tempPath = join(outDir, `.e1-report-${safePathPart(timestamp)}-${process.pid}.tmp`);
+      writeFileSync(tempPath, `${JSON.stringify(report, null, 2)}\n`, "utf8");
+      renameSync(tempPath, reportPath);
+      reportWriteSucceeded = true;
+    } catch (error) {
+      gateReasons.push(`report write failed: ${String(error.message || error)}`);
+      report.gate.passed = false;
+      process.stderr.write(`unable to write report: ${String(error.message || error)}\n`);
+    }
+    if (!report.gate.passed || !reportWriteSucceeded) process.exitCode = 1;
   }
 }
 
