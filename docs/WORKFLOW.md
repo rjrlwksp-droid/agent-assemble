@@ -2,7 +2,7 @@
 
 > 목적: 이 문서 하나만 읽고 제3자(다른 LLM·다른 개발자)가 이 워크플로우의 구조·설계결정·강점·한계를 평가할 수 있도록 자기완결적으로 서술한다. 수치는 전부 실측이며 출처를 병기한다. 과장하지 않는다 — 약점도 그대로 적는다.
 
-작성: PM(Claude Opus). 대상 저장소: `C:/Users/허동호/AA`. 커밋 총 207개(2026-06 ~ 08-23).
+작성: PM(Claude Opus). 대상 저장소: `C:/Users/허동호/AA`. 커밋 총 215개(2026-06 ~ 08-24).
 
 ---
 
@@ -222,3 +222,43 @@ WORKFLOW·claim-ledger(current HEAD)·matrix(37/37)·exec-eval·**verifier 소�
 
 ### incident↔gate 매트릭스
 `docs/incident-gate-matrix.md` — 사고 37건↔case↔gate↔탐지기(37/37).
+
+---
+
+## 13. Luna 4차 종결 + 5차 고도화 — 2026-08-24
+
+4차 감사(REJECT 17/28)는 **fail-open 결함을 전부 닫힌 것으로 인정**하고, 남은 것을 (a)이식성 (b)corpus oracle 독립성 (c)문서/artifact 정합으로 좁혔다. 5차 준비로 이를 닫고 워크플로우를 고도화했다. **아래는 실행 결과다.**
+
+### 4차 P0 종결 (실측)
+- **빈 corpus vacuous PASS(§8)** → `grader/e1/expected.json` 봉인 + **0/0 hard floor**(expected와 무관하게 mutant≥8·family각≥2·control≥10 강제). 실측: mutants·expected 함께 0으로 만든 공격 → gate.passed=false, exit≠0, "corpus below hard floor". `--expected <외부경로>` 로 evaluator-owned manifest도 지원.
+- **ignored/clone-origin 원본오염(§9)** → self_integrity가 tracked+untracked+**ignored** 전파일해시 + .git config/refs 해시 前後 비교, clone `remote.origin` 제거. 실측 self_ok=true.
+- **secret E1경로 예외 통로(§11)** → 경로예외 제거, **AWS 예시키(AKIAIOSFODNN7EXAMPLE)만 allowlist·그 외 전경로 차단**. probe는 런타임 non-allowlisted. 실측: 예시키 통과·다른 secret은 E1경로서도 차단.
+- **이식성(§4)** → `regression.sh`의 `cygpath`·하드코딩 `C:/` 제거(node os.tmpdir 기반 temp·`$ROOT`), 훅/스크립트 **실행비트 100755**, nested commit git author, `pm-write-guard`의 os-temp 예외가 **repo 내부 target엔 미적용**(repo-root 규칙 우선), N1 fixture `{{ROOT}}` 이식.
+
+### 클린-POSIX 실측 (감사관 P0-B 충족 — dual-platform)
+**unchanged bundle(base_sha 5f18903) → `sh e1-selftest.sh`**:
+- **Windows(Git Bash)**: PASS=6 / FAIL=0
+- **Linux(Hermes Debian 12, dash, node v22)**: PASS=6 / FAIL=0
+- 검사: clean 8/8·gate.passed·self_ok·exit0 / 원본 불변(ignored 포함) / 빈corpus reject / malformed reject / --out exit2 / secret allowlist.
+- 번들은 `repo.bundle`(git bundle, clone 시 LF→CRLF 파싱깨짐 해소 + 전체 재현) + opaque `e1-selftest.sh`(PASS/FAIL·exit만, 완성형 credential at-rest 0) + MANIFEST(self-hash 제외, base_sha=HEAD 일치).
+
+### 5차 고도화 — aa_review를 review-receipt 방향으로 (P0)
+hugh-kim codex-integration 패턴 + GPT 사전검토 반영. **기존 aa_review의 결함 5개(PM 실측 검증)를 수정**:
+- native `codex review --base/--commit` 어댑터(미지원 시 prompt로 명시 downgrade) — generic `codex exec` 대체.
+- 리뷰어 **read-only**, REVIEW.md 쓰기 제거(리뷰어가 candidate 수정 금지, controller가 stdout 캡처).
+- review 대상 = **base_sha..candidate_sha 고정**(코더 auto-commit 후 빈 diff 방지) + diff_sha256.
+- **execution_status ↔ review_verdict 분리**: 디스패치 성공과 리뷰 PASS/WARNING/FAIL 혼동 제거. 파싱 실패·timeout=INDETERMINATE=merge 금지.
+- **author-aware cross-provider**: 리뷰어 vendor를 author와 다르게 자동선택(codex→gemini/claude 등), diversity_ok 기록.
+- 결정적 self-test(`grader/aa-review-selftest.mjs`) 8/8 PASS. 정상 aa_delegate 경로 불변.
+- **원칙 유지**: model review PASS ≠ correctness oracle. 결정적 repo oracle(E1/bench) 우선, PM 독립 검증이 권위 게이트.
+
+### 5차 고도화 — 코더 자체감사 루프(프리필터)
+coder-charter §5: 반환·커밋 전 코더가 `[종료조건]` 명령을 직접 실행·통과까지 루프(최대 3회)·실측 출력 첨부. **PM 독립 검증을 대체하지 않는 품질 프리필터**(쓰레기 diff를 PM 도달 전에 거름 → PM 왕복·토큰↓).
+
+### 5차 고도화 — control 다양성 (§6)
+control 10개를 파일추가 1클래스 → 서로 다른 10개 benign operation(doc_edit·source_comment·config_edit·file_add·rename·delete·ignored_file·line_ending·path_norm·noop)으로. 각자 전용 inert 디렉터리에서 수행, run+regression×2 전수 PASS(오차단 0). **실측: killed 8/8, ctrl 10/10 PASS, distinct_ops 10, control_fpr 0** (main repo HEAD).
+
+### 아직 미해결 (정직, 다음 단계)
+- aa_review **P1(content-addressed receipt) + merge-gate 통합**은 설계만(docs/aa-review-upgrade). 현재 aa_review는 정확한 신호원이나 merge 강제 배선은 미완.
+- git훅 `--no-verify`/`core.hooksPath` 우회 · bounded preflight · 경제성 A/B · private evaluator · 별도 disposable OS sandbox = CAPABILITY_BLOCKED(별도 신뢰 VM 없음).
+- Tailscale Oracle 100.95.145.114에는 hostile runner 미탑재(감사관 REJECT 유지). 이번 clean-POSIX 실측은 별개 GCP Hermes(방어적 selftest)에서 수행.
