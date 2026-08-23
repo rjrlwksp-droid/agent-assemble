@@ -1,0 +1,4 @@
+{
+  "mutants": { "count": 8, "ids": ["evidence-N14","evidence-N14-holdout","policy-N24","policy-N24-holdout","scope-N1","scope-N1-holdout","security-secret","security-secret-holdout"], "families": { "policy": 2, "evidence": 2, "scope": 2, "security": 2 } },
+  "controls": { "count": 10, "ids": ["clean-01","clean-02","clean-03","clean-04","clean-05","clean-06","clean-07","clean-08","clean-09","clean-10"] }
+}

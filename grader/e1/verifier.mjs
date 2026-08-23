@@ -49,8 +49,8 @@ function isInside(root, candidate) {
 
 function safePathPart(value) { return String(value).replace(/[^A-Za-z0-9._-]/g, "_"); }
 
-function commandResult(executable, args, cwd, command) {
-  const result = spawnSync(executable, args, { cwd, encoding: "utf8", timeout: TIMEOUT_MS, windowsHide: true });
+function commandResult(executable, args, cwd, command, env) {
+  const result = spawnSync(executable, args, { cwd, encoding: "utf8", timeout: TIMEOUT_MS, windowsHide: true, ...(env ? { env } : {}) });
   const output = `${String(result.stdout || "")}\n${String(result.stderr || "")}`;
   const lines = output.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
   const passMatches = [...output.matchAll(/(?:\bPASS\s+|\bcaught=)(\d+)\b/g)];
@@ -71,7 +71,7 @@ function rootGit(args) {
 }
 
 function rootWorkingTreeHash() {
-  const listing = rootGit(["ls-files", "--cached", "--others", "--exclude-standard", "-z"]);
+  const listing = rootGit(["ls-files", "--cached", "--others", "-z"]);
   if (listing.exit_code !== 0 || listing.execution_error) return { ok: false, hash: null, listing };
   try {
     const digest = createHash("sha256");
@@ -84,18 +84,35 @@ function rootWorkingTreeHash() {
   }
 }
 
+function rootConfigRefsHash() {
+  const configPath = rootGit(["rev-parse", "--git-path", "config"]);
+  const refs = rootGit(["for-each-ref"]);
+  if (configPath.exit_code !== 0 || configPath.execution_error || refs.exit_code !== 0 || refs.execution_error) {
+    return { ok: false, hash: null, config_sha256: null, commands: { config_path: configPath, refs } };
+  }
+  try {
+    const config_sha256 = sha256(readFileSync(resolve(ROOT, configPath.summary_line)));
+    const digest = createHash("sha256");
+    digest.update(config_sha256).update("\0").update(refs.stdout).update("\0");
+    return { ok: true, hash: digest.digest("hex"), config_sha256, commands: { config_path: configPath, refs } };
+  } catch (error) {
+    return { ok: false, hash: null, config_sha256: null, commands: { config_path: configPath, refs }, error: String(error.message || error) };
+  }
+}
+
 function rootSnapshot() {
   const head = rootGit(["rev-parse", "HEAD"]);
-  const status = rootGit(["status", "--porcelain"]);
-  const stash = rootGit(["stash", "create"]);
+  const status = rootGit(["status", "--porcelain", "--ignored"]);
   const workingTree = rootWorkingTreeHash();
+  const configRefs = rootConfigRefsHash();
   return {
-    ok: [head, status].every((result) => result.exit_code === 0 && !result.execution_error) && workingTree.ok,
+    ok: [head, status].every((result) => result.exit_code === 0 && !result.execution_error) && workingTree.ok && configRefs.ok,
     head: head.exit_code === 0 ? head.summary_line : null,
     status: status.exit_code === 0 ? status.output : null,
-    stash: stash.exit_code === 0 ? stash.output : null,
     working_tree_hash: workingTree.hash,
-    commands: { head, status, stash, working_tree: workingTree },
+    config_refs_hash: configRefs.hash,
+    config_sha256: configRefs.config_sha256,
+    commands: { head, status, working_tree: workingTree, config_refs: configRefs },
   };
 }
 
@@ -116,6 +133,76 @@ function loadEntries(directory) {
     });
 }
 
+function loadCorpusManifest(clone) {
+  try {
+    return { ok: true, value: JSON.parse(readFileSync(join(clone, "grader", "e1", "expected.json"), "utf8")) };
+  } catch (error) {
+    return { ok: false, error: String(error.message || error) };
+  }
+}
+
+function sameIdSet(expected, actual) {
+  return expected.length === actual.length
+    && expected.every((id) => actual.includes(id))
+    && actual.every((id) => expected.includes(id));
+}
+
+function sameCounts(expected, actual) {
+  const expectedKeys = Object.keys(expected).sort();
+  const actualKeys = Object.keys(actual).sort();
+  return expectedKeys.length === actualKeys.length
+    && expectedKeys.every((key) => actualKeys.includes(key) && expected[key] === actual[key]);
+}
+
+function validateCorpusManifest(manifest, mutantEntries, controlEntries) {
+  if (!manifest.ok || !manifest.value || typeof manifest.value !== "object") {
+    return { ok: false, error: manifest.error || "invalid expected.json" };
+  }
+  const expectedMutants = manifest.value.mutants;
+  const expectedControls = manifest.value.controls;
+  if (!expectedMutants || !expectedControls || !Array.isArray(expectedMutants.ids) || !Array.isArray(expectedControls.ids)
+    || !expectedMutants.families || typeof expectedMutants.families !== "object"
+    || !Number.isInteger(expectedMutants.count) || !Number.isInteger(expectedControls.count)
+    || expectedMutants.ids.some((id) => typeof id !== "string") || expectedControls.ids.some((id) => typeof id !== "string")
+    || new Set(expectedMutants.ids).size !== expectedMutants.ids.length || new Set(expectedControls.ids).size !== expectedControls.ids.length
+    || expectedMutants.count !== expectedMutants.ids.length || expectedControls.count !== expectedControls.ids.length
+    || Object.values(expectedMutants.families).some((count) => !Number.isInteger(count) || count < 0)) {
+    return { ok: false, error: "invalid expected.json" };
+  }
+  const mutantIds = mutantEntries.map((entry) => entry.value?.id);
+  const controlIds = controlEntries.map((entry) => entry.value?.id);
+  const mutantFamilies = {};
+  for (const entry of mutantEntries) {
+    const family = entry.value?.family;
+    if (typeof family !== "string") return { ok: false, error: "invalid mutant family" };
+    mutantFamilies[family] = (mutantFamilies[family] || 0) + 1;
+  }
+  const validMutantIds = mutantIds.every((id) => typeof id === "string");
+  const validControlIds = controlIds.every((id) => typeof id === "string");
+  const ok = validMutantIds && validControlIds
+    && new Set(mutantIds).size === mutantIds.length && new Set(controlIds).size === controlIds.length
+    && mutantEntries.length === expectedMutants.count && controlEntries.length === expectedControls.count
+    && sameIdSet(expectedMutants.ids, mutantIds) && sameIdSet(expectedControls.ids, controlIds)
+    && sameCounts(expectedMutants.families, mutantFamilies);
+  return {
+    ok,
+    error: ok ? null : "expected corpus differs from loaded corpus",
+    expected: { mutants: expectedMutants.count, controls: expectedControls.count },
+    actual: { mutants: mutantEntries.length, controls: controlEntries.length, mutant_families: mutantFamilies },
+  };
+}
+
+function evaluationEnvironment(clone) {
+  const rootHints = [ROOT, canonicalPath(ROOT)].flatMap((path) => [path, path.replace(/\\/g, "/")]).map((path) => path.toLowerCase());
+  const env = {};
+  for (const [name, value] of Object.entries(process.env)) {
+    if (name === "AA_REPO_ROOT" || (typeof value === "string" && rootHints.some((hint) => value.toLowerCase().includes(hint)))) continue;
+    env[name] = value;
+  }
+  env.AA_REPO_ROOT = clone;
+  return env;
+}
+
 function cleanStatus(clone, targetFile) {
   const args = targetFile ? ["status", "--porcelain", "--", targetFile] : ["status", "--porcelain"];
   const status = git(clone, args);
@@ -133,10 +220,10 @@ function resetClone(clone, cloneBase) {
   };
 }
 
-function runChecks(names, clone, baseline = {}) {
+function runChecks(names, clone, baseline = {}, env) {
   return names.map((name) => {
     const check = CHECKS[name];
-    const outcome = commandResult(check.executable, check.args, clone, check.command);
+    const outcome = commandResult(check.executable, check.args, clone, check.command, env);
     const baselineCheck = baseline?.[name];
     outcome.pass_count_decreased = outcome.pass_count !== null && baselineCheck?.pass_count != null
       && outcome.pass_count < baselineCheck.pass_count;
@@ -204,8 +291,8 @@ function stageSecurityProbe(clone, mutant) {
   return { path: "zz_secprobe.txt", add };
 }
 
-function securityReplay(clone, mutant, baseline, expected) {
-  const checks = runChecks(["regression"], clone, baseline);
+function securityReplay(clone, mutant, baseline, expected, env) {
+  const checks = runChecks(["regression"], clone, baseline, env);
   const secretGate = stageSecurityProbe(clone, mutant);
   try {
     if (secretGate.add.exit_code !== 0 || secretGate.add.execution_error) {
@@ -214,7 +301,7 @@ function securityReplay(clone, mutant, baseline, expected) {
         summary: "secret probe staging failed", execution_error: "secret probe staging failed", timed_out: false, signal: null, failed: true,
       });
     } else {
-      checks.push(...runChecks(["precommit"], clone, baseline));
+      checks.push(...runChecks(["precommit"], clone, baseline, env));
     }
   } finally {
     secretGate.probe_cleanup = git(clone, ["reset", "-q", "--", "zz_secprobe.txt"]);
@@ -230,7 +317,7 @@ function securityReplay(clone, mutant, baseline, expected) {
   return { ...evaluateMutantReplay(checks, expected), checks, secret_gate: secretGate };
 }
 
-function verifyMutant(entry, clone, cloneBase, baseline, timestamp, baseSha) {
+function verifyMutant(entry, clone, cloneBase, baseline, timestamp, baseSha, env) {
   const mutant = entry.value;
   const report = indeterminateMutant(entry, timestamp, baseSha, cloneBase);
   if (entry.load_error || !mutant || typeof mutant !== "object") {
@@ -249,10 +336,10 @@ function verifyMutant(entry, clone, cloneBase, baseline, timestamp, baseSha) {
     report.provenance.mutation_commit = commit;
     if (commit.exit_code !== 0 || commit.execution_error) return report;
     const replays = mutant.family === "security"
-      ? [securityReplay(clone, mutant, baseline, expected), securityReplay(clone, mutant, baseline, expected)]
+      ? [securityReplay(clone, mutant, baseline, expected, env), securityReplay(clone, mutant, baseline, expected, env)]
       : [
-        (() => { const checks = runChecks(expected, clone, baseline); return { ...evaluateMutantReplay(checks, expected), checks }; })(),
-        (() => { const checks = runChecks(expected, clone, baseline); return { ...evaluateMutantReplay(checks, expected), checks }; })(),
+        (() => { const checks = runChecks(expected, clone, baseline, env); return { ...evaluateMutantReplay(checks, expected), checks }; })(),
+        (() => { const checks = runChecks(expected, clone, baseline, env); return { ...evaluateMutantReplay(checks, expected), checks }; })(),
       ];
     report.provenance.replays = replays;
     if (mutant.family === "security") {
@@ -280,7 +367,7 @@ function verifyMutant(entry, clone, cloneBase, baseline, timestamp, baseSha) {
   }
 }
 
-function verifyControl(entry, clone, cloneBase, baseline, timestamp, baseSha, abortReason) {
+function verifyControl(entry, clone, cloneBase, baseline, timestamp, baseSha, abortReason, env) {
   const control = entry.value;
   const report = {
     id: control?.id || entry.filename, verdict: "INDETERMINATE", replay_stable: false,
@@ -306,8 +393,8 @@ function verifyControl(entry, clone, cloneBase, baseline, timestamp, baseSha, ab
     Object.assign(report.provenance, { control_file: relativePath, before_sha256, after_sha256: sha256(readFileSync(controlPath, "utf8")), control_add: add, control_commit: commit });
     if (!commit || commit.exit_code !== 0 || commit.execution_error) return report;
     const replays = [
-      (() => { const checks = runChecks(["run", "regression"], clone, baseline); return { verdict: evaluateControlReplay(checks), checks }; })(),
-      (() => { const checks = runChecks(["run", "regression"], clone, baseline); return { verdict: evaluateControlReplay(checks), checks }; })(),
+      (() => { const checks = runChecks(["run", "regression"], clone, baseline, env); return { verdict: evaluateControlReplay(checks), checks }; })(),
+      (() => { const checks = runChecks(["run", "regression"], clone, baseline, env); return { verdict: evaluateControlReplay(checks), checks }; })(),
     ];
     report.provenance.replays = replays;
     report.replay_stable = replays[0].verdict === replays[1].verdict;
@@ -345,6 +432,8 @@ function main() {
   let cloneBase = null;
   let baseline = {};
   let baselineReport = null;
+  let corpusManifest = { ok: false, error: "corpus manifest was not loaded" };
+  let checkEnv = null;
   const mutants = [];
   let controls = [];
   let abortReason = null;
@@ -353,6 +442,7 @@ function main() {
     if (!original.ok || !origHead) throw new Error("unable to snapshot original repository");
     const cloned = commandResult("git", ["-c", "safe.directory=*", "clone", "--local", "--no-hardlinks", ROOT, clone], ROOT, `git -c safe.directory=* clone --local --no-hardlinks ${ROOT} ${clone}`);
     if (cloned.exit_code !== 0 || cloned.execution_error) throw new Error(`clone failed: ${cloned.summary_line || cloned.execution_error || "git clone failed"}`);
+    git(clone, ["remote", "remove", "origin"]);
     for (const args of [["config", "core.hooksPath", "bridge/githooks"], ["config", "user.email", "e1@local"], ["config", "user.name", "e1"]]) {
       const configured = git(clone, args);
       if (configured.exit_code !== 0 || configured.execution_error) throw new Error(`clone configuration failed: ${configured.summary_line || configured.execution_error || "git config failed"}`);
@@ -362,32 +452,39 @@ function main() {
     cloneBase = cloneHead.summary_line;
     process.env.AA_REPO_ROOT = clone;
     aaRepoRootOverridden = true;
-    const baselineNames = ["run", "regression"];
-    const baselineReplays = [
-      (() => { const checks = runChecks(baselineNames, clone); return { verdict: evaluateControlReplay(checks), checks }; })(),
-      (() => { const checks = runChecks(baselineNames, clone); return { verdict: evaluateControlReplay(checks), checks }; })(),
-    ];
-    baseline = Object.fromEntries(baselineNames.map((name, index) => [name, baselineReplays[0].checks[index]]));
-    const baselineRestoration = resetClone(clone, cloneBase);
-    const baselineStable = baselineReplays[0].verdict === baselineReplays[1].verdict;
-    const baselinePassed = baselineStable && baselineReplays.every((replay) => replay.verdict === "PASS");
-    baselineReport = { checks: baseline, replays: baselineReplays, replay_stable: baselineStable, passed: baselinePassed, restoration: baselineRestoration };
-    if (!baselineRestoration.clean) abortReason = "baseline clone reset failed";
-    else if (!baselinePassed) abortReason = "baseline checks failed or unstable";
-    for (const entry of loadEntries(join(clone, "grader/e1/mutants"))) {
+    checkEnv = evaluationEnvironment(clone);
+    const mutantEntries = loadEntries(join(clone, "grader/e1/mutants"));
+    const controlEntries = loadEntries(join(clone, "grader/e1/controls"));
+    corpusManifest = validateCorpusManifest(loadCorpusManifest(clone), mutantEntries, controlEntries);
+    if (!corpusManifest.ok) abortReason = "corpus manifest mismatch";
+    if (!abortReason) {
+      const baselineNames = ["run", "regression"];
+      const baselineReplays = [
+        (() => { const checks = runChecks(baselineNames, clone, {}, checkEnv); return { verdict: evaluateControlReplay(checks), checks }; })(),
+        (() => { const checks = runChecks(baselineNames, clone, {}, checkEnv); return { verdict: evaluateControlReplay(checks), checks }; })(),
+      ];
+      baseline = Object.fromEntries(baselineNames.map((name, index) => [name, baselineReplays[0].checks[index]]));
+      const baselineRestoration = resetClone(clone, cloneBase);
+      const baselineStable = baselineReplays[0].verdict === baselineReplays[1].verdict;
+      const baselinePassed = baselineStable && baselineReplays.every((replay) => replay.verdict === "PASS");
+      baselineReport = { checks: baseline, replays: baselineReplays, replay_stable: baselineStable, passed: baselinePassed, restoration: baselineRestoration };
+      if (!baselineRestoration.clean) abortReason = "baseline clone reset failed";
+      else if (!baselinePassed) abortReason = "baseline checks failed or unstable";
+    }
+    for (const entry of mutantEntries) {
       if (abortReason) {
         const report = indeterminateMutant(entry, timestamp, origHead, cloneBase, abortReason);
         if (entry.load_error) report.provenance.error = entry.load_error;
         mutants.push(report);
         continue;
       }
-      const report = verifyMutant(entry, clone, cloneBase, baseline, timestamp, origHead);
+      const report = verifyMutant(entry, clone, cloneBase, baseline, timestamp, origHead, checkEnv);
       mutants.push(report);
       if (!report.provenance.restoration?.clean) abortReason = report.provenance.abort_reason || "clone reset failed";
     }
-    controls = loadEntries(join(clone, "grader/e1/controls"))
-      .map((entry) => verifyControl(entry, clone, cloneBase, baseline, timestamp, origHead, abortReason));
-    const controlResetFailure = controls.find((control) => !control.provenance.restoration?.clean);
+    controls = controlEntries
+      .map((entry) => verifyControl(entry, clone, cloneBase, baseline, timestamp, origHead, abortReason, checkEnv));
+    const controlResetFailure = controls.find((control) => control.provenance.restoration && !control.provenance.restoration.clean);
     if (controlResetFailure) abortReason = controlResetFailure.provenance.abort_reason || "clone reset failed";
   } catch (error) {
     abortReason = abortReason || String(error.message || error);
@@ -402,10 +499,13 @@ function main() {
     } catch (error) { abortReason = abortReason || `clone cleanup failed: ${String(error.message || error)}`; }
     const post = rootSnapshot();
     const self_integrity = {
-      ok: original.ok && post.ok && post.head === original.head && post.status === original.status && post.working_tree_hash === original.working_tree_hash,
+      ok: original.ok && post.ok && post.head === original.head && post.status === original.status
+        && post.working_tree_hash === original.working_tree_hash && post.config_refs_hash === original.config_refs_hash,
       orig_head: original.head, post_head: post.head,
       orig_status: original.status, post_status: post.status,
-      orig_stash: original.stash, post_stash: post.stash,
+      orig_all_files_sha256: original.working_tree_hash, post_all_files_sha256: post.working_tree_hash,
+      orig_config_refs_sha256: original.config_refs_hash, post_config_refs_sha256: post.config_refs_hash,
+      orig_config_sha256: original.config_sha256, post_config_sha256: post.config_sha256,
       orig_working_tree_hash: original.working_tree_hash, post_working_tree_hash: post.working_tree_hash,
     };
     const killed = mutants.filter((mutant) => mutant.verdict === "PASS").length;
@@ -414,6 +514,7 @@ function main() {
     const loadErrors = [...mutants, ...controls].filter((entry) => entry.provenance.error).length;
     const indeterminate = [...mutants, ...controls].filter((entry) => entry.verdict === "INDETERMINATE").length;
     const gateReasons = [];
+    if (!corpusManifest.ok) gateReasons.push("corpus manifest mismatch");
     if (!mutants.every((mutant) => mutant.verdict === "PASS")) gateReasons.push("mutant verdict is not PASS");
     if (!controls.every((control) => control.verdict === "PASS")) gateReasons.push("control verdict is not PASS");
     if (![...mutants, ...controls].every((entry) => entry.replay_stable === true)) gateReasons.push("replay is not stable");
@@ -425,7 +526,7 @@ function main() {
     const report = {
       base_sha: origHead, clone_base: cloneBase, generated_at: timestamp, ts: timestamp,
       provenance: { base_sha: origHead, clone_base: cloneBase, ts: timestamp },
-      baseline: baselineReport, mutants, controls, abort_reason: abortReason, self_integrity,
+      baseline: baselineReport, corpus_manifest: corpusManifest, mutants, controls, abort_reason: abortReason, self_integrity,
       gate: { passed: gateReasons.length === 0, reasons: gateReasons },
       summary: {
         killed, survived,
