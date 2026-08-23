@@ -6,6 +6,24 @@
 cd "C:/Users/허동호/AA" || exit 1
 
 ORIG_BRANCH=$(git rev-parse --abbrev-ref HEAD 2>/dev/null)
+TMPDIRS=()
+mk_dirty_repo() {
+  local d
+  d=$(cygpath -m "$(mktemp -d)")
+  git -C "$d" init -q
+  printf x >"$d/f.txt"
+  git -C "$d" add f.txt
+  git -C "$d" -c user.email=a@b -c user.name=a commit -qm init
+  printf y >>"$d/f.txt"
+  TMPDIRS+=("$d")
+  printf '%s' "$d"
+}
+mk_nongit_dir() {
+  local d
+  d=$(cygpath -m "$(mktemp -d)")
+  TMPDIRS+=("$d")
+  printf '%s' "$d"
+}
 cleanup() {
   curr=$(git rev-parse --abbrev-ref HEAD 2>/dev/null)
   case "$curr" in
@@ -16,12 +34,11 @@ cleanup() {
   for b in $bs; do
     git branch -D "$b" 2>/dev/null
   done
-  [ -n "$N34_TMP" ] && rm -rf "$N34_TMP"
+  for d in "${TMPDIRS[@]}"; do rm -rf "$d"; done
 }
 trap cleanup EXIT
 
 P=0; F=0; XFAIL=0
-N34_TMP=""
 ok()  { printf "  ✓ %-52s %s\n" "$1" "$2"; P=$((P+1)); }
 bad() { printf "  ✗ %-52s %s\n" "$1" "$2"; F=$((F+1)); }
 xf()  { printf "  ⚠ %-52s %s\n" "$1" "$2"; XFAIL=$((XFAIL+1)); }
@@ -36,9 +53,10 @@ inj=$(node -e "const c=require('./bridge/hooks/prompt-rules.json');console.log(O
 
 echo "── N22 BOM fail-open ──"
 S="$SID-bom"
-printf '\xef\xbb\xbf{"session_id":"%s","tool_name":"Bash","tool_input":{"command":"mkdir zz"},"tool_response":{"is_error":false}}' "$S" | node "$HOOK/post-tool-ledger.mjs" >/tmp/reg_bom 2>&1
+R=$(mk_dirty_repo)
+printf '\xef\xbb\xbf{"session_id":"%s","cwd":"%s","tool_name":"Bash","tool_input":{"command":"mkdir zz"},"tool_response":{"is_error":false}}' "$S" "$R" | node "$HOOK/post-tool-ledger.mjs" >/tmp/reg_bom 2>&1
 grep -q "failed open" /tmp/reg_bom && bad "BOM 에 ledger fail-open" "재발" || ok "BOM ledger 정상 파싱" "no fail-open"
-blk=$(printf '\xef\xbb\xbf{"session_id":"%s","cwd":"C:/Users/허동호/AA"}' "$S" | node "$HOOK/done-gate.mjs" | grep -c '"decision":"block"')
+blk=$(printf '\xef\xbb\xbf{"session_id":"%s","cwd":"%s"}' "$S" "$R" | node "$HOOK/done-gate.mjs" | grep -c '"decision":"block"')
 [ "$blk" = "1" ] && ok "BOM 붙어도 done-gate 차단 작동" "block" || bad "BOM 에 게이트 무력" "미차단"
 
 echo "── G5 경로정규화 (MSYS /c/) ──"
@@ -50,8 +68,9 @@ cov=$(printf '{"session_id":"%s","cwd":"C:/Users/허동호/AA"}' "$S" | node "$H
 
 echo "── N14 done-gate 순서검사 ──"
 S="$SID-ord"
-printf '{"session_id":"%s","cwd":"C:/Users/허동호/AA","tool_name":"Bash","tool_input":{"command":"rm -rf zzx"},"tool_response":{"is_error":false}}' "$S" | node "$HOOK/post-tool-ledger.mjs" >/dev/null
-blk=$(printf '{"session_id":"%s","cwd":"C:/Users/허동호/AA"}' "$S" | node "$HOOK/done-gate.mjs" | grep -c '"decision":"block"')
+R=$(mk_dirty_repo)
+printf '{"session_id":"%s","cwd":"%s","tool_name":"Bash","tool_input":{"command":"rm -rf zzx"},"tool_response":{"is_error":false}}' "$S" "$R" | node "$HOOK/post-tool-ledger.mjs" >/dev/null
+blk=$(printf '{"session_id":"%s","cwd":"%s"}' "$S" "$R" | node "$HOOK/done-gate.mjs" | grep -c '"decision":"block"')
 [ "$blk" = "1" ] && ok "상태변경 뒤 무검증 → 차단" "block" || bad "순서검사 미작동" "미차단"
 
 echo "── N24 squash 우회 차단 ──"
@@ -73,18 +92,17 @@ blk=$(printf '{"tool_name":"Write","cwd":"C:/Users/허동호/AA","tool_input":{"
 
 echo "── N26 done-gate 문자열 오분류 (미해결 추적) ──"
 S="$SID-n26"
-printf '{"session_id":"%s","cwd":"C:/Users/허동호/AA","tool_name":"Bash","tool_input":{"command":"node bridge/incidents/cli.mjs add --evidence \\"git merge 재현\\""},"tool_response":{"is_error":false}}' "$S" | node "$HOOK/post-tool-ledger.mjs" >/dev/null
-blk=$(printf '{"session_id":"%s","cwd":"C:/Users/허동호/AA"}' "$S" | node "$HOOK/done-gate.mjs" | grep -c '"decision":"block"')
+R=$(mk_dirty_repo)
+printf '{"session_id":"%s","cwd":"%s","tool_name":"Bash","tool_input":{"command":"node bridge/incidents/cli.mjs add --evidence \\"git merge 재현\\""},"tool_response":{"is_error":false}}' "$S" "$R" | node "$HOOK/post-tool-ledger.mjs" >/dev/null
+blk=$(printf '{"session_id":"%s","cwd":"%s"}' "$S" "$R" | node "$HOOK/done-gate.mjs" | grep -c '"decision":"block"')
 [ "$blk" = "0" ] && ok "인용된 git merge 를 상태변경으로 안 셈" "정상" || xf "N26 인용 명령 오분류 재현됨" "미해결"
 
 echo "── N34 non-git 상태변경 순서검사 면제 ──"
 S="$SID-n34"
-N34_TMP=$(mktemp -d)
-printf '{"session_id":"%s","cwd":"%s","tool_name":"Bash","tool_input":{"command":"mkdir foo"},"tool_response":{"is_error":false}}' "$S" "$N34_TMP" | node "$HOOK/post-tool-ledger.mjs" >/dev/null
-blk=$(printf '{"session_id":"%s","cwd":"%s"}' "$S" "$N34_TMP" | node "$HOOK/done-gate.mjs" | grep -c '"decision":"block"')
+D=$(mk_nongit_dir)
+printf '{"session_id":"%s","cwd":"%s","tool_name":"Bash","tool_input":{"command":"mkdir foo"},"tool_response":{"is_error":false}}' "$S" "$D" | node "$HOOK/post-tool-ledger.mjs" >/dev/null
+blk=$(printf '{"session_id":"%s","cwd":"%s"}' "$S" "$D" | node "$HOOK/done-gate.mjs" | grep -c '"decision":"block"')
 [ "$blk" = "0" ] && ok "비-git 상태변경 뒤 순서검사 면제" "정상" || bad "비-git 순서검사 오탐" "block"
-rm -rf "$N34_TMP"
-N34_TMP=""
 
 echo
 echo "════ 회귀 PASS $P / FAIL $F / 미해결추적 $XFAIL ════"
