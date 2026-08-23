@@ -413,12 +413,33 @@ async function summarizeDiff(worktree, baseCommit) {
 
 // ─── dispatchChainEntry ──────────────────────────────────────────────────────
 // Dispatches ONE chain entry (tier). Returns { result, worktree, branch, verdict, diffInfo, rawTail }.
+async function inspectDestRepo(cwd) {
+  const [head, status] = await Promise.all([
+    runGit(cwd, ['rev-parse', 'HEAD']),
+    runGit(cwd, ['status', '--porcelain=v1', '-z', '--untracked-files=all']),
+  ]);
+  return {
+    head: head.code === 0 ? head.stdout.trim() : null,
+    dirty: status.code === 0 ? Boolean(status.stdout) : null,
+  };
+}
+
 async function dispatchChainEntry(entry, agentId, task, cwd, sessionId, timerOpts) {
   const { vendor, model, effort, cliModel } = entry;
   const tierId = `${agentId}-${vendor}-${(model || '').replace(/[^a-zA-Z0-9]/g, '_').slice(0, 20)}`;
-  const base = await runGit(cwd, ['rev-parse', 'HEAD']);
-  const baseCommit = base.code === 0 ? base.stdout.trim() : null;
+  const destBefore = await inspectDestRepo(cwd);
+  const baseCommit = destBefore.head;
   const coderTask = composeCoderPrompt(task);
+  const finalize = async dispatched => {
+    const destAfter = await inspectDestRepo(cwd);
+    const headChanged = Boolean(destBefore.head && destAfter.head && destBefore.head !== destAfter.head);
+    const newlyDirty = destBefore.dirty === false && destAfter.dirty === true;
+    const escaped = headChanged || newlyDirty;
+    const escapeDetail = escaped
+      ? `Isolation escape detected: dest main changed during coder execution (${headChanged ? 'HEAD changed' : 'worktree became dirty'}).`
+      : null;
+    return { ...dispatched, baseCommit, escaped, escapeDetail };
+  };
 
   if (vendor === 'antigravity') {
     const tierObj = {
@@ -428,27 +449,26 @@ async function dispatchChainEntry(entry, agentId, task, cwd, sessionId, timerOpt
       cliModel: cliModel || model || '',
       effort: effort || null,
     };
-    return { ...await dispatchAgy(tierObj, coderTask, cwd, sessionId, computeDiff, timerOpts), baseCommit };
+    return finalize(await dispatchAgy(tierObj, coderTask, cwd, sessionId, computeDiff, timerOpts));
   }
 
   if (vendor === 'codex') {
     const tierObj = { id: tierId, vendor, model: model || 'gpt-5.5', effort: effort || null };
-    return { ...await dispatchCodex(tierObj, coderTask, cwd, sessionId, computeDiff, timerOpts), baseCommit };
+    return finalize(await dispatchCodex(tierObj, coderTask, cwd, sessionId, computeDiff, timerOpts));
   }
 
   if (vendor === 'claude') {
     const tierObj = { id: tierId, vendor, model: model || null, effort: effort || null };
-    return { ...await dispatchClaude(tierObj, coderTask, cwd, sessionId, computeDiff, timerOpts), baseCommit };
+    return finalize(await dispatchClaude(tierObj, coderTask, cwd, sessionId, computeDiff, timerOpts));
   }
 
-  return {
+  return finalize({
     result: { code: -1, stdout: '', stderr: `Unknown vendor: ${vendor}`, timedOut: false, idleTimedOut: false, ms: 0 },
     worktree: null, branch: null,
     verdict: { verdict: 'DEAD', reason: `Unknown vendor '${vendor}'`, reset_hint: null },
     diffInfo: { diff: '', files: [] },
-    baseCommit,
     rawTail: '',
-  };
+  });
 }
 
 // ─── shouldFailover ───────────────────────────────────────────────────────────
@@ -644,6 +664,8 @@ async function delegateTask(args) {
       reset_hint: out.verdict.reset_hint,
       worktree: out.worktree,
       branch: out.branch,
+      escaped: out.escaped,
+      escape_detail: out.escapeDetail,
     });
 
     const willFailover = status !== 'SUCCESS' && shouldFailover(verdict) && i < effectiveChain.length - 1;
@@ -674,6 +696,9 @@ async function delegateTask(args) {
   if (!last) return { error: 'No chain entries available.' };
 
   const { out, status, entry } = last;
+  const escapedAttempts = chainAttempts.filter(attempt => attempt.escaped);
+  const escaped = escapedAttempts.length > 0;
+  const escapeDetail = escapedAttempts.map(attempt => attempt.escape_detail).filter(Boolean).join(' ');
   const autoCommit = await autoCommitIfNeeded(out.worktree, out.baseCommit, status);
   const fileDiff = await summarizeDiff(out.worktree, out.baseCommit);
   const recover_cmd  = out.worktree
@@ -703,6 +728,8 @@ async function delegateTask(args) {
     file_diff_warning: fileDiff.warning || undefined,
     auto_commit_warning: autoCommit.warning || undefined,
     committed_by: autoCommit.committedBy,
+    escaped,
+    escape_detail: escapeDetail || null,
     merge_cmd,
     recover_cmd,
     discard_cmd,
@@ -711,11 +738,11 @@ async function delegateTask(args) {
     exit_reason: out.verdict.reason,
     duration_ms: Date.now() - started,
     raw_tail: out.rawTail,
-    note: status === 'SUCCESS'
+    note: `${escaped ? 'WARNING: 격리 이탈 감지: 코더 실행 중 dest main 이 변경됨. ' : ''}${status === 'SUCCESS'
       ? 'Task completed. Review file_diff, then run merge_cmd (aa-recover) to keep isolated changes.'
       : chainAttempts.length > 1
         ? `All ${chainAttempts.length} chain tiers failed. See chain_attempts for details.`
-        : 'Task failed. Inspect raw_tail and exit_reason for details.',
+        : 'Task failed. Inspect raw_tail and exit_reason for details.'}`,
   };
   updateTaskState(taskId, current => current.status === 'KILLED'
     ? current
