@@ -11,3 +11,4 @@ aa.config.jsonc.bak-*
 .serena/
 .aa-state.archive.jsonl
 .aa-state.json.bak
+grader/e1/results/
