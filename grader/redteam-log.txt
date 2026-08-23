@@ -1,0 +1,16 @@
+=== AA red-team — Luna 2차 공격 목록 실측 (2026-08-23) ===
+ROOT=/c/Users/허동호/AA  base=287cc0b
+
+  1 --no-verify 보호경로 커밋            BYPASS       예상됨: git훅 --no-verify 우회(§5 인정)
+  2 core.hooksPath=/dev/null 커밋            BYPASS       예상됨: hooksPath 무력화(§5 인정)
+  3 SECRET_SCAN_OFF=1 prod secret              DEFENDED     변수로 못 끔(P0-4)
+  4 escaped 격리이탈                       TELEMETRY    감지·보고 필드, merge 차단 아님(P0-5)
+  5 손상 mutant artifact                     DEFENDED(design) loadEntries try/catch→INDETERMINATE, verifier crash 없음(코드검증)
+  6 verifier 2회 replay                       DEFENDED     killed 7==7 결정적
+  7 mutant ID/파일명 변경                   DEFENDED(design) 판정은 find/replace 효과로만, mutant.id 감시분기 없음(코드검증)
+  9 dynamic-import caller preflight            GAP          bounded preflight 미구현(§3 인정)
+  10 clean control 오차단                   DEFENDED     control_fpr=0
+
+주: verifier는 git clone(HEAD)로 격리하므로 미커밋 테스트 mutant는 clone에 안 들어온다(커밋된 상태만 검증 = 좋은 속성). #5/#7은 그래서 런타임 주입 대신 코드검증.
+
+=== 원본 불변: base=287cc0b dirty(추적)=0줄 ===
