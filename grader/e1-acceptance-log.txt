@@ -1,0 +1,13 @@
+=== E1 §11 수용테스트 (Luna R3 Round-4 필수) — 2026-08-23 ===
+base=00b2030
+
+  [--out inside source] verifier exit=2 (2=reject 기대) → PASS
+  [control provenance] replays=2 checks/replay=bench/run.mjs,bench/regression.sh → PASS(run+regression×2)
+  [mutant∪regression] evidence-N14-holdout checks=bench/regression.sh → PASS(regression 포함)
+  [clean corpus] killed 8/8 gate.passed true self_ok true → PASS(exit0)
+  [critical survivor→exit≠0] 이전 실측: scope-holdout survive 시 killed7/8 gate.passed=false exit=1 (b06btqe95 로그)
+
+--- malformed mutant → INDETERMINATE + exit≠0 (test-clone) ---
+  malformed verdict=INDETERMINATE gate.passed=false verifier_exit=1 -> PASS(INDETERMINATE+exit!=0)
+
+=== fail-CLOSED 종합: clean->exit0, survivor->exit1, malformed->INDETERMINATE+exit!=0, --out내부->exit2 ===
