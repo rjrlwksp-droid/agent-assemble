@@ -23,7 +23,40 @@ test('duplicate success, missing pass, and error-only provenance are blocked; hi
   const errors = [1, 2, 3].map(pass => ({ ...vote(3, pass, true), error: 'timeout', labels: undefined })); assert.equal(aggregateVotes(errors)[0].status, 'incomplete');
   assert.equal(aggregateVotes([...complete(4), { ...vote(4, 2, true), error: 'timeout', labels: undefined }])[0].labels.BURN_TEST.status, 'unanimous');
 });
-test('audit is deterministic, includes every disagreement, and has no false source-strata claim', () => { const data = [{ fact_id: 'a', source_hash: 'x', status: 'review', labels: { BURN_A: { status: 'review' } } }, { fact_id: 'b', source_hash: 'x', status: 'review', labels: { BURN_A: { status: 'review' } } }, { fact_id: 'c', source_hash: 'y', status: 'unanimous', labels: { BURN_A: { status: 'unanimous' } } }]; const first = stratifiedAuditSample(data, { sampleSize: 1, seed: 'fixed' }); assert.deepEqual(first, stratifiedAuditSample(data, { sampleSize: 1, seed: 'fixed' })); assert.deepEqual(new Set(first.sample.map(item => item.fact_id)), new Set(['a', 'b'])); assert.equal(Object.hasOwn(first.strataCounts, 'source_strata'), false); });
+test('audit keeps every mandatory per-label stratum beyond sampleSize, deduplicates facts, and preserves all reasons', () => {
+  const data = [
+    { fact_id: 'disagree', source_hash: 'd', status: 'review', labels: { LABEL_A: { status: 'review' }, LABEL_B: { status: 'review' } } },
+    { fact_id: 'overlap', source_hash: 'o', status: 'unanimous', labels: { LABEL_A: { status: 'unanimous' }, LABEL_B: { status: 'reject' } } },
+    { fact_id: 'a-positive', source_hash: 'ap', status: 'unanimous', labels: { LABEL_A: { status: 'unanimous' }, LABEL_B: { status: 'unanimous' } } },
+    { fact_id: 'a-negative', source_hash: 'an', status: 'reject', labels: { LABEL_A: { status: 'reject' }, LABEL_B: { status: 'reject' } } },
+    { fact_id: 'a-negative-2', source_hash: 'an2', status: 'reject', labels: { LABEL_A: { status: 'reject' }, LABEL_B: { status: 'reject' } } },
+    { fact_id: 'b-positive', source_hash: 'bp', status: 'unanimous', labels: { LABEL_A: { status: 'reject' }, LABEL_B: { status: 'unanimous' } } },
+    { fact_id: 'b-negative', source_hash: 'bn', status: 'reject', labels: { LABEL_A: { status: 'unanimous' }, LABEL_B: { status: 'reject' } } }
+  ];
+  const first = stratifiedAuditSample(data, { sampleSize: 1, seed: 'fixed' });
+  assert.deepEqual(first, stratifiedAuditSample(data, { sampleSize: 1, seed: 'fixed' }));
+  assert.ok(first.sample.length > 1);
+  assert.ok(first.sample.some(item => item.fact_id === 'disagree'));
+  assert.equal(first.sample.filter(item => item.fact_id === 'overlap').length, 1);
+  assert.deepEqual(first.sample.find(item => item.fact_id === 'overlap').audit_reasons, ['LABEL_A:unanimous_positive', 'LABEL_B:reject_negative']);
+  for (const [label, positiveStatus, negativeStatus] of [['LABEL_A', 'unanimous', 'reject'], ['LABEL_B', 'unanimous', 'reject']]) {
+    for (const status of [positiveStatus, negativeStatus]) {
+      const population = data.filter(item => item.labels[label].status === status).length;
+      const selected = first.sample.filter(item => item.labels[label].status === status).length;
+      assert.equal(selected, population);
+    }
+  }
+});
+test('audit accepts per-label positive and negative quotas', () => {
+  const data = [
+    ...['p1', 'p2', 'p3'].map(fact_id => ({ fact_id, source_hash: fact_id, status: 'unanimous', labels: { LABEL_A: { status: 'unanimous' } } })),
+    ...['n1', 'n2', 'n3'].map(fact_id => ({ fact_id, source_hash: fact_id, status: 'reject', labels: { LABEL_A: { status: 'reject' } } }))
+  ];
+  const result = stratifiedAuditSample(data, { sampleSize: 1, seed: 'fixed', perLabelPositiveQuota: 1, perLabelNegativeQuota: 1 });
+  assert.equal(result.sample.filter(item => item.labels.LABEL_A.status === 'unanimous').length, 1);
+  assert.equal(result.sample.filter(item => item.labels.LABEL_A.status === 'reject').length, 1);
+  assert.equal(result.sample.length, 2);
+});
 test('per-label gate passes 35/35 burn label while another label fails without pooled approval', () => {
   const gold = []; const aggregates = []; for (let i = 0; i < 35; i++) { gold.push({ fact_id: String(i), labels: { BURN_GOOD: true, BURN_BAD: { selected: i === 0 } } }); aggregates.push({ fact_id: String(i), labels: { BURN_GOOD: { status: 'unanimous' }, BURN_BAD: { status: i === 0 ? 'unanimous' : 'reject' } } }); }
   const metrics = evaluateAgainstGold(aggregates, gold); const gates = decideGate(metrics); assert.equal(metrics.per_label.BURN_GOOD.evaluated_predicted_positives, 35); assert.ok(calculateWilsonLower(35, 0) >= .90); assert.equal(gates.per_label.BURN_GOOD.pass, true); assert.equal(gates.per_label.BURN_BAD.pass, false); assert.deepEqual(gates.auto_soft_delete_labels, ['BURN_GOOD']);

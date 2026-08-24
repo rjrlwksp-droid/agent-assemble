@@ -85,21 +85,29 @@ export function aggregateVotes(rows) {
   });
 }
 
-/** Hash-seeded audit sample. All disagreements precede bounded strata sampling. */
+/** Hash-seeded audit sample. Mandatory per-label strata are never truncated. */
 export function stratifiedAuditSample(aggregates, options = {}) {
   if (!Array.isArray(aggregates)) return { sample: [], strataCounts: {} };
   const sampleSize = options.sampleSize ?? 10; const seed = options.seed ?? 'aggregate-label-votes-v1';
-  const hasSourceStratum = aggregates.some(item => isNonEmptyString(item.source_stratum));
-  const selected = new Set(); const sample = []; const strataCounts = { disagreement: 0, label_status: 0, unanimous_deterministic: 0 };
-  if (hasSourceStratum) strataCounts.source_strata = 0;
+  const quota = (value, fallback) => Number.isFinite(value) ? Math.max(0, Math.floor(value)) : fallback;
+  const positiveQuota = quota(options.perLabelPositiveQuota, 35); const negativeQuota = quota(options.perLabelNegativeQuota, 35);
+  const selected = new Set(); const sample = []; const strataCounts = {};
   const ordered = items => [...items].sort((a, b) => stableRank(a, seed).localeCompare(stableRank(b, seed)));
-  const add = (item, reason) => { if (!selected.has(item.fact_id)) { selected.add(item.fact_id); sample.push({ ...item, audit_reason: reason }); strataCounts[reason] = (strataCounts[reason] ?? 0) + 1; } };
+  const add = (item, reason) => {
+    const id = String(item.fact_id);
+    if (!selected.has(id)) { selected.add(id); sample.push({ ...item, audit_reasons: [reason] }); }
+    else { const existing = sample.find(candidate => String(candidate.fact_id) === id); if (!existing.audit_reasons.includes(reason)) existing.audit_reasons.push(reason); }
+    strataCounts[reason] = (strataCounts[reason] ?? 0) + 1;
+  };
   for (const item of ordered(aggregates.filter(item => item.status === 'review' || Object.values(item.labels ?? {}).some(label => label.status === 'review')))) add(item, 'disagreement');
-  const buckets = new Map();
-  for (const item of aggregates) for (const [label, result] of Object.entries(item.labels ?? {})) { const key = `${label}\u0000${result.status}`; if (!buckets.has(key)) buckets.set(key, []); buckets.get(key).push(item); }
-  for (const bucket of buckets.values()) { if (sample.length >= sampleSize) break; const item = ordered(bucket).find(candidate => !selected.has(candidate.fact_id)); if (item) add(item, 'label_status'); }
-  if (hasSourceStratum) { const seen = new Set(); for (const item of ordered(aggregates)) { if (sample.length >= sampleSize || selected.has(item.fact_id) || seen.has(item.source_stratum)) continue; seen.add(item.source_stratum); add(item, 'source_strata'); } }
+  const labelNames = new Set(aggregates.flatMap(item => Object.keys(item.labels ?? {})));
+  for (const label of [...labelNames].sort()) {
+    for (const item of ordered(aggregates.filter(candidate => candidate.labels?.[label]?.status === 'unanimous')).slice(0, positiveQuota)) add(item, `${label}:unanimous_positive`);
+    for (const item of ordered(aggregates.filter(candidate => candidate.labels?.[label]?.status === 'reject')).slice(0, negativeQuota)) add(item, `${label}:reject_negative`);
+  }
+  for (const item of ordered(aggregates.filter(item => item.status === 'incomplete'))) { if (sample.length >= sampleSize) break; add(item, 'incomplete'); }
   for (const item of ordered(aggregates.filter(item => item.status === 'unanimous'))) { if (sample.length >= sampleSize) break; add(item, 'unanimous_deterministic'); }
+  for (const item of ordered(aggregates)) { if (sample.length >= sampleSize) break; add(item, 'deterministic_fill'); }
   return { sample, strataCounts };
 }
 

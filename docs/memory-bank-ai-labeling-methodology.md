@@ -61,7 +61,7 @@
 v2 라벨링 파이프라인은 다음과 같은 8단계로 구성된다.
 
 1. **라벨 가이드 정의 (Label Guide)**: 각 라벨 범주별 엄격한 정의, 명확한 boundary, positive/negative few-shot 예시 명시.
-2. **one-vs-rest binary multi-label 분해**: 각 범주별 독립된 Binary Classification Task로 분해 (계층적 다중 라벨 온톨로지 구성).
+2. **one-vs-rest binary multi-label 분해**: 각 semantic ontology label을 독립된 Binary Classification Task로 분해한다. `OTHER_GENERAL` 같은 fallback은 one-vs-rest 대상 LLM 라벨이 아니다. 아무 specific label도 true가 아니면 해당 fact는 `unlabeled`/implicit other이며, 이를 별도 LLM 라벨로 저장하지 않는다.
 3. **3 prompt variants 생성 및 약지도 실행**: Zhao et al. (2021) 및 Smith et al. (2022)에 입각하여 서로 다른 distinct queries / prompt variant 작성.
 4. **vote aggregation (투표 집계)**: 3개 variant의 결과를 단순 quorum으로 합성한다. 이는 Snorkel의 noisy correlated labeling functions를 추정하는 label model 구현이 아니며, 단일 모델 반복은 독립 annotator 합의가 아니다.
 5. **Stratified Gold Audit (층화 정답 감사)**: Gold dataset (prompt 개발셋과 final holdout 분리) 대조 감사.
@@ -89,6 +89,7 @@ v2 라벨링 파이프라인은 다음과 같은 8단계로 구성된다.
 - **인적 판정 (Human Audit) 대상 selected 표본**:
   - `disagreement 전수`: 3개 prompt variant 간 결과 불일치 항목 전체.
   - `selected 표본`: 각 semantic ontology label(도메인 범주)별 predicted-positive selected 35개 이상 및 predicted-negative selected 35개 이상. 해당 집단이 35개 미만이면 전수 조사한다.
+  - **결정적 층화 방식**: `fact_id`와 `source_hash`의 seeded hash 순위로 각 label의 unanimous predicted-positive와 reject predicted-negative를 각각 최대 35건(모집단이 작으면 전수) 선택한다. 한 fact가 여러 의무 strata에 해당하면 한 번만 선택하고 모든 `audit_reasons`를 보존한다. disagreement는 전수이며, 이 의무 합집합은 `sampleSize`를 넘어도 자르지 않는다. 그 뒤에만 incomplete, unanimous 등으로 목표 sampleSize까지 채운다.
   - `경계 사례 (Boundary Cases)`: 모호한 경계 사례 발생 시 final `사용자 adjudication` 프로세스로 이관하여 최종 판정.
 
 ### 3) v2 승인 요건 (Recoverable Soft-Delete 후보 자격)
@@ -108,7 +109,7 @@ v2 라벨링 파이프라인은 다음과 같은 8단계로 구성된다.
 
 1. **Pre-Burn Snapshot Read-Only 재감사**: 기존 163건을 먼저 복원하지 않고, soft-delete 이전의 pre-burn snapshot을 `read-only` 상태로 유지한 채 재감사를 진행한다.
 2. **False Positive 선별 및 승인 복원**: read-only 재감사를 통해 식별된 `false positive` 항목에 한하여 별도 승인 절차를 거쳐 원본 상태로 `복원`한다.
-3. **one-vs-rest multi-label 분해 적용**: 495건 데이터 전체에 대해 범주별 독립 binary task 적용.
+3. **one-vs-rest multi-label 분해 적용**: 495건 데이터 전체에 대해 specific semantic ontology label별 독립 binary task를 적용한다. 어떤 specific label도 true가 아니면 `unlabeled`/implicit other로 남기며 `OTHER_GENERAL`을 LLM fallback label로 생성하지 않는다.
 4. **3 prompt variants 약지도 집계**: 3개 distinct queries 실행 후 vote aggregation 적용.
 5. **Gold Audit & Active Review**: prompt 개발셋 및 final holdout 대조 감사 실행. disagreement 전수와 각 semantic ontology label의 predicted-positive/negative selected 각 35개 이상(집단이 더 작으면 전수)을 판정한다. 경계 사례는 사용자 adjudication을 수행한다.
 6. **v2 정책 검증 및 이관**: 우리의 운영 정책(empirical precision>=.98, Wilson 95% lower>=.90, evaluated predicted-positive>=35 등) 통과 데이터만 recoverable soft-delete 후보 지정, 미충족은 review 처리.
