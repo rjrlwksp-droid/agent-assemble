@@ -1,0 +1,24 @@
+{
+  "version": "memory-bank-label-policy-v2.0",
+  "labels": {
+    "PERSONAL_HEALTH": "The fact is primarily about the user's own body, symptoms, medical care, medication, diet, exercise, sleep, or personal health routine. Exclude public-health research, generic medical evidence, and device-only discussion without a personal-health claim.",
+    "MOBILITY_VEHICLE": "The fact is primarily about the user's vehicle ownership or use, driving, parking, charging, maintenance, repairs, vehicle purchase, or a personal transport trip. Exclude generic consumer-device discussion and mobility research without a personal vehicle or trip claim.",
+    "LIFE_RELATIONSHIPS": "The fact is primarily about the user's private family, partner, friendship, dating, or interpersonal-life event, preference, or conflict. Exclude public professional contacts, generic communication advice, and organizational relationships.",
+    "CONSUMER_TECH": "The fact is primarily about consumer devices or services such as phones, computers, wearables, trackers, warranties, telecom, audio gear, apps, or user experience. A connected vehicle fact stays MOBILITY_VEHICLE when vehicle use is primary.",
+    "RESEARCH_EVIDENCE": "The fact is primarily about sources, evidence sufficiency, provenance, data availability, methodology, verification, auditability, study design, or evaluating a claim against documents or observations.",
+    "PRODUCTIVITY_AUTOMATION": "The fact is primarily about workflows, scheduling, task systems, scripts, prompts, spreadsheets, deployment, document processing, UI automation, newsletters, or other repeatable work automation.",
+    "OTHER_GENERAL": "Select only when none of the other semantic labels is substantively supported by the fact. Do not use merely because more than one specific label applies."
+  },
+  "burnLabels": [
+    "PERSONAL_HEALTH",
+    "MOBILITY_VEHICLE",
+    "LIFE_RELATIONSHIPS"
+  ],
+  "minPrecision": 0.98,
+  "minWilsonLower": 0.90,
+  "minPredictedPositives": 35,
+  "auditOptions": {
+    "sampleSize": 120,
+    "seed": "memory-bank-general-495-v2"
+  }
+}
