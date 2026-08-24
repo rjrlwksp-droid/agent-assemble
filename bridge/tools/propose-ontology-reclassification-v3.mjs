@@ -236,14 +236,28 @@ function extractContent(body) {
 }
 async function emit(path, row) { await mkdir(dirname(path), { recursive: true }); await appendFile(path, `${JSON.stringify(row)}\n`, 'utf8'); }
 
+function provenanceKey(row) {
+  return `${row.fact_id}\u0000${row.source_hash}\u0000${row.model}\u0000${row.prompt_version}\u0000${row.taxonomy_hash}\u0000${row.candidates_hash}`;
+}
+function hasProvenance(row) {
+  return row && typeof row === 'object' && (typeof row.fact_id === 'string' || (typeof row.fact_id === 'number' && Number.isFinite(row.fact_id))) && [
+    'source_hash', 'model', 'prompt_version', 'taxonomy_hash', 'candidates_hash',
+  ].every((key) => typeof row[key] === 'string' && row[key].length > 0);
+}
+function validResolution(row) {
+  return row?.resolution && typeof row.resolution === 'object' && ['eligible_proposal', 'review'].includes(row.resolution.status);
+}
+
 async function priorState(path) {
-  const passes = new Map(); const outcomes = new Set();
+  const passes = new Map(); const outcomes = new Map();
   try {
     for (const line of (await readFile(path, 'utf8')).split(/\r?\n/).filter(Boolean)) {
       try {
-        const row = JSON.parse(line); const baseKey = `${row.fact_id}\u0000${row.source_hash}\u0000${row.model}\u0000${row.prompt_version}`;
-        if (row.proposal && !row.error && Number.isInteger(row.pass)) passes.set(`${baseKey}\u0000${row.pass}`, row);
-        if (row.resolution) outcomes.add(baseKey);
+        const row = JSON.parse(line);
+        if (!hasProvenance(row)) continue;
+        const baseKey = provenanceKey(row);
+        if (row.proposal && !row.error && Number.isInteger(row.pass) && typeof row.prompt_strategy === 'string' && typeof row.prompt_hash === 'string') passes.set(`${baseKey}\u0000${row.pass}`, row);
+        if (validResolution(row)) outcomes.set(baseKey, row.resolution);
       } catch { /* malformed historical lines are not trusted */ }
     }
   } catch (error) { if (error.code !== 'ENOENT') throw error; }
@@ -262,25 +276,29 @@ export async function runPasses(options) {
   const manifest = options.manifestData ?? JSON.parse(await readFile(options.manifest, 'utf8'));
   const facts = Array.isArray(manifest?.facts) ? manifest.facts : fail('manifest must contain facts array');
   const taxonomy = parseTaxonomy(options.taxonomyData ?? JSON.parse(await readFile(options.taxonomy, 'utf8')));
-  const state = options.resume ? await priorState(options.out) : { passes: new Map(), outcomes: new Set() };
+  const taxonomyHash = stableHash(taxonomy);
+  const state = options.resume ? await priorState(options.out) : { passes: new Map(), outcomes: new Map() };
   const fetcher = options.fetch ?? fetch;
   let written = 0; let skipped = 0; let eligible = 0; let review = 0;
   for (const fact of facts) {
     const factId = fact.id ?? fact.fact_id;
     if (factId === undefined || factId === null || !text(fact.text ?? fact.fact)) fail('every fact needs id or fact_id and text or fact');
-    const hash = sourceHash(fact); const baseKey = `${factId}\u0000${hash}\u0000${options.model}\u0000${PROMPT_VERSION}`;
+    const hash = sourceHash(fact);
     const candidates = candidatesFor(fact, taxonomy);
+    const candidatesHash = stableHash({ candidates: candidates ?? null });
+    const base = { fact_id: factId, source_hash: hash, model: options.model, prompt_version: PROMPT_VERSION, taxonomy_hash: taxonomyHash, candidates_hash: candidatesHash };
+    const baseKey = provenanceKey(base);
     const rows = [];
     for (let pass = 1; pass <= 3; pass += 1) {
-      const existing = state.passes.get(`${baseKey}\u0000${pass}`);
-      if (existing) { rows.push(existing); skipped += 1; continue; }
-      const base = { fact_id: factId, source_hash: hash, model: options.model, prompt_version: PROMPT_VERSION, pass, timestamp: new Date().toISOString() };
       if (!candidates) {
-        await emit(options.out, { ...base, prompt_strategy: STRATEGIES[pass - 1][0], error: { message: 'bounded valid candidates are required; routed to review' } }); written += 1;
+        await emit(options.out, { ...base, pass, timestamp: new Date().toISOString(), prompt_strategy: STRATEGIES[pass - 1][0], error: { message: 'bounded valid candidates are required; routed to review' } }); written += 1;
         continue;
       }
       const { prompt, schema, promptStrategy } = buildPrompt({ fact, candidates, domainNames: taxonomy.domains.map((domain) => domain.name), pass });
-      const completeBase = { ...base, prompt_strategy: promptStrategy, prompt_hash: stableHash({ prompt_version: PROMPT_VERSION, prompt, model: options.model }) };
+      const promptHash = stableHash({ prompt_version: PROMPT_VERSION, prompt, model: options.model });
+      const existing = state.passes.get(`${baseKey}\u0000${pass}`);
+      if (existing?.prompt_strategy === promptStrategy && existing.prompt_hash === promptHash) { rows.push(existing); skipped += 1; continue; }
+      const completeBase = { ...base, pass, timestamp: new Date().toISOString(), prompt_strategy: promptStrategy, prompt_hash: promptHash };
       try {
         const headers = { 'content-type': 'application/json' }; if (options.apiKey) headers.authorization = `Bearer ${options.apiKey}`;
         const response = await fetcher(options.endpoint, { method: 'POST', headers, signal: AbortSignal.timeout(options.timeoutMs ?? 120000), body: JSON.stringify({ model: options.model, messages: [{ role: 'user', content: prompt }], response_format: { type: 'json_schema', json_schema: { name: 'ontology_proposal', strict: true, schema } } }) });
@@ -291,12 +309,17 @@ export async function runPasses(options) {
     }
     const complete = [1, 2, 3].map((pass) => state.passes.get(`${baseKey}\u0000${pass}`)).filter(Boolean);
     if (complete.length !== 3 || !candidates) { review += 1; continue; }
-    if (state.outcomes.has(baseKey)) { if (sameAssignment(complete)) eligible += 1; else review += 1; continue; }
+    const historicalResolution = state.outcomes.get(baseKey);
+    if (historicalResolution) {
+      if (historicalResolution.status === 'eligible_proposal') eligible += 1;
+      else review += 1;
+      continue;
+    }
     const resolution = sameAssignment(complete)
       ? { status: 'eligible_proposal', eligible_proposal: complete[0].proposal, agreement_hash: stableHash(complete.map((row) => ({ domain: row.proposal.domain, category: row.proposal.category, assignment_mode: row.proposal.assignment_mode }))) }
       : { status: 'review', reason: '3-pass-assignment-disagreement' };
-    await emit(options.out, { fact_id: factId, source_hash: hash, model: options.model, prompt_version: PROMPT_VERSION, timestamp: new Date().toISOString(), resolution });
-    state.outcomes.add(baseKey); written += 1; if (resolution.status === 'eligible_proposal') eligible += 1; else review += 1;
+    await emit(options.out, { ...base, timestamp: new Date().toISOString(), resolution });
+    state.outcomes.set(baseKey, resolution); written += 1; if (resolution.status === 'eligible_proposal') eligible += 1; else review += 1;
   }
   return { facts: facts.length, written, skipped, eligible, review };
 }
