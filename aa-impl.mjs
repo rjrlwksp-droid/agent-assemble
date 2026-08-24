@@ -1368,7 +1368,21 @@ function reviewStatus(reviewVerdict) {
   return reviewVerdict === 'PASS' || reviewVerdict === 'WARNING' ? 'SUCCESS' : 'FAIL';
 }
 
-async function snapshotReviewTree(worktree) {
+async function gitMetaDigest(repo) {
+  const parts = [];
+  for (const args of [
+    ['rev-parse', 'HEAD'],
+    ['for-each-ref', '--format=%(refname) %(objectname)'],
+    ['config', '--local', '--list'],
+    ['status', '--porcelain=v1', '--untracked-files=all'],
+  ]) {
+    const r = await runGit(repo, args);
+    parts.push(args.join(' ') + '\n' + (r.stdout || ''));
+  }
+  return createHash('sha256').update(parts.join('\0')).digest('hex');
+}
+
+export async function snapshotReviewTree(worktree) {
   const groups = [
     ['tracked', ['ls-files', '-z']],
     ['untracked', ['ls-files', '-z', '-o', '--exclude-standard']],
@@ -1386,14 +1400,15 @@ async function snapshotReviewTree(worktree) {
     }
     hashes[name] = digest.digest('hex');
   }
+  hashes.gitmeta = await gitMetaDigest(worktree);
   return hashes;
 }
 
-function reviewSnapshotsMatch(before, after) {
-  return ['tracked', 'untracked', 'ignored'].every(group => before[group] === after[group]);
+export function reviewSnapshotsMatch(before, after) {
+  return ['tracked', 'untracked', 'ignored', 'gitmeta'].every(group => before[group] === after[group]);
 }
 
-async function createReviewClone(target, candidateSha) {
+export async function createReviewClone(target, candidateSha) {
   const root = mkdtempSync(join(tmpdir(), 'aa-review-'));
   const clone = join(root, 'candidate');
   const cloned = await runProc('git', ['clone', '--no-local', '--no-checkout', target, clone], {
@@ -1408,6 +1423,12 @@ async function createReviewClone(target, candidateSha) {
   if (checkout.code !== 0 || head.code !== 0 || head.stdout.trim() !== candidateSha) {
     rmSync(root, { recursive: true, force: true });
     throw new Error(`Review clone HEAD does not match candidate_sha ${candidateSha}.`);
+  }
+  const rm = await runGit(clone, ['remote', 'remove', 'origin']);
+  const remotes = await runGit(clone, ['remote']);
+  if (rm.code !== 0 || remotes.stdout.trim()) {
+    rmSync(root, { recursive: true, force: true });
+    throw new Error('Review clone origin not neutralized.');
   }
   return { root, clone };
 }
