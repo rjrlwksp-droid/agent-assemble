@@ -48,3 +48,6 @@
 
 ## R7 현행 (2026-08-24, HEAD 2264077 / 커밋 218)
 aa_review를 real gate로 승격(native review 도달·리뷰어 disposable clone 격리·task-binding·content-addressed receipt·aa-recover 위험도별 merge-gate). fake-CLI e2e 15/15. 개별 수치는 §13/현재 bench로 대체.
+
+## 커밋수 표기 원칙 (감사관 반복지적 근본해결)
+문서에 커밋 총수를 하드코딩하면 다음 커밋 즉시 stale 이 된다(R4 187vs204, R6 215vs216, R7 218vs221 실측). 따라서 **커밋수의 권위는 번들 MANIFEST(생성 시점 계측)와 `git rev-list --count HEAD`** 이며, 서술 문서에는 박지 않는다.
