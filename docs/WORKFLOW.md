@@ -262,3 +262,25 @@ control 10개를 파일추가 1클래스 → 서로 다른 10개 benign operatio
 - aa_review **P1(content-addressed receipt) + merge-gate 통합**은 설계만(docs/aa-review-upgrade). 현재 aa_review는 정확한 신호원이나 merge 강제 배선은 미완.
 - git훅 `--no-verify`/`core.hooksPath` 우회 · bounded preflight · 경제성 A/B · private evaluator · 별도 disposable OS sandbox = CAPABILITY_BLOCKED(별도 신뢰 VM 없음).
 - Tailscale Oracle 100.95.145.114에는 hostile runner 미탑재(감사관 REJECT 유지). 이번 clean-POSIX 실측은 별개 GCP Hermes(방어적 selftest)에서 수행.
+
+---
+
+## 14. R7 — aa_review를 real review gate로 (Luna 6차 대응) — 2026-08-24
+
+6차 REJECT는 E1·이식성을 개선 인정하고 **"aa_review는 정확한 신호원이지만 진짜 게이트가 아니다"**로 좁혔다. 소스로 검증된 6차 P0 5결함(내가 R6에서 과잉주장한 것)을 닫고 실제 게이트로 승격했다. **아래는 fake Codex CLI로 end-to-end 실측한 결과다.**
+
+### 닫은 6차 P0 (fake-CLI e2e 15/15)
+- **P0-1 native review 도달불가**: `/\b--base\b/.test('--base')`=false(하이픈이 word-char 아님)라 native 분기 사문. → 토큰 판정(`split(/[^A-Za-z0-9_-]+/).includes('--base')`), **실제 매칭 실측**(--base→true, --baseurl→false). *교훈: 정규식이 컴파일되는 것과 실제 문자열에 매칭되는 것은 다르다(내 리뷰 실패).*
+- **P0-2 argv 충돌**: 공식 CLI에서 --base와 prompt가 conflicts_with_all → native는 prompt 미전달, prompt fallback은 별도.
+- **P0-3 candidate 정합**: native 대상은 candidate_sha로 checkout된 리뷰전용 clone, HEAD==candidate assert.
+- **P0-5 리뷰어 read-only**: 전 provider(codex/gemini/claude)를 **disposable clone**에서 실행 + 원본 candidate 前後 전해시 → 수정 감지 시 READ_ONLY_VIOLATION=INDETERMINATE. (기존엔 gemini/claude가 in-place --dangerously-skip-permissions라 read-only 아니었음.)
+- **P0-9 EPIPE**: prompt fallback child early-exit 시 stdin EPIPE를 structured failure로, 프로세스 crash 금지.
+- **P0-7 task-binding**: aa_review({task_id})가 task state에서 base/candidate/worktree/author 조회, HEAD 불일치→INDETERMINATE.
+- **P0-6 receipt+merge 배선**: content-addressed receipt(dest `.git/aa-reviews/<diff_sha256>.json`) + **aa-recover 위험도별 merge-gate** — HIGH-risk(hooks/grader/adapters/aa-impl) diff는 fresh PASS receipt 필수, 없음/stale/FAIL/INDETERMINATE→apply 차단, LOW-risk 통과, `AA_REVIEW_GATE_OFF=1` bypass. **실측: 무receipt·FAIL·stale→차단, PASS→허용, low-risk→통과, bypass 동작.**
+- **P0-4 cross-provider**: reviewer backend/family를 author와 다르게 auto-select(diversity_ok), medium/high에서 diversity false면 INDETERMINATE.
+
+### 정직하게 아직 (과잉주장 안 함)
+- **fake CLI 검증**: e2e 15/15는 fake Codex CLI로 argv·게이트·격리를 실측한 것. **실모델 dispatch와 감사관 20-test 전수는 미완**(15개).
+- **P0-10 self-audit receipt**: 코더 self-loop는 charter §5 **SOFT prefilter**로 표기(HARD machine receipt·PM replay 미구현).
+- **control 라벨**: 명목 10 operation이나 git-behavior class는 그보다 적음(SPEC caveat), control_fpr=0=smoke.
+- git훅 우회·경제성 A/B·private eval·별도 sandbox=CAPABILITY_BLOCKED.
