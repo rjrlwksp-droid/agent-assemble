@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -16,6 +16,10 @@ const fakeLog = join(temp, 'fake.log');
 
 function git(args) {
   return execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8' }).trim();
+}
+
+function gitAt(path, args) {
+  return execFileSync('git', ['-C', path, ...args], { encoding: 'utf8' }).trim();
 }
 
 function check(name, fn) {
@@ -39,7 +43,8 @@ try {
     version: 2, entry: 'pm',
     agents: {
       pm: { role: 'orchestrator', chain: [{ vendor: 'codex' }] },
-      qa: { role: 'worker', review_only: true, chain: [{ vendor: 'codex', model: 'fake-model' }] },
+      qa: { role: 'worker', review_only: true, chain: [{ vendor: 'antigravity', family: 'gemini' }] },
+      qa_codex: { role: 'worker', review_only: true, chain: [{ vendor: 'codex', family: 'codex', model: 'fake-model' }] },
     },
   }));
   process.env.AA_CONFIG = config;
@@ -48,10 +53,34 @@ try {
   process.env.PATH = `${fakeDir}${process.platform === 'win32' ? ';' : ':'}${process.env.PATH || ''}`;
   process.env.FAKE_LOG = fakeLog;
   const { handleToolCall } = await import('../aa-impl.mjs');
+  const { recover } = await import('../bridge/tools/aa-recover.mjs');
   const { supportsCodexReviewBase } = await import('../adapters/codex.mjs');
   const review = () => handleToolCall('aa_review', {
-    agent: 'qa', cwd: repo, base_sha: base, candidate_sha: candidate,
+    agent: 'qa_codex', cwd: repo, base_sha: base, candidate_sha: candidate, ts: '2026-08-24T00:00:00.000Z',
   });
+  const setTask = (taskId, task) => {
+    const state = JSON.parse(readFileSync(process.env.AA_STATE, 'utf8'));
+    state.tasks[taskId] = task;
+    writeFileSync(process.env.AA_STATE, JSON.stringify(state, null, 2));
+  };
+  const makeRecoveryPair = (name, file) => {
+    const dest = join(temp, `${name}-dest`);
+    const worktree = join(temp, `${name}-worktree`);
+    execFileSync('git', ['init', dest]);
+    gitAt(dest, ['config', 'user.name', 'AA E2E']);
+    gitAt(dest, ['config', 'user.email', 'aa-e2e@example.invalid']);
+    writeFileSync(join(dest, 'base.txt'), 'base\n');
+    gitAt(dest, ['add', 'base.txt']);
+    gitAt(dest, ['commit', '-m', 'base']);
+    execFileSync('git', ['clone', dest, worktree]);
+    gitAt(worktree, ['config', 'user.name', 'AA E2E']);
+    gitAt(worktree, ['config', 'user.email', 'aa-e2e@example.invalid']);
+    mkdirSync(dirname(join(worktree, file)), { recursive: true });
+    writeFileSync(join(worktree, file), `${name}\n`);
+    gitAt(worktree, ['add', file]);
+    gitAt(worktree, ['commit', '-m', name]);
+    return { dest, worktree, base: gitAt(dest, ['rev-parse', 'HEAD']), candidate: gitAt(worktree, ['rev-parse', 'HEAD']) };
+  };
 
   check('capability token matcher', () => {
     assert.equal(supportsCodexReviewBase('--base'), true);
@@ -82,6 +111,34 @@ try {
   delete process.env.FAKE_QUICK_EXIT;
   delete process.env.FAKE_NO_BASE;
 
+  setTask('bound-review', {
+    status: 'SUCCESS', cwd: repo, worktree: repo, base_sha: base, candidate_sha: candidate,
+    vendor_used: 'antigravity', author_vendor: 'antigravity', author_backend: 'antigravity', author_family: 'gemini',
+  });
+  result = await handleToolCall('aa_review', {
+    task_id: 'bound-review', base_sha: candidate, candidate_sha: base, ts: '2026-08-24T00:00:01.000Z',
+  });
+  check('task binding overrides manual range and selects codex', () => {
+    assert.equal(result.base_sha, base);
+    assert.equal(result.candidate_sha, candidate);
+    assert.equal(result.review_agent, 'qa_codex');
+    assert.equal(result.diversity_ok, true);
+  });
+  check('content-addressed receipt is written to destination git dir', () => {
+    const receipt = JSON.parse(readFileSync(join(repo, '.git', 'aa-reviews', `${result.diff_sha256}.json`), 'utf8'));
+    assert.equal(receipt.task_id, 'bound-review');
+    assert.equal(receipt.review_verdict, 'PASS');
+    assert.equal(receipt.reviewer_backend, 'codex');
+  });
+  writeFileSync(join(repo, 'head-mismatch.txt'), 'changed\n');
+  git(['add', 'head-mismatch.txt']);
+  git(['commit', '-m', 'head mismatch']);
+  result = await handleToolCall('aa_review', { task_id: 'bound-review', ts: '2026-08-24T00:00:02.000Z' });
+  check('task binding HEAD mismatch is indeterminate', () => {
+    assert.equal(result.execution_status, 'TASK_BINDING_HEAD_MISMATCH');
+    assert.equal(result.review_verdict, 'INDETERMINATE');
+  });
+
   process.env.FAKE_MUTATE = '1';
   const sourceBefore = readFileSync(join(repo, 'sample.txt'), 'utf8');
   result = await review();
@@ -91,6 +148,45 @@ try {
     assert.equal(result.review_verdict, 'INDETERMINATE');
     assert.equal(git(['status', '--porcelain']), '');
   });
+  delete process.env.FAKE_MUTATE;
+
+  const high = makeRecoveryPair('high', 'grader/x.mjs');
+  result = recover({ worktree: high.worktree, dest: high.dest, apply: true });
+  check('high-risk apply is blocked without receipt', () => {
+    assert.equal(result.ok, false);
+    assert.equal(result.reason, 'REVIEW_RECEIPT_MISSING');
+  });
+  setTask('high-review', {
+    status: 'SUCCESS', cwd: high.dest, worktree: high.worktree, base_sha: high.base, candidate_sha: high.candidate,
+    vendor_used: 'antigravity', author_vendor: 'antigravity', author_backend: 'antigravity', author_family: 'gemini',
+  });
+  process.env.FAKE_VERDICT = 'FAIL';
+  await handleToolCall('aa_review', { task_id: 'high-review', ts: '2026-08-24T00:00:03.000Z' });
+  result = recover({ worktree: high.worktree, dest: high.dest, apply: true });
+  check('FAIL receipt blocks high-risk apply', () => assert.equal(result.ok, false));
+  delete process.env.FAKE_VERDICT;
+  writeFileSync(join(high.worktree, 'grader', 'stale.mjs'), 'stale\n');
+  gitAt(high.worktree, ['add', 'grader/stale.mjs']);
+  gitAt(high.worktree, ['commit', '-m', 'stale']);
+  result = recover({ worktree: high.worktree, dest: high.dest, apply: true });
+  check('changed diff makes receipt stale and blocks apply', () => assert.equal(result.ok, false));
+  setTask('high-review', {
+    status: 'SUCCESS', cwd: high.dest, worktree: high.worktree, base_sha: high.base,
+    candidate_sha: gitAt(high.worktree, ['rev-parse', 'HEAD']), vendor_used: 'antigravity',
+    author_vendor: 'antigravity', author_backend: 'antigravity', author_family: 'gemini',
+  });
+  await handleToolCall('aa_review', { task_id: 'high-review', ts: '2026-08-24T00:00:04.000Z' });
+  result = recover({ worktree: high.worktree, dest: high.dest, apply: true });
+  check('matching PASS receipt permits high-risk apply', () => assert.equal(result.ok, true));
+
+  const low = makeRecoveryPair('low', 'docs/only.md');
+  result = recover({ worktree: low.worktree, dest: low.dest, apply: true });
+  check('low-risk docs apply without receipt', () => assert.equal(result.ok, true));
+  const bypass = makeRecoveryPair('bypass', 'grader/x.mjs');
+  process.env.AA_REVIEW_GATE_OFF = '1';
+  result = recover({ worktree: bypass.worktree, dest: bypass.dest, apply: true });
+  check('AA_REVIEW_GATE_OFF bypasses receipt block', () => assert.equal(result.ok, true));
+  delete process.env.AA_REVIEW_GATE_OFF;
   process.stdout.write('RESULT_OK::aa-review-e2e\n');
 } finally {
   rmSync(temp, { recursive: true, force: true });

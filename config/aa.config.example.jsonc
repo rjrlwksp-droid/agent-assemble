@@ -31,7 +31,7 @@
       "chain": [
         { "vendor": "claude" }
       ],
-      "delegates_to": ["coder", "qa"]
+      "delegates_to": ["coder", "qa", "qa_codex"]
     },
 
     // ── Coder (3-tier failover chain) ───────────────────────────────────────────────────
@@ -57,11 +57,21 @@
       "role": "worker",
       "review_only": true,
       "chain": [
-        { "vendor": "antigravity", "model": "Gemini 3.1 Pro (High)" }
+        { "vendor": "antigravity", "family": "gemini", "model": "Gemini 3.1 Pro (High)" }
+      ]
+    },
+
+    // Codex is a separate review backend/family.  aa_review prefers it when the
+    // author used Antigravity, so the receipt can prove cross-provider review.
+    "qa_codex": {
+      "role": "worker",
+      "review_only": true,
+      "chain": [
+        { "vendor": "codex", "family": "codex" }
       ]
     }
   }
 
-  // Graph: pm(claude) → { coder(3-tier chain), qa(gemini review_only) }
+  // Graph: pm(claude) → { coder(3-tier chain), qa(gemini), qa_codex review_only }
   // Reshape however you like — swap vendors, add nodes, rewire edges.
 }

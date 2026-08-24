@@ -722,6 +722,10 @@ async function delegateTask(args) {
   const escapeDetail = escapedAttempts.map(attempt => attempt.escape_detail).filter(Boolean).join(' ');
   const autoCommit = await autoCommitIfNeeded(out.worktree, out.baseCommit, status);
   const fileDiff = await summarizeDiff(out.worktree, out.baseCommit);
+  const candidateCommit = out.worktree
+    ? await runGit(out.worktree, ['rev-parse', 'HEAD'])
+    : null;
+  const authorIdentity = reviewIdentity(entry);
   const recover_cmd  = out.worktree
     ? `node "${join(HERE, 'bridge', 'tools', 'aa-recover.mjs')}" --worktree "${out.worktree}" --dest "${cwd}" --apply`
     : null;
@@ -767,7 +771,17 @@ async function delegateTask(args) {
   };
   updateTaskState(taskId, current => current.status === 'KILLED'
     ? current
-    : { ...current, status: result.status, ended_ts: new Date().toISOString(), result });
+    : {
+      ...current,
+      status: result.status,
+      ended_ts: new Date().toISOString(),
+      result,
+      base_sha: out.baseCommit || null,
+      candidate_sha: candidateCommit?.code === 0 ? candidateCommit.stdout.trim() : null,
+      author_vendor: entry.vendor,
+      author_backend: authorIdentity.backend,
+      author_family: authorIdentity.family,
+    });
   return result;
 }
 
@@ -1244,7 +1258,7 @@ async function runBackgroundTask(taskId) {
 }
 
 // ─── aa_review ────────────────────────────────────────────────────────────────
-// { agent?, cwd, worktree?, focus?, base_sha?, candidate_sha?, author_vendor? }
+// { task_id?, agent?, cwd?, worktree?, focus?, base_sha?, candidate_sha?, author_vendor?, ts? }
 // agent defaults to first review_only:true node; error if none found.
 function buildReviewPrompt({ target, focus, diffInfo, baseSha, candidateSha }) {
   const cap = Number(process.env.AA_REVIEW_DIFF_CAP || 20_000);
@@ -1295,9 +1309,21 @@ function reviewProvider(vendor) {
   return normalized === 'gemini' ? 'antigravity' : normalized;
 }
 
-export function reviewDiversityOk(authorVendor, reviewerVendor) {
-  if (!authorVendor) return null;
-  return reviewProvider(authorVendor) !== reviewProvider(reviewerVendor);
+function reviewIdentity(value) {
+  if (typeof value === 'object' && value) {
+    const backend = reviewProvider(value.backend || value.vendor);
+    return { backend, family: value.family || backend };
+  }
+  const backend = reviewProvider(value);
+  return { backend, family: backend };
+}
+
+export function reviewDiversityOk(author, reviewer) {
+  if (!author) return null;
+  const authorIdentity = reviewIdentity(author);
+  const reviewerIdentity = reviewIdentity(reviewer);
+  return authorIdentity.backend !== reviewerIdentity.backend
+    && authorIdentity.family !== reviewerIdentity.family;
 }
 
 export function selectReviewVendor(authorVendor, reviewerVendors) {
@@ -1313,12 +1339,17 @@ export function selectReviewVendor(authorVendor, reviewerVendors) {
     || null;
 }
 
-function selectReviewAgentId(authorVendor) {
+function selectReviewAgentId(authorVendor, authorFamily = null) {
   const candidates = Object.entries(CONFIG.agents)
     .filter(([, def]) => def.review_only === true && def.chain?.[0]?.vendor)
-    .map(([id, def]) => ({ id, vendor: def.chain[0].vendor }));
-  const selectedVendor = selectReviewVendor(authorVendor, candidates.map(candidate => candidate.vendor));
-  return candidates.find(candidate => reviewProvider(candidate.vendor) === selectedVendor)?.id || null;
+    .map(([id, def]) => ({ id, ...reviewIdentity(def.chain[0]) }));
+  if (!authorVendor) return candidates[0]?.id || null;
+  const author = reviewIdentity({ vendor: authorVendor, family: authorFamily });
+  return candidates.find(candidate => reviewDiversityOk(author, candidate))?.id
+    || candidates.find(candidate => candidate.backend !== author.backend)?.id
+    || candidates.find(candidate => candidate.family !== author.family)?.id
+    || candidates[0]?.id
+    || null;
 }
 
 function reviewExecutionStatus(out) {
@@ -1377,17 +1408,56 @@ async function createReviewClone(target, candidateSha) {
   return { root, clone };
 }
 
+function reviewRisk(files) {
+  if (files.some(file => file === 'aa-impl.mjs'
+    || file.startsWith('bridge/hooks/')
+    || file.startsWith('bridge/githooks/')
+    || file.startsWith('grader/')
+    || file.startsWith('bridge/charter/')
+    || file.startsWith('adapters/'))) return 'HIGH';
+  if (files.every(file => (file.startsWith('docs/') && file.endsWith('.md')) || file.endsWith('.json'))) return 'LOW';
+  return 'MEDIUM';
+}
+
+async function writeReviewReceipt(cwd, receipt) {
+  const gitDir = await runGit(cwd, ['rev-parse', '--git-dir']);
+  if (gitDir.code !== 0) throw new Error('Unable to locate destination .git directory for review receipt.');
+  const receiptDir = resolve(cwd, gitDir.stdout.trim(), 'aa-reviews');
+  mkdirSync(receiptDir, { recursive: true });
+  const receiptPath = join(receiptDir, `${receipt.diff_sha256}.json`);
+  writeFileSync(receiptPath, `${JSON.stringify(receipt, null, 2)}\n`, 'utf8');
+  return receiptPath;
+}
+
 async function reviewTask(args) {
   if (CONFIG_ERROR) return { error: CONFIG_ERROR };
 
-  const { cwd, worktree, focus, base_sha: requestedBaseSha, candidate_sha: requestedCandidateSha, author_vendor: authorVendor } = args;
+  const boundTask = args.task_id ? loadState().tasks?.[args.task_id] : null;
+  if (args.task_id && !boundTask) return { error: `Task '${args.task_id}' was not found in controller state.` };
+  if (args.task_id && (!boundTask.worktree || !boundTask.base_sha || !boundTask.candidate_sha)) {
+    return { error: `Task '${args.task_id}' is missing worktree/base_sha/candidate_sha controller state.` };
+  }
+
+  const cwd = boundTask?.cwd || args.cwd;
+  const worktree = boundTask?.worktree || args.worktree;
+  const focus = args.focus;
+  const requestedBaseSha = boundTask ? boundTask.base_sha : args.base_sha;
+  const requestedCandidateSha = boundTask ? boundTask.candidate_sha : args.candidate_sha;
+  const authorVendor = boundTask?.author_vendor || boundTask?.vendor_used || args.author_vendor;
+  const authorIdentity = authorVendor
+    ? reviewIdentity({
+      vendor: authorVendor,
+      backend: boundTask?.author_backend,
+      family: boundTask?.author_family,
+    })
+    : null;
   let agentId = args.agent;
 
   if (!cwd) return { error: 'cwd is required.' };
 
   // Resolve review agent
   if (!agentId) {
-    agentId = selectReviewAgentId(authorVendor);
+    agentId = selectReviewAgentId(authorVendor, authorIdentity?.family);
     if (!agentId) return { error: 'No agent specified and no review_only:true agent found in config.' };
   }
 
@@ -1422,6 +1492,12 @@ async function reviewTask(args) {
     return { error: e.message };
   }
 
+  let taskBindingMismatch = false;
+  if (boundTask) {
+    const head = await runGit(target, ['rev-parse', 'HEAD']);
+    taskBindingMismatch = head.code !== 0 || head.stdout.trim() !== candidateSha;
+  }
+
   const cfgTimeouts = CONFIG.timeouts || {};
   const timerOpts = {
     idleMs: Number(cfgTimeouts.idle_ms || IDLE_MS),
@@ -1451,6 +1527,7 @@ async function reviewTask(args) {
   }
 
   const taskId = newTaskId();
+  const receiptTaskId = args.task_id || taskId;
   const sessionId = taskId.replace(/[^a-zA-Z0-9_-]/g, '');
 
   updateTaskState(taskId, {
@@ -1464,6 +1541,14 @@ async function reviewTask(args) {
   let readOnlyViolation = null;
   let reviewRoot = null;
   try {
+    if (taskBindingMismatch) {
+      out = {
+        result: { code: -1, stdout: '', stderr: 'TASK_BINDING_HEAD_MISMATCH', timedOut: false, idleTimedOut: false, ms: 0 },
+        worktree: null, branch: null,
+        verdict: { verdict: 'FAILED', reason: 'TASK_BINDING_HEAD_MISMATCH', reset_hint: null },
+        diffInfo: { diff: '', files: [] }, rawTail: 'TASK_BINDING_HEAD_MISMATCH',
+      };
+    } else {
     // All providers receive a disposable candidate clone.  Snapshot both trees:
     // clone changes prove a reviewer attempted a write, source changes prove a
     // containment failure.
@@ -1503,6 +1588,7 @@ async function reviewTask(args) {
     if (!reviewSnapshotsMatch(cloneBefore, cloneAfter) || !reviewSnapshotsMatch(sourceBefore, sourceAfter)) {
       readOnlyViolation = 'READ_ONLY_VIOLATION';
     }
+    }
   } catch (e) {
     out = {
       result: { code: -1, stdout: '', stderr: e.message, timedOut: false, idleTimedOut: false, ms: 0 },
@@ -1514,10 +1600,40 @@ async function reviewTask(args) {
     if (reviewRoot) rmSync(reviewRoot, { recursive: true, force: true });
   }
 
-  const executionStatus = readOnlyViolation || reviewExecutionStatus(out);
-  const reviewVerdict = parseReviewVerdict(out.result?.stdout, executionStatus);
+  const executionStatus = taskBindingMismatch
+    ? 'TASK_BINDING_HEAD_MISMATCH'
+    : (readOnlyViolation || reviewExecutionStatus(out));
+  let reviewVerdict = parseReviewVerdict(out.result?.stdout, executionStatus);
+  const reviewerIdentity = reviewIdentity(entry);
+  const diversityOk = authorIdentity ? reviewDiversityOk(authorIdentity, reviewerIdentity) : null;
+  const risk = reviewRisk(initialDiffInfo.files);
+  if (diversityOk === false && risk !== 'LOW') reviewVerdict = 'INDETERMINATE';
   const status = reviewStatus(reviewVerdict);
-  const diversityOk = reviewDiversityOk(authorVendor, entry.vendor);
+  const rawReview = out.result?.stdout || '';
+  const receipt = {
+    schema: 1,
+    task_id: receiptTaskId,
+    base_sha: baseSha,
+    candidate_sha: candidateSha,
+    diff_sha256: initialDiffInfo.diff_sha256,
+    reviewer_vendor: entry.vendor,
+    reviewer_backend: reviewerIdentity.backend,
+    reviewer_family: reviewerIdentity.family,
+    author_vendor: authorVendor || null,
+    diversity_ok: diversityOk,
+    execution_status: executionStatus,
+    review_verdict: reviewVerdict,
+    findings: rawReview,
+    raw_review_sha256: createHash('sha256').update(rawReview).digest('hex'),
+    created_at: args.ts || null,
+  };
+  let receiptPath = null;
+  let receiptError = null;
+  try {
+    receiptPath = await writeReviewReceipt(cwd, receipt);
+  } catch (e) {
+    receiptError = e.message;
+  }
   updateState(state => {
     updateAgentState(agentId, executionStatus === 'OK' ? 'OK' : out.verdict.verdict, out.verdict.reset_hint, state);
     state.tasks[taskId] = {
@@ -1530,6 +1646,7 @@ async function reviewTask(args) {
   return {
     status,
     task_id: taskId,
+    bound_task_id: args.task_id || null,
     review_agent: agentId,
     vendor_used: entry.vendor,
     model_used: entry.model || null,
@@ -1546,7 +1663,10 @@ async function reviewTask(args) {
     downgrade_reason: out.downgrade_reason || null,
     read_only_violation: readOnlyViolation,
     diversity_ok: diversityOk,
-    review_stdout: out.result?.stdout || '',
+    review_risk: risk,
+    review_stdout: rawReview,
+    receipt_path: receiptPath,
+    receipt_error: receiptError,
     exit_reason: readOnlyViolation || out.verdict.reason,
     duration_ms: Date.now() - started,
     raw_tail: out.rawTail,
@@ -1691,7 +1811,8 @@ export const TOOLS = [
       type: 'object',
       properties: {
         agent:    { type: 'string', description: 'Agent ID to use for review. Defaults to first review_only:true agent.' },
-        cwd:      { type: 'string', description: 'Absolute path to the git repository.' },
+        task_id:  { type: 'string', description: 'Optional controller task ID. Its persisted worktree/base_sha/candidate_sha/author vendor override manual review inputs.' },
+        cwd:      { type: 'string', description: 'Absolute path to the destination git repository; required unless task_id supplies controller cwd.' },
         worktree: { type: 'string', description: 'Optional absolute path of a coder worktree to review in-place.' },
         focus:    { type: 'string', description: 'Optional review focus area.' },
         base_sha: { type: 'string', description: 'Optional immutable base commit. Defaults to target HEAD~1.' },
@@ -1700,8 +1821,8 @@ export const TOOLS = [
         vendor:   { type: 'string', description: 'Override vendor for the review tier. Supported: claude|codex|chatgpt|antigravity.' },
         model:    { type: 'string', description: 'Override model for the review tier. Example: "Gemini 3.5 Flash (High)".' },
         effort:   { type: 'string', description: 'Override effort for the review tier. Example: "high".' },
+        ts:       { type: 'string', description: 'Caller-supplied receipt timestamp. Stored verbatim; aa_review does not synthesize it.' },
       },
-      required: ['cwd'],
     },
   },
   {

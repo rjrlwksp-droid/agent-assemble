@@ -2,7 +2,8 @@
 
 // bridge/tools/aa-recover.mjs — Single recovery path with multi-point validation (G3)
 import { execFileSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, normalize, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -165,6 +166,77 @@ export function getWorktreeArtifacts(worktreePath, destPath) {
   };
 }
 
+export function classifyRecoveryRisk(files) {
+  if (files.some(file => file === 'aa-impl.mjs'
+    || file.startsWith('bridge/hooks/')
+    || file.startsWith('bridge/githooks/')
+    || file.startsWith('grader/')
+    || file.startsWith('bridge/charter/')
+    || file.startsWith('adapters/'))) return 'HIGH';
+  if (files.every(file => (file.startsWith('docs/') && file.endsWith('.md')) || file.endsWith('.json'))) return 'LOW';
+  return 'MEDIUM';
+}
+
+function reviewGate(dest, worktree, files, metadata) {
+  const risk = classifyRecoveryRisk(files);
+  if (process.env.AA_REVIEW_GATE_OFF === '1') return { risk, status: 'BYPASSED', warning: null };
+  if (risk === 'LOW') return { risk, status: 'NOT_REQUIRED', warning: null };
+  if (!metadata.base_sha || !metadata.worktree_sha) {
+    return { risk, status: 'BLOCKED', reason: 'REVIEW_RECEIPT_STALE', warning: null };
+  }
+
+  const diffRes = runGit(['-C', worktree, '--no-pager', 'diff', `${metadata.base_sha}..${metadata.worktree_sha}`], worktree);
+  if (!diffRes.ok) return { risk, status: 'BLOCKED', reason: 'REVIEW_RECEIPT_STALE', warning: null };
+  const diff_sha256 = createHash('sha256').update(diffRes.stdout).digest('hex');
+  const gitDirRes = runGit(['-C', dest, 'rev-parse', '--git-dir'], dest);
+  if (!gitDirRes.ok) return { risk, status: 'BLOCKED', reason: 'REVIEW_RECEIPT_MISSING', warning: null };
+  const receiptPath = resolve(dest, gitDirRes.stdout.trim(), 'aa-reviews', `${diff_sha256}.json`);
+  if (!existsSync(receiptPath)) {
+    const receiptDir = dirname(receiptPath);
+    let stale = false;
+    try {
+      stale = readdirSync(receiptDir).filter(name => name.endsWith('.json')).some(name => {
+        try {
+          const prior = JSON.parse(readFileSync(resolve(receiptDir, name), 'utf8'));
+          return prior.base_sha === metadata.base_sha;
+        } catch {
+          return false;
+        }
+      });
+    } catch { /* No receipt directory is a genuine missing-receipt case. */ }
+    return {
+      risk,
+      status: 'BLOCKED',
+      reason: stale ? 'REVIEW_RECEIPT_STALE' : 'REVIEW_RECEIPT_MISSING',
+      warning: null,
+      diff_sha256,
+    };
+  }
+
+  let receipt;
+  try {
+    receipt = JSON.parse(readFileSync(receiptPath, 'utf8'));
+  } catch {
+    return { risk, status: 'BLOCKED', reason: 'REVIEW_RECEIPT_STALE', warning: null, diff_sha256, receipt_path: receiptPath };
+  }
+  if (receipt.schema !== 1
+    || receipt.base_sha !== metadata.base_sha
+    || receipt.candidate_sha !== metadata.worktree_sha
+    || receipt.diff_sha256 !== diff_sha256) {
+    return { risk, status: 'BLOCKED', reason: 'REVIEW_RECEIPT_STALE', warning: null, diff_sha256, receipt_path: receiptPath };
+  }
+  if (receipt.review_verdict === 'FAIL' || receipt.review_verdict === 'INDETERMINATE') {
+    return { risk, status: 'BLOCKED', reason: 'REVIEW_VERDICT_REJECTED', warning: null, diff_sha256, receipt_path: receiptPath };
+  }
+  if (receipt.review_verdict === 'WARNING') {
+    return { risk, status: 'WARNING', warning: 'REVIEW_WARNING', diff_sha256, receipt_path: receiptPath };
+  }
+  if (receipt.review_verdict === 'PASS') {
+    return { risk, status: 'PASS', warning: null, diff_sha256, receipt_path: receiptPath };
+  }
+  return { risk, status: 'BLOCKED', reason: 'REVIEW_VERDICT_REJECTED', warning: null, diff_sha256, receipt_path: receiptPath };
+}
+
 /**
  * Recovers worktree artifacts to destination after performing 5 verification gates.
  *
@@ -305,7 +377,26 @@ export function recover(options = {}) {
     }
   }
 
-  // 5. Copy artifacts only if all checks pass and --apply is present
+  // 5. Content-addressed review receipt gate.  It deliberately runs only on
+  // apply: dry-runs retain their previous diagnostic behavior.
+  const review_gate = apply
+    ? reviewGate(dest, worktree, allFiles, commitMetadata)
+    : { risk: classifyRecoveryRisk(allFiles), status: 'NOT_APPLIED', warning: null };
+  if (apply && review_gate.status === 'BLOCKED') {
+    return {
+      ok: false,
+      reason: review_gate.reason,
+      files: allFiles,
+      out_of_scope: [],
+      dest_dirty: [],
+      applied: false,
+      worktree_committed,
+      review_gate,
+      ...commitMetadata,
+    };
+  }
+
+  // 6. Copy artifacts only if all checks pass and --apply is present
   if (apply) {
     try {
       for (const file of allFiles) {
@@ -327,6 +418,7 @@ export function recover(options = {}) {
         dest_dirty: [],
         applied: false,
         worktree_committed,
+        review_gate,
         ...commitMetadata,
       };
     }
@@ -352,6 +444,7 @@ export function recover(options = {}) {
     dest_dirty: [],
     applied: apply,
     worktree_committed,
+    review_gate,
     ...commitMetadata,
   };
 }
