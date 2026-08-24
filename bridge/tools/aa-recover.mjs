@@ -231,6 +231,40 @@ function reviewGate(dest, worktree, files, metadata) {
   return { risk, status: 'BLOCKED', reason: 'REVIEW_VERDICT_REJECTED', warning: null, diff_sha256, receipt_path: receiptPath };
 }
 
+export function evaluateApply(review_gate, opts = {}) {
+  const status = review_gate && review_gate.status;
+  if (status === 'BLOCKED') return { allow:false, reason: review_gate.reason || 'REVIEW_BLOCKED' };
+  if (status === 'WARNING') {
+    const reason = typeof opts.approvalReason === 'string' ? opts.approvalReason.trim() : '';
+    if (opts.warningApproved && reason) return { allow:true, approvedWarning:true };
+    return { allow:false, reason:'REVIEW_WARNING_UNAPPROVED' };
+  }
+  return { allow:true };
+}
+
+export function writeApprovalLedger(dest, review_gate, meta) {
+  try {
+    const gitDirRes = runGit(['-C', dest, 'rev-parse', '--git-dir'], dest);
+    const gitDir = gitDirRes.ok ? gitDirRes.stdout.trim() : '.git';
+    const filePath = resolve(dest, gitDir, 'aa-reviews', 'approvals', `${review_gate.diff_sha256}.json`);
+    mkdirSync(dirname(filePath), { recursive: true });
+    const content = {
+      schema: 1,
+      diff_sha256: review_gate.diff_sha256,
+      base_sha: meta.base_sha,
+      candidate_sha: meta.candidate_sha,
+      files: meta.files,
+      reason: meta.reason,
+      approved: true,
+      approved_at: new Date().toISOString(),
+    };
+    writeFileSync(filePath, `${JSON.stringify(content, null, 2)}\n`, 'utf8');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Recovers worktree artifacts to destination after performing 5 verification gates.
  *
@@ -376,18 +410,44 @@ export function recover(options = {}) {
   const review_gate = apply
     ? reviewGate(dest, worktree, allFiles, commitMetadata)
     : { risk: classifyRecoveryRisk(allFiles), status: 'NOT_APPLIED', warning: null };
-  if (apply && review_gate.status === 'BLOCKED') {
-    return {
-      ok: false,
-      reason: review_gate.reason,
-      files: allFiles,
-      out_of_scope: [],
-      dest_dirty: [],
-      applied: false,
-      worktree_committed,
-      review_gate,
-      ...commitMetadata,
-    };
+  if (apply) {
+    const evalRes = evaluateApply(review_gate, options);
+    if (!evalRes.allow) {
+      return {
+        ok: false,
+        reason: evalRes.reason,
+        files: allFiles,
+        out_of_scope: [],
+        dest_dirty: [],
+        applied: false,
+        worktree_committed,
+        review_gate,
+        ...commitMetadata,
+      };
+    }
+    if (evalRes.approvedWarning) {
+      const reason = typeof options.approvalReason === 'string' ? options.approvalReason.trim() : '';
+      const ledgerMeta = {
+        base_sha: commitMetadata.base_sha,
+        candidate_sha: commitMetadata.worktree_sha,
+        files: allFiles,
+        reason,
+      };
+      const ledgerOk = writeApprovalLedger(dest, review_gate, ledgerMeta);
+      if (!ledgerOk) {
+        return {
+          ok: false,
+          reason: 'APPROVAL_LEDGER_ERROR',
+          files: allFiles,
+          out_of_scope: [],
+          dest_dirty: [],
+          applied: false,
+          worktree_committed,
+          review_gate,
+          ...commitMetadata,
+        };
+      }
+    }
   }
 
   // 6. Copy artifacts only if all checks pass and --apply is present
@@ -454,6 +514,8 @@ export function parseArgs(argv) {
     apply: false,
     json: false,
     help: false,
+    warningApproved: false,
+    approvalReason: null,
   };
 
   for (let i = 0; i < argv.length; i++) {
@@ -464,6 +526,12 @@ export function parseArgs(argv) {
       args.apply = true;
     } else if (arg === '--json') {
       args.json = true;
+    } else if (arg === '--warning-approved') {
+      args.warningApproved = true;
+    } else if (arg.startsWith('--approval-reason=')) {
+      args.approvalReason = arg.slice('--approval-reason='.length);
+    } else if (arg === '--approval-reason') {
+      args.approvalReason = argv[++i];
     } else if (arg.startsWith('--worktree=')) {
       args.worktree = arg.slice('--worktree='.length);
     } else if (arg === '--worktree' || arg === '-w') {
@@ -544,15 +612,17 @@ export async function main(argv = process.argv.slice(2)) {
   const args = parseArgs(argv);
 
   if (args.help) {
-    console.log(`Usage: node bridge/tools/aa-recover.mjs --worktree <path> --dest <path> [--scope "a,b,c"] [--apply] [--json]
+    console.log(`Usage: node bridge/tools/aa-recover.mjs --worktree <path> --dest <path> [--scope "a,b,c"] [--apply] [--warning-approved] [--approval-reason <text>] [--json]
 
 Options:
-  --worktree <path>  Absolute path to the worktree directory
-  --dest <path>      Absolute path to the destination directory
-  --scope <list>     Allowed files/dirs relative paths (comma-separated)
-  --apply            Execute file copying (default: dry-run)
-  --json             Output structured JSON
-  -h, --help         Show help`);
+  --worktree <path>         Absolute path to the worktree directory
+  --dest <path>             Absolute path to the destination directory
+  --scope <list>            Allowed files/dirs relative paths (comma-separated)
+  --apply                   Execute file copying (default: dry-run)
+  --warning-approved        Approve recovery when review status is WARNING
+  --approval-reason <text>  Reason text for approving WARNING review
+  --json                    Output structured JSON
+  -h, --help                Show help`);
     return;
   }
 
