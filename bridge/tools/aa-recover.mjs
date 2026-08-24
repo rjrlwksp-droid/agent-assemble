@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, normalize, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { classifyRisk } from '../policy/risk.mjs';
 
 /**
  * Runs a git command safely with fail-closed error handling.
@@ -167,14 +168,7 @@ export function getWorktreeArtifacts(worktreePath, destPath) {
 }
 
 export function classifyRecoveryRisk(files) {
-  if (files.some(file => file === 'aa-impl.mjs'
-    || file.startsWith('bridge/hooks/')
-    || file.startsWith('bridge/githooks/')
-    || file.startsWith('grader/')
-    || file.startsWith('bridge/charter/')
-    || file.startsWith('adapters/'))) return 'HIGH';
-  if (files.every(file => (file.startsWith('docs/') && file.endsWith('.md')) || file.endsWith('.json'))) return 'LOW';
-  return 'MEDIUM';
+  return classifyRisk(files);
 }
 
 function reviewGate(dest, worktree, files, metadata) {

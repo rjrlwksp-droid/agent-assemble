@@ -37,6 +37,7 @@ import {
 
 import { resolveCodexDir, dispatchCodex } from './adapters/codex.mjs';
 import { dispatchClaude } from './adapters/claude.mjs';
+import { classifyRisk } from './bridge/policy/risk.mjs';
 
 const HOME = process.env.USERPROFILE || process.env.HOME || homedir();
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -1412,14 +1413,7 @@ async function createReviewClone(target, candidateSha) {
 }
 
 function reviewRisk(files) {
-  if (files.some(file => file === 'aa-impl.mjs'
-    || file.startsWith('bridge/hooks/')
-    || file.startsWith('bridge/githooks/')
-    || file.startsWith('grader/')
-    || file.startsWith('bridge/charter/')
-    || file.startsWith('adapters/'))) return 'HIGH';
-  if (files.every(file => (file.startsWith('docs/') && file.endsWith('.md')) || file.endsWith('.json'))) return 'LOW';
-  return 'MEDIUM';
+  return classifyRisk(files);
 }
 
 async function writeReviewReceipt(cwd, receipt) {
