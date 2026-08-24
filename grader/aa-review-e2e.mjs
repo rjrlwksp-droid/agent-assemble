@@ -5,6 +5,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { diffSha256, writeDetReceipt } from '../bridge/tools/aa-detcheck.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = dirname(here);
@@ -81,6 +82,10 @@ try {
     gitAt(worktree, ['commit', '-m', name]);
     return { dest, worktree, base: gitAt(dest, ['rev-parse', 'HEAD']), candidate: gitAt(worktree, ['rev-parse', 'HEAD']) };
   };
+  const writePassDetReceipt = (pair) => {
+    const ds = diffSha256(pair.worktree, pair.base, pair.candidate);
+    writeDetReceipt(pair.dest, ds, { base: pair.base, candidate: pair.candidate, checks: [], verdict: 'PASS' });
+  };
 
   check('capability token matcher', () => {
     assert.equal(supportsCodexReviewBase('--base'), true);
@@ -154,8 +159,9 @@ try {
   result = recover({ worktree: high.worktree, dest: high.dest, apply: true });
   check('high-risk apply is blocked without receipt', () => {
     assert.equal(result.ok, false);
-    assert.equal(result.reason, 'REVIEW_RECEIPT_MISSING');
+    assert.equal(result.reason, 'DETERMINISTIC_RECEIPT_MISSING');
   });
+  writePassDetReceipt(high);
   setTask('high-review', {
     status: 'SUCCESS', cwd: high.dest, worktree: high.worktree, base_sha: high.base, candidate_sha: high.candidate,
     vendor_used: 'antigravity', author_vendor: 'antigravity', author_backend: 'antigravity', author_family: 'gemini',
@@ -176,12 +182,34 @@ try {
     author_vendor: 'antigravity', author_backend: 'antigravity', author_family: 'gemini',
   });
   await handleToolCall('aa_review', { task_id: 'high-review', ts: '2026-08-24T00:00:04.000Z' });
+  high.candidate = gitAt(high.worktree, ['rev-parse', 'HEAD']);
+  writePassDetReceipt(high);
   result = recover({ worktree: high.worktree, dest: high.dest, apply: true });
   check('matching PASS receipt permits high-risk apply', () => assert.equal(result.ok, true));
 
   const low = makeRecoveryPair('low', 'docs/only.md');
+  writePassDetReceipt(low);
   result = recover({ worktree: low.worktree, dest: low.dest, apply: true });
-  check('low-risk docs apply without receipt', () => assert.equal(result.ok, true));
+  check('low-risk docs apply with deterministic receipt and no model receipt', () => assert.equal(result.ok, true));
+  const lowWithoutDet = makeRecoveryPair('low-without-det', 'docs/only.md');
+  result = recover({ worktree: lowWithoutDet.worktree, dest: lowWithoutDet.dest, apply: true });
+  check('deterministic receipt missing blocks LOW risk apply', () => {
+    assert.equal(result.ok, false);
+    assert.equal(result.reason, 'DETERMINISTIC_RECEIPT_MISSING');
+  });
+  const detFail = makeRecoveryPair('det-fail', 'grader/x.mjs');
+  const detFailSha = diffSha256(detFail.worktree, detFail.base, detFail.candidate);
+  writeDetReceipt(detFail.dest, detFailSha, {
+    base: detFail.base,
+    candidate: detFail.candidate,
+    checks: [],
+    verdict: 'FAIL',
+  });
+  result = recover({ worktree: detFail.worktree, dest: detFail.dest, apply: true });
+  check('deterministic FAIL blocks apply', () => {
+    assert.equal(result.ok, false);
+    assert.equal(result.reason, 'DETERMINISTIC_RECEIPT_FAILED');
+  });
   const bypass = makeRecoveryPair('bypass', 'grader/x.mjs');
   process.env.AA_REVIEW_GATE_OFF = '1';
   result = recover({ worktree: bypass.worktree, dest: bypass.dest, apply: true });

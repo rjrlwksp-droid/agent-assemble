@@ -1,20 +1,16 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { recover } from '../bridge/tools/aa-recover.mjs';
+import { diffSha256, writeDetReceipt } from '../bridge/tools/aa-detcheck.mjs';
 
 function git(repo, args) {
   return execFileSync('git', ['-c', 'core.quotepath=false', '-C', repo, ...args], { encoding: 'utf8' }).trim();
-}
-
-function gitRaw(repo, args) {
-  return execFileSync('git', ['-c', 'core.quotepath=false', '-C', repo, ...args], { encoding: 'utf8' });
 }
 
 let assertionCount = 0;
@@ -46,8 +42,13 @@ try {
   git(worktree, ['commit', '-am', 'candidate']);
   const candidate_sha = git(worktree, ['rev-parse', 'HEAD']);
 
-  const diffRes = gitRaw(worktree, ['--no-pager', 'diff', `${base_sha}..${candidate_sha}`]);
-  const diff_sha256 = createHash('sha256').update(diffRes).digest('hex');
+  const diff_sha256 = diffSha256(worktree, base_sha, candidate_sha);
+  writeDetReceipt(dest, diff_sha256, {
+    base: base_sha,
+    candidate: candidate_sha,
+    checks: [],
+    verdict: 'PASS',
+  });
 
   const gitDirRes = git(dest, ['rev-parse', '--git-dir']);
   const receiptDir = join(dest, gitDirRes, 'aa-reviews');

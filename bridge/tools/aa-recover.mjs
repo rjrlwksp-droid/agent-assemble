@@ -174,7 +174,6 @@ export function classifyRecoveryRisk(files) {
 function reviewGate(dest, worktree, files, metadata) {
   const risk = classifyRecoveryRisk(files);
   if (process.env.AA_REVIEW_GATE_OFF === '1') return { risk, status: 'BYPASSED', warning: null };
-  if (risk === 'LOW') return { risk, status: 'NOT_REQUIRED', warning: null };
   if (!metadata.base_sha || !metadata.worktree_sha) {
     return { risk, status: 'BLOCKED', reason: 'REVIEW_RECEIPT_STALE', warning: null };
   }
@@ -184,7 +183,31 @@ function reviewGate(dest, worktree, files, metadata) {
   const diff_sha256 = createHash('sha256').update(diffRes.stdout).digest('hex');
   const gitDirRes = runGit(['-C', dest, 'rev-parse', '--git-dir'], dest);
   if (!gitDirRes.ok) return { risk, status: 'BLOCKED', reason: 'REVIEW_RECEIPT_MISSING', warning: null };
-  const receiptPath = resolve(dest, gitDirRes.stdout.trim(), 'aa-reviews', `${diff_sha256}.json`);
+  const gitDir = gitDirRes.stdout.trim();
+
+  const detPath = resolve(dest, gitDir, 'aa-reviews', 'deterministic', `${diff_sha256}.json`);
+  if (!existsSync(detPath)) {
+    return { risk, status: 'BLOCKED', reason: 'DETERMINISTIC_RECEIPT_MISSING', warning: null, diff_sha256 };
+  }
+  let det;
+  try {
+    det = JSON.parse(readFileSync(detPath, 'utf8'));
+  } catch {
+    return { risk, status: 'BLOCKED', reason: 'DETERMINISTIC_RECEIPT_STALE', warning: null, diff_sha256 };
+  }
+  if (det.schema !== 1
+    || det.base_sha !== metadata.base_sha
+    || det.candidate_sha !== metadata.worktree_sha
+    || det.diff_sha256 !== diff_sha256) {
+    return { risk, status: 'BLOCKED', reason: 'DETERMINISTIC_RECEIPT_STALE', warning: null, diff_sha256 };
+  }
+  if (det.verdict !== 'PASS') {
+    return { risk, status: 'BLOCKED', reason: 'DETERMINISTIC_RECEIPT_FAILED', warning: null, diff_sha256 };
+  }
+
+  if (risk === 'LOW') return { risk, status: 'NOT_REQUIRED', warning: null, diff_sha256 };
+
+  const receiptPath = resolve(dest, gitDir, 'aa-reviews', `${diff_sha256}.json`);
   if (!existsSync(receiptPath)) {
     const receiptDir = dirname(receiptPath);
     let stale = false;
