@@ -16,8 +16,11 @@ function git(repo, args) {
   return execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8' }).trim();
 }
 
+let assertionCount = 0;
+
 function check(name, fn) {
   fn();
+  assertionCount += 1;
   process.stdout.write(`PASS ${name}\n`);
 }
 
@@ -26,6 +29,14 @@ check('parse PASS', () => assert.equal(parseReviewVerdict('...\nPASS'), 'PASS'))
 check('parse WARNING', () => assert.equal(parseReviewVerdict('...\nWARNING x'), 'WARNING'));
 check('parse missing verdict', () => assert.equal(parseReviewVerdict('no verdict line'), 'INDETERMINATE'));
 check('timeout forces indeterminate', () => assert.equal(parseReviewVerdict('PASS', 'TIMEOUT'), 'INDETERMINATE'));
+check('parse ANSI PASS', () => assert.equal(parseReviewVerdict('[2K\rPASS[0m'), 'PASS'));
+check('parse ANSI WARNING', () => assert.equal(parseReviewVerdict('[33mWARNING[0m: minor nit'), 'WARNING'));
+check('parse carriage-return FAIL', () => assert.equal(parseReviewVerdict('building...\rFAIL'), 'FAIL'));
+check('failed status forces ANSI PASS indeterminate', () => assert.equal(parseReviewVerdict('[2K\rPASS[0m', 'FAILED'), 'INDETERMINATE'));
+check('parse standalone PASS', () => assert.equal(parseReviewVerdict('PASS'), 'PASS'));
+check('parse final ANSI PASS', () => assert.equal(parseReviewVerdict('[2K\rWARNING[0m\r\n[2K\rPASS[0m'), 'PASS'));
+check('parse cursor-addressed PASS', () => assert.equal(parseReviewVerdict('No findings.[15;1HPASS[17;1HRESULT_OK::x'), 'PASS'));
+check('parse cursor-addressed WARNING', () => assert.equal(parseReviewVerdict('[3;1H### Review[5;1HWARNING[6;1HReason: nit'), 'WARNING'));
 
 const reviewer = selectReviewVendor('codex', ['codex', 'claude']);
 check('cross-provider reviewer', () => {
@@ -51,3 +62,5 @@ try {
 } finally {
   rmSync(repo, { recursive: true, force: true });
 }
+
+process.stdout.write(`TOTAL assertions: ${assertionCount}\n`);

@@ -1296,7 +1296,10 @@ export function parseReviewVerdict(stdout, executionStatus = 'OK') {
     ? executionStatus.execution_status
     : executionStatus;
   if (status !== 'OK') return 'INDETERMINATE';
-  const lines = String(stdout || '').split(/\r?\n/);
+  const lines = stripAnsi(String(stdout || '')
+    .replace(/\[[0-9;]*[Hf]/g, '\n')
+    .replace(/\[[0-9;]*[ABEFGd]/g, '\n'))
+    .split(/[\r\n]+/);
   for (let i = lines.length - 1; i >= 0; i -= 1) {
     const match = lines[i].match(/^\s*(PASS|WARNING|FAIL)(?:\s*(?::|-)?\s*.*)?\s*$/i);
     if (match) return match[1].toUpperCase();
