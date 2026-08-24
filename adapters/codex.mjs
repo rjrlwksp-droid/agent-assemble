@@ -215,7 +215,10 @@ export async function dispatchCodex(tier, task, cwd, sessionId, computeDiff, opt
     const helpText = stripAnsi(`${capability.stdout}\n${capability.stderr}`);
     if (capability.code === 0 && supportsCodexReviewBase(helpText) && options.baseSha) {
       reviewAdapter = 'native';
-      args = ['review', '--base', options.baseSha, '-s', 'read-only', '--color', 'never'];
+      // `codex review` is inherently read-only and REJECTS -s/--color on the real
+      // CLI (only --base/--commit/-c/-m/--title are valid); the fake CLI masked this.
+      // Output ANSI is normalized downstream by parseReviewVerdict.
+      args = ['review', '--base', options.baseSha];
       if (tier.model) args.push('-m', tier.model);
       if (tier.effort) args.push('-c', `model_reasoning_effort="${tier.effort}"`);
     } else {
