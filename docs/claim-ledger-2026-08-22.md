@@ -45,3 +45,6 @@
 
 ## R4 현행 (current HEAD, 커밋 207)
 원 동결(03d652d/130)과 3차 갱신(1c1152b)은 과거 시점이다. **번들 base = current HEAD**. E1 verifier 는 fail-closed(빈corpus reject·ignored 오염 감지·secret allowlist)로 갱신됐고, regression 11/0, e1-report.base_sha 는 번들 HEAD 와 일치한다. 위 표의 개별 수치는 §12·현재 bench 출력으로 대체(SUPERSEDED).
+
+## R7 현행 (2026-08-24, HEAD 2264077 / 커밋 218)
+aa_review를 real gate로 승격(native review 도달·리뷰어 disposable clone 격리·task-binding·content-addressed receipt·aa-recover 위험도별 merge-gate). fake-CLI e2e 15/15. 개별 수치는 §13/현재 bench로 대체.
