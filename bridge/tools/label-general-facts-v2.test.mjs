@@ -23,7 +23,7 @@ test('arguments, hashing, deterministic variants, and strict annotations without
   const { prompt, schema } = prompts[0];
   assert.equal(new Set(prompts.map(({ promptStrategy }) => promptStrategy)).size, 3);
   assert.equal(new Set(prompts.map(({ prompt }) => stableHash(prompt))).size, 3);
-  assert.ok(prompts.every(({ prompt: candidate }) => candidate.includes('one-vs-rest')));
+  assert.ok(prompts.every(({ prompt: candidate }) => candidate.includes('one-vs-rest') && candidate.includes('not ontology domain or category assignments')));
   assert.ok(prompts[0].prompt.includes('direct-definition-one-vs-rest'));
   assert.ok(prompts[1].prompt.includes('falsification-first'));
   assert.ok(prompts[2].prompt.includes('evidence-first'));

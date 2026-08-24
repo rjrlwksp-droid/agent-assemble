@@ -1,0 +1,15 @@
+{
+  "version": "memory-bank-ontology-policy-v3.0",
+  "policyKind": "read-only-ontology-reclassification-proposals",
+  "maxCandidatesPerFact": 8,
+  "passes": [
+    "reuse-first-direct",
+    "candidate-falsification",
+    "evidence-first"
+  ],
+  "agreement": "All three passes must agree exactly on domain, category, and assignment_mode before an eligible_proposal is emitted. All other results require review.",
+  "forbiddenSemanticNames": [
+    "General",
+    "Misc"
+  ]
+}

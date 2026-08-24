@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
- * Read-only, multi-pass labeler for a triage-general-facts manifest.
- * It never opens or writes a database; its only side effect is appending JSONL.
+ * Read-only, multi-pass action/routing audit labeler for a triage-general-facts manifest.
+ * Its six fixed labels are not ontology assignments; its only side effect is appending JSONL.
  */
 import { createHash } from 'node:crypto';
 import { appendFile, mkdir, readFile } from 'node:fs/promises';
@@ -89,7 +89,7 @@ export function buildPrompt({ fact, labels, variant }) {
     properties: { labels: { type: 'object', additionalProperties: false, required: ordered.map((label) => label.name), properties: Object.fromEntries(ordered.map((label) => [label.name, { type: 'object', additionalProperties: false, required: ['selected', 'rationale', 'evidence_excerpt'], properties: { selected: { type: 'boolean' }, rationale: { type: 'string' }, evidence_excerpt: { type: 'string' } } }])) } },
   };
   const prompt = [
-    'Independently evaluate every label as one-vs-rest. Do not choose a single winner and do not report confidence.',
+    'Independently evaluate every fixed action/routing audit label as one-vs-rest. These labels are not ontology domain or category assignments. Do not choose a single winner and do not report confidence.',
     `Strategy (${strategy.name}): ${strategy.instruction}`,
     'Return only JSON that exactly conforms to this schema:', JSON.stringify(schema),
     'Labels in this deterministic evaluation order:', JSON.stringify(ordered),

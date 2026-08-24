@@ -1,4 +1,4 @@
-# Memory Bank AI Labeling Methodology (v2)
+# Memory Bank AI Labeling Methodology (v2 audit labels, v3 ontology proposals)
 
 ## 0. 가정 명시 (Assumptions)
 - 본 운영 방법론 문서는 비동기 격리 환경에서 495건의 General facts AI 라벨링 파이프라인(v2)을 구축 및 운영하기 위한 구체적 가이드라인이다.
@@ -61,7 +61,7 @@
 v2 라벨링 파이프라인은 다음과 같은 8단계로 구성된다.
 
 1. **라벨 가이드 정의 (Label Guide)**: 각 라벨 범주별 엄격한 정의, 명확한 boundary, positive/negative few-shot 예시 명시.
-2. **one-vs-rest binary multi-label 분해**: 각 semantic ontology label을 독립된 Binary Classification Task로 분해한다. `OTHER_GENERAL` 같은 fallback은 one-vs-rest 대상 LLM 라벨이 아니다. 아무 specific label도 true가 아니면 해당 fact는 `unlabeled`/implicit other이며, 이를 별도 LLM 라벨로 저장하지 않는다.
+2. **one-vs-rest binary audit-signal 분해**: v2의 여섯 fixed label은 ontology domain/category가 아닌 action/routing audit signal이다. 각 signal을 독립 Binary Classification Task로 분해하며, `OTHER_GENERAL` 같은 fallback은 LLM 라벨이 아니다. 아무 signal도 true가 아니면 `unlabeled`/implicit other로 남긴다.
 3. **3 prompt variants 생성 및 약지도 실행**: Zhao et al. (2021) 및 Smith et al. (2022)에 입각하여 서로 다른 distinct queries / prompt variant 작성.
 4. **vote aggregation (투표 집계)**: 3개 variant의 결과를 단순 quorum으로 합성한다. 이는 Snorkel의 noisy correlated labeling functions를 추정하는 label model 구현이 아니며, 단일 모델 반복은 독립 annotator 합의가 아니다.
 5. **Stratified Gold Audit (층화 정답 감사)**: Gold dataset (prompt 개발셋과 final holdout 분리) 대조 감사.
@@ -71,10 +71,23 @@ v2 라벨링 파이프라인은 다음과 같은 8단계로 구성된다.
 
 ---
 
-## 4. Schema & 필드 분리 (Action Decision vs Ontology)
-- **semantic ontology labels (도메인 온톨로지 라벨)**: TaxoClass (NAACL 2021)의 계층적 다중 라벨(hierarchical multi-label), 핵심 클래스(core classes), 조상 라벨(ancestors) 구조를 따르는 본질적 지식 범주.
-- **burn labels (작업/운영 라벨)**: soft-delete, active review 이관 여부, temporary batch ID 등 action decision(작업 결정)을 위한 임시/운영 라벨.
-- **아키텍처 분리 원칙**: semantic ontology labels는 multi-label hierarchy 데이터베이스에 저장하고, burn labels는 action decision 용도의 별도 필드/테이블로 완전히 분리 관리한다.
+## 4. 세 층 분리 (Evidence, Ontology, Action/Retention)
+- **source/evidence layer**: 원문 fact, source reference, `source_hash`, 정확한 `evidence_excerpt`와 생성 provenance를 보관한다. 모델의 rationale은 원문 evidence를 대체하지 않는다.
+- **dynamic ontology assignment layer**: broad Domain / specific Category의 동적 제안 층이다. v3는 기존 pair 재사용을 우선하고, fact별 top-K(최대 8) 후보와 전체 domain 이름만 모델에 제공한다. 후보가 없고 taxonomy 전체가 상한을 넘으면 억지 분류하지 않고 review로 fail closed한다.
+- **action/retention layer**: v2의 고정 audit/routing labels와 burn/review/retention 결정 층이다. `PERSONAL_HEALTH`, `MOBILITY_VEHICLE`, `LIFE_RELATIONSHIPS`만 burn label이고 `CONSUMER_TECH`, `RESEARCH_EVIDENCE`, `PRODUCTIVITY_AUTOMATION`은 routing/review label이다. 어느 것도 ontology assignment가 아니다.
+- **아키텍처 분리 원칙**: 세 층은 별도 필드/산출물로 유지한다. ontology 제안만으로 retention action을 자동 실행하지 않는다.
+
+### v3 read-only proposal contract
+- Input manifest: `{facts:[...]}`. 각 fact는 `id` 또는 `fact_id`, `text` 또는 `fact`, optional source, 그리고 가능한 경우 `candidates:[{domain,category,description?}]`를 가진다.
+- Taxonomy input: `{domains:[{name,description?,categories?:[{name,description?}]}],facts?:{factId:[{domain,category,description?}]}}`. manifest 후보가 우선하며, 없으면 taxonomy의 해당 fact mapping, 그 다음 전체 pair가 최대 8개일 때만 그 bounded list를 사용한다.
+- `propose-ontology-reclassification-v3.mjs`는 OpenAI-compatible chat endpoint에 reuse-first direct, candidate-falsification, evidence-first의 정확히 세 pass를 보낸다. 각 성공 pass는 하나의 JSONL assignment proposal만 남긴다. endpoint failure, malformed response, candidate contract 위반, 또는 provenance 결손은 JSONL error 및 review 처리이며 적용하지 않는다.
+- `reuse`는 실제 후보 pair와 정확히 같아야 한다. `new_category`는 기존 domain 안의 새 concise category만, `new_domain`은 기존에 없는 concise domain/category만 제안한다. `General`/`Misc`는 semantic result로 금지한다. 세 pass가 domain/category/mode까지 정확히 일치할 때만 final `eligible_proposal`을 별도 resolution row에 낸다. 나머지는 `review`다.
+- `--resume`은 같은 fact/source/model/prompt-version/pass의 성공 proposal과 이미 기록된 resolution을 재사용한다. 이 도구는 JSONL 외의 적용을 하지 않는다.
+
+### 원본 memory-bank 및 OpenCrab과의 비교
+원본 `jung-wan-kim/memory-bank`의 ontology classifier 설계는 broad Domain / specific Category, 기존 domain/category 재사용 우선, 사실별 임베딩 top-K 후보와 전체 domain 목록의 LLM 제공, 그리고 relation detection 별도 pass라는 방향을 가진다. v3는 이 분류 계약을 read-only proposal로 좁혀 재현하며, General/Misc는 semantic class가 아니라 3회의 deterministic content failure 이후의 운영 fallback이라는 경계를 유지한다.
+
+OpenCrab에서는 evidence/claim 분리, source/provenance, candidate → validated → promoted lifecycle, typed edge grammar 원칙만 차용한다. 현재 OpenCrab extractor의 단일 LLM extraction과 heuristic semantic-scorer fallback을 정확도 근거로 삼지 않으며, OpenCrab 전체 도입은 보류한다. relation detection도 v3 assignment pass와 분리된 후속 단계다.
 
 ---
 
@@ -109,13 +122,14 @@ v2 라벨링 파이프라인은 다음과 같은 8단계로 구성된다.
 
 1. **Pre-Burn Snapshot Read-Only 재감사**: 기존 163건을 먼저 복원하지 않고, soft-delete 이전의 pre-burn snapshot을 `read-only` 상태로 유지한 채 재감사를 진행한다.
 2. **False Positive 선별 및 승인 복원**: read-only 재감사를 통해 식별된 `false positive` 항목에 한하여 별도 승인 절차를 거쳐 원본 상태로 `복원`한다.
-3. **one-vs-rest multi-label 분해 적용**: 495건 데이터 전체에 대해 specific semantic ontology label별 독립 binary task를 적용한다. 어떤 specific label도 true가 아니면 `unlabeled`/implicit other로 남기며 `OTHER_GENERAL`을 LLM fallback label로 생성하지 않는다.
+3. **v2 audit-signal 분해와 v3 ontology proposal 분리 적용**: v2는 여섯 action/routing signal을 독립 binary task로 기록한다. v3 domain/category proposal은 별도 JSONL과 3-pass exact-agreement gate를 사용하며, 어떤 층도 `OTHER_GENERAL`을 semantic fallback으로 생성하지 않는다.
 4. **3 prompt variants 약지도 집계**: 3개 distinct queries 실행 후 vote aggregation 적용.
 5. **Gold Audit & Active Review**: prompt 개발셋 및 final holdout 대조 감사 실행. disagreement 전수와 각 semantic ontology label의 predicted-positive/negative selected 각 35개 이상(집단이 더 작으면 전수)을 판정한다. 경계 사례는 사용자 adjudication을 수행한다.
 6. **v2 정책 검증 및 이관**: 우리의 운영 정책(empirical precision>=.98, Wilson 95% lower>=.90, evaluated predicted-positive>=35 등) 통과 데이터만 recoverable soft-delete 후보 지정, 미충족은 review 처리.
 
 ### 산출물 명세
-- **`label-general-facts-v2.jsonl`**: 495건 전체의 provenance, prompt variant 실행 기록과 라벨 판정. 보정되지 않은 raw logit이나 모델 자기 confidence는 수집·사용하지 않는다.
+- **`label-general-facts-v2.jsonl`**: 495건 전체의 action/routing audit label provenance와 prompt variant 실행 기록. 보정되지 않은 raw logit이나 모델 자기 confidence는 수집·사용하지 않는다.
+- **`propose-ontology-reclassification-v3.jsonl`**: read-only dynamic ontology assignment proposal, pass provenance, 그리고 eligible/review resolution. 이 파일은 적용 명령이나 retention action이 아니다.
 - **aggregate summary/review**: label별 표본·precision·Wilson 하한·disagreement·review 이관을 집계한 요약과 판정 기록.
 - **gold holdout**: 프롬프트 개발에 사용하지 않은 최종 대조 표본과 human audit 결과.
 - **v1-v2 confusion list**: v1 (Luna medium 단일 분류)과 v2 (약지도 multi-label 및 human audit) 간 전환 및 review 이관 목록.
