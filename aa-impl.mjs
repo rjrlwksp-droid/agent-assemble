@@ -1628,8 +1628,16 @@ async function reviewTask(args) {
   if (diversityOk === false && risk !== 'LOW') reviewVerdict = 'INDETERMINATE';
   const status = reviewStatus(reviewVerdict);
   const rawReview = out.result?.stdout || '';
+  let detHash = null;
+  try {
+    const gd = await runGit(cwd, ['rev-parse', '--git-dir']);
+    if (gd.code === 0) {
+      const detPath = resolve(cwd, gd.stdout.trim(), 'aa-reviews', 'deterministic', `${initialDiffInfo.diff_sha256}.json`);
+      if (existsSync(detPath)) detHash = createHash('sha256').update(readFileSync(detPath)).digest('hex');
+    }
+  } catch { /* det receipt optional at write time */ }
   const receipt = {
-    schema: 1,
+    schema: 2,
     task_id: receiptTaskId,
     base_sha: baseSha,
     candidate_sha: candidateSha,
@@ -1637,6 +1645,9 @@ async function reviewTask(args) {
     reviewer_vendor: entry.vendor,
     reviewer_backend: reviewerIdentity.backend,
     reviewer_family: reviewerIdentity.family,
+    reviewer_model: entry.model || null,
+    rubric_sha256: createHash('sha256').update(String(focus || '')).digest('hex'),
+    deterministic_checks_receipt_sha256: detHash,
     author_vendor: authorVendor || null,
     diversity_ok: diversityOk,
     execution_status: executionStatus,

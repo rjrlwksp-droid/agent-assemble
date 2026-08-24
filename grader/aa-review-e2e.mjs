@@ -129,11 +129,15 @@ try {
     assert.equal(result.review_agent, 'qa_codex');
     assert.equal(result.diversity_ok, true);
   });
-  check('content-addressed receipt is written to destination git dir', () => {
+  check('content-addressed receipt v2 fields are written to destination git dir', () => {
     const receipt = JSON.parse(readFileSync(join(repo, '.git', 'aa-reviews', `${result.diff_sha256}.json`), 'utf8'));
     assert.equal(receipt.task_id, 'bound-review');
     assert.equal(receipt.review_verdict, 'PASS');
     assert.equal(receipt.reviewer_backend, 'codex');
+    assert.equal(receipt.schema, 2);
+    assert.ok(Object.hasOwn(receipt, 'reviewer_model'));
+    assert.ok(Object.hasOwn(receipt, 'rubric_sha256'));
+    assert.ok(Object.hasOwn(receipt, 'deterministic_checks_receipt_sha256'));
   });
   writeFileSync(join(repo, 'head-mismatch.txt'), 'changed\n');
   git(['add', 'head-mismatch.txt']);

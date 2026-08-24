@@ -236,7 +236,7 @@ function reviewGate(dest, worktree, files, metadata) {
   } catch {
     return { risk, status: 'BLOCKED', reason: 'REVIEW_RECEIPT_STALE', warning: null, diff_sha256, receipt_path: receiptPath };
   }
-  if (receipt.schema !== 1
+  if (receipt.schema !== 1 && receipt.schema !== 2
     || receipt.base_sha !== metadata.base_sha
     || receipt.candidate_sha !== metadata.worktree_sha
     || receipt.diff_sha256 !== diff_sha256) {
