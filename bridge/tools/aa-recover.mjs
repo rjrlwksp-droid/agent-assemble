@@ -570,7 +570,9 @@ Options:
     console.log(formatHumanOutput(result, args));
   }
 
-  if (!result.ok && !args.json) {
+  // Exit nonzero on any rejected result, independent of output format — a
+  // structured caller reading --json must not treat {"ok":false} as success.
+  if (!result.ok) {
     process.exitCode = 1;
   }
 }
