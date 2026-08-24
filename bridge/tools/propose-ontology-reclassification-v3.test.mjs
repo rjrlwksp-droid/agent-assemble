@@ -13,6 +13,7 @@ import {
   parseProposal,
   parseTaxonomy,
   runPasses,
+  validResolution,
 } from './propose-ontology-reclassification-v3.mjs';
 
 const directory = await mkdtemp(join(tmpdir(), 'ontology-v3-'));
@@ -252,3 +253,132 @@ test('defect 6 & disagreement: absent bounded candidates produce no-call provena
     assert.match(row.candidates_hash, /^[0-9a-f]{64}$/);
   }
 });
+
+test('resume validates historical resolution: forged or malformed eligible resolution is re-evaluated fail-closed', async () => {
+  assert.equal(validResolution({ resolution: { status: 'eligible_proposal' } }), false, 'malformed resolution missing fields fail closed');
+  assert.equal(validResolution({ resolution: { status: 'eligible_proposal', agreement_hash: 'h', eligible_proposal: { domain: 'Work', category: 'Planning', assignment_mode: 'reuse' } } }), true);
+  assert.equal(validResolution({ resolution: { status: 'review' } }), true);
+  assert.equal(validResolution({ resolution: { status: 'invalid' } }), false);
+
+  const out = join(directory, 'forged-resolution.jsonl');
+  const fetcher = async () => ({
+    ok: true,
+    json: async () => ({
+      choices: [{ message: { content: JSON.stringify({ proposal: { domain: 'Work', category: 'Planning', assignment_mode: 'reuse', evidence_excerpt: 'Plan', rationale: 'matches' } }) } }],
+    }),
+  });
+
+  const baseInput = {
+    manifestData: { facts: [{ id: 'f-forged', text: 'Plan the delivery.' }] },
+    taxonomyData,
+    out,
+    endpoint: 'http://example.test',
+    model: 'mock',
+    fetch: fetcher,
+  };
+
+  // Step 1: Initial run
+  await runPasses(baseInput);
+  const rows = (await readFile(out, 'utf8')).trim().split(/\r?\n/).map(JSON.parse);
+
+  // Case A: Forged resolution with mismatched domain
+  const forgedDomainRows = rows.map((row) => {
+    if (row.resolution) {
+      return {
+        ...row,
+        resolution: {
+          status: 'eligible_proposal',
+          eligible_proposal: { domain: 'Home', category: 'Repair', assignment_mode: 'reuse' },
+          agreement_hash: row.resolution.agreement_hash,
+        },
+      };
+    }
+    return row;
+  });
+  await writeFile(out, `${forgedDomainRows.map(JSON.stringify).join('\n')}\n`, 'utf8');
+
+  const resForgedDomain = await runPasses({
+    ...baseInput,
+    resume: true,
+    fetch: async () => { throw new Error('must not call LLM'); },
+  });
+  assert.equal(resForgedDomain.written, 1, 'recalculated resolution must be written');
+  assert.equal(resForgedDomain.eligible, 1, 'recalculated resolution from matching passes is eligible');
+
+  const updatedRows = (await readFile(out, 'utf8')).trim().split(/\r?\n/).map(JSON.parse);
+  assert.equal(updatedRows.at(-1).resolution.eligible_proposal.domain, 'Work', 'resolution domain was repaired');
+
+  // Case B: Forged resolution with mismatched agreement_hash
+  const forgedHashRows = updatedRows.map((row, idx) => {
+    if (idx === updatedRows.length - 1 && row.resolution) {
+      return { ...row, resolution: { ...row.resolution, agreement_hash: 'badhash' } };
+    }
+    return row;
+  });
+  await writeFile(out, `${forgedHashRows.map(JSON.stringify).join('\n')}\n`, 'utf8');
+
+  const resForgedHash = await runPasses({
+    ...baseInput,
+    resume: true,
+    fetch: async () => { throw new Error('must not call LLM'); },
+  });
+  assert.equal(resForgedHash.written, 1, 'recalculated resolution must be written when agreement_hash fails');
+
+  // Case C: Forged eligible resolution where passes actually DISAGREE
+  const disagreeOut = join(directory, 'forged-disagree.jsonl');
+  let passIdx = 0;
+  const disagreeChoices = ['Planning', 'Delivery', 'Planning'];
+  const disagreeFetcher = async () => ({
+    ok: true,
+    json: async () => ({
+      choices: [{ message: { content: JSON.stringify({ proposal: { domain: 'Work', category: disagreeChoices[passIdx++], assignment_mode: 'reuse', evidence_excerpt: 'Plan', rationale: 'matches' } }) } }],
+    }),
+  });
+
+  await runPasses({ ...baseInput, out: disagreeOut, fetch: disagreeFetcher });
+  const disagreeRows = (await readFile(disagreeOut, 'utf8')).trim().split(/\r?\n/).map(JSON.parse);
+  const forgedDisagreeRows = disagreeRows.map((row) => {
+    if (row.resolution) {
+      return {
+        ...row,
+        resolution: {
+          status: 'eligible_proposal',
+          eligible_proposal: { domain: 'Work', category: 'Planning', assignment_mode: 'reuse' },
+          agreement_hash: 'fake',
+        },
+      };
+    }
+    return row;
+  });
+  await writeFile(disagreeOut, `${forgedDisagreeRows.map(JSON.stringify).join('\n')}\n`, 'utf8');
+
+  const resForgedDisagree = await runPasses({
+    ...baseInput,
+    out: disagreeOut,
+    resume: true,
+    fetch: async () => { throw new Error('must not call LLM'); },
+  });
+  assert.equal(resForgedDisagree.eligible, 0, 'forged eligible resolution on disagreeing passes must NOT be counted as eligible');
+  assert.equal(resForgedDisagree.review, 1, 'disagreeing passes must recalculate to review');
+
+  // Case D: Malformed resolution fail closed
+  const malformedOut = join(directory, 'malformed-resolution.jsonl');
+  await runPasses({ ...baseInput, out: malformedOut });
+  const malformedRows = (await readFile(malformedOut, 'utf8')).trim().split(/\r?\n/).map(JSON.parse).map((row) => {
+    if (row.resolution) {
+      return { ...row, resolution: { status: 'eligible_proposal' } };
+    }
+    return row;
+  });
+  await writeFile(malformedOut, `${malformedRows.map(JSON.stringify).join('\n')}\n`, 'utf8');
+
+  const resMalformed = await runPasses({
+    ...baseInput,
+    out: malformedOut,
+    resume: true,
+    fetch: async () => { throw new Error('must not call LLM'); },
+  });
+  assert.equal(resMalformed.written, 1, 'malformed historical resolution forces recalculation');
+  assert.equal(resMalformed.eligible, 1, 'recalculated valid resolution succeeds');
+});
+

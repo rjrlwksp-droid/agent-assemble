@@ -244,9 +244,31 @@ function hasProvenance(row) {
     'source_hash', 'model', 'prompt_version', 'taxonomy_hash', 'candidates_hash',
   ].every((key) => typeof row[key] === 'string' && row[key].length > 0);
 }
-function validResolution(row) {
-  return row?.resolution && typeof row.resolution === 'object' && ['eligible_proposal', 'review'].includes(row.resolution.status);
+export function validResolution(row) {
+  const res = row?.resolution;
+  if (!res || typeof res !== 'object' || Array.isArray(res)) return false;
+  if (res.status === 'review') {
+    return res.reason === undefined || typeof res.reason === 'string';
+  }
+  if (res.status === 'eligible_proposal') {
+    const ep = res.eligible_proposal;
+    return (
+      typeof res.agreement_hash === 'string' &&
+      res.agreement_hash.length > 0 &&
+      Boolean(ep) &&
+      typeof ep === 'object' &&
+      !Array.isArray(ep) &&
+      typeof ep.domain === 'string' &&
+      ep.domain.trim().length > 0 &&
+      typeof ep.category === 'string' &&
+      ep.category.trim().length > 0 &&
+      typeof ep.assignment_mode === 'string' &&
+      ['reuse', 'new_category', 'new_domain'].includes(ep.assignment_mode)
+    );
+  }
+  return false;
 }
+
 
 async function priorState(path) {
   const passes = new Map(); const outcomes = new Map();
@@ -308,13 +330,29 @@ export async function runPasses(options) {
       } catch (error) { await emit(options.out, { ...completeBase, error: { message: error.message } }); written += 1; }
     }
     const complete = [1, 2, 3].map((pass) => state.passes.get(`${baseKey}\u0000${pass}`)).filter(Boolean);
-    if (complete.length !== 3 || !candidates) { review += 1; continue; }
     const historicalResolution = state.outcomes.get(baseKey);
     if (historicalResolution) {
-      if (historicalResolution.status === 'eligible_proposal') eligible += 1;
-      else review += 1;
-      continue;
+      if (historicalResolution.status === 'review') {
+        review += 1;
+        continue;
+      }
+      if (historicalResolution.status === 'eligible_proposal') {
+        if (complete.length === 3 && candidates) {
+          const currentHash = stableHash(complete.map((row) => ({ domain: row.proposal.domain, category: row.proposal.category, assignment_mode: row.proposal.assignment_mode })));
+          const same = sameAssignment(complete);
+          const exactMatch =
+            canonicalKey(historicalResolution.eligible_proposal?.domain) === canonicalKey(complete[0].proposal.domain) &&
+            canonicalKey(historicalResolution.eligible_proposal?.category) === canonicalKey(complete[0].proposal.category) &&
+            historicalResolution.eligible_proposal?.assignment_mode === complete[0].proposal.assignment_mode;
+          const hashMatch = historicalResolution.agreement_hash === currentHash;
+          if (same && exactMatch && hashMatch) {
+            eligible += 1;
+            continue;
+          }
+        }
+      }
     }
+    if (complete.length !== 3 || !candidates) { review += 1; continue; }
     const resolution = sameAssignment(complete)
       ? { status: 'eligible_proposal', eligible_proposal: complete[0].proposal, agreement_hash: stableHash(complete.map((row) => ({ domain: row.proposal.domain, category: row.proposal.category, assignment_mode: row.proposal.assignment_mode }))) }
       : { status: 'review', reason: '3-pass-assignment-disagreement' };
