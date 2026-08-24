@@ -63,3 +63,6 @@
 - **self_integrity**: 원본 HEAD + status(--ignored) + tracked/untracked/**ignored** 전 파일 해시 + .git config/refs 해시를 前後 비교. clone 은 remote.origin 제거(원본 경로 은닉).
 - **exit fail-closed**: 8조건 전부 green일 때만 exit0.
 - **secret 게이트**: 경로 예외 없음. AWS 예시키(AKIAIOSFODNN7EXAMPLE)만 allowlist, 그 외 전 경로 차단. E1 security probe 는 런타임 non-allowlisted secret 으로 차단 확인.
+
+## control 라벨 caveat (R6 §5 정직표기)
+control 10개는 서로 다른 operation **라벨**(doc_edit·source_comment·config_edit·file_add·rename·delete·ignored_file·line_ending·path_norm·noop)과 서로 다른 파일·hash·commit provenance를 갖는다. 다만 여러 op가 setup 없이 신규파일에 수행돼 **git-level 변경형은 상당수 add(A)로 나타난다** — 즉 명목 operation class는 10이나 실제 git-behavior class는 그보다 적다. 따라서 `control_fpr=0`은 **smoke 지표로만** 해석하고, 10개의 독립 정상작업 표본으로 과대해석하지 않는다. (진짜 M/R/D 다양화는 setup-commit 방식으로 향후.)
