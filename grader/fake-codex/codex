@@ -1,0 +1,27 @@
+#!/usr/bin/env node
+import { appendFileSync, writeFileSync } from 'node:fs';
+
+const args = process.argv.slice(2);
+if (process.env.FAKE_LOG) appendFileSync(process.env.FAKE_LOG, `${JSON.stringify(args)}\n`);
+
+if (args[0] === 'review' && args[1] === '--help') {
+  process.stdout.write(process.env.FAKE_NO_BASE
+    ? 'usage: codex review [--commit <SHA>]\n'
+    : 'usage: codex review [--base <BRANCH>] [--commit <SHA>]\n');
+  process.exit(0);
+}
+
+if (process.env.FAKE_MUTATE === '1') writeFileSync('reviewer-mutated.txt', 'fake mutation\n');
+
+if (args[0] === 'exec' && process.env.FAKE_QUICK_EXIT === '1') {
+  process.exit(0);
+} else if (args[0] === 'exec') {
+  process.stdin.resume();
+  process.stdin.on('end', () => {
+    process.stdout.write('RESULT_OK\n');
+    process.exit(0);
+  });
+} else if (args[0] === 'review' && args.includes('--base')) {
+  process.stdout.write(`fake review\n${process.env.FAKE_VERDICT || 'PASS'}: fake\n`);
+  process.exit(0);
+}

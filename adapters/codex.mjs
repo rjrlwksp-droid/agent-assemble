@@ -2,7 +2,7 @@
 // Replaces oma agent:spawn for codex/chatgpt vendors.
 // Verified: `echo "<task>" | codex.exe exec --skip-git-repo-check -s read-only --color never -m <model> -` works headlessly.
 
-import { existsSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
 import { homedir } from 'node:os';
 
@@ -60,6 +60,8 @@ export function resolveCodexDir() {
 
 export function resolveCodexBin(codexDir) {
   const dir = codexDir || resolveCodexDir();
+  const scriptCandidate = join(dir, 'codex');
+  if (dir && existsSync(scriptCandidate)) return scriptCandidate;
   const exeNames = process.platform === 'win32' ? ['codex.exe', 'chatgpt.exe'] : ['codex', 'chatgpt'];
   for (const name of exeNames) {
     const candidate = join(dir, name);
@@ -67,6 +69,17 @@ export function resolveCodexBin(codexDir) {
   }
   // Fall back to PATH
   return process.platform === 'win32' ? 'codex.exe' : 'codex';
+}
+
+// CLI help is prose, so match an option token rather than a word boundary.
+// A hyphen is not a word character: /\b--base\b/ never matches "--base".
+export function supportsCodexReviewBase(helpText) {
+  return String(helpText).split(/[^A-Za-z0-9_-]+/).includes('--base');
+}
+
+function isNodeShebangScript(path) {
+  try { return /^#!.*\bnode(?:\s|$)/.test(readFileSync(path, 'utf8').slice(0, 128)); }
+  catch { return false; }
 }
 
 // ─── classifyCodexDirect — success-signal-first ──────────────────────────────
@@ -138,6 +151,11 @@ export function classifyCodexDirect(res, diffInfo) {
 export async function dispatchCodex(tier, task, cwd, sessionId, computeDiff, options = {}) {
   const codexDir = resolveCodexDir();
   const codexBin = resolveCodexBin(codexDir);
+  // Run a Node shebang shim explicitly; this also makes the fake CLI portable
+  // on Windows, where a no-extension script is not directly spawnable.
+  const codexInvocation = existsSync(codexBin) && isNodeShebangScript(codexBin)
+    ? { bin: process.execPath, prefix: [codexBin] }
+    : { bin: codexBin, prefix: [] };
 
   // Verify binary exists (unless it's a bare name for PATH lookup)
   const isBareCmd = !codexBin.includes('/') && !codexBin.includes('\\');
@@ -189,19 +207,22 @@ export async function dispatchCodex(tier, task, cwd, sessionId, computeDiff, opt
 
   let args;
   let reviewAdapter = null;
+  let downgradeReason = null;
   if (options.reviewMode) {
-    const capability = await runProc(codexBin, ['review', '--help'], {
+    const capability = await runProc(codexInvocation.bin, [...codexInvocation.prefix, 'review', '--help'], {
       cwd: targetDir, env, wallMs: 30_000, idleMs: 30_000,
     });
     const helpText = stripAnsi(`${capability.stdout}\n${capability.stderr}`);
-    if (capability.code === 0 && /\b--base\b/.test(helpText) && options.baseSha) {
+    if (capability.code === 0 && supportsCodexReviewBase(helpText) && options.baseSha) {
       reviewAdapter = 'native';
       args = ['review', '--base', options.baseSha, '-s', 'read-only', '--color', 'never'];
       if (tier.model) args.push('-m', tier.model);
       if (tier.effort) args.push('-c', `model_reasoning_effort="${tier.effort}"`);
-      args.push(prompt);
     } else {
       reviewAdapter = 'prompt';
+      downgradeReason = capability.code !== 0
+        ? 'codex review --help failed'
+        : (!options.baseSha ? 'base_sha is unavailable' : 'codex review --base is unavailable');
       args = ['exec', '-C', targetDir, '-s', sandbox, '--color', 'never', '--skip-git-repo-check'];
       if (tier.model) args.push('-m', tier.model);
       if (tier.effort) args.push('-c', `model_reasoning_effort="${tier.effort}"`);
@@ -215,12 +236,13 @@ export async function dispatchCodex(tier, task, cwd, sessionId, computeDiff, opt
 
   log(`dispatch ${tier.id} (${tier.vendor}) via codex ${options.reviewMode ? `review (${reviewAdapter})` : 'exec'} -C ${targetDir} -s ${sandbox}${tier.model ? ` -m ${tier.model}` : ''}${tier.effort ? ` -c model_reasoning_effort="${tier.effort}"` : ''}`);
 
-  const res = await runProc(codexBin, args, {
+  const res = await runProc(codexInvocation.bin, [...codexInvocation.prefix, ...args], {
     cwd: targetDir,
     env,
     wallMs: options.wallMs || 1_800_000,
     idleMs: options.idleMs || 240_000,
     stdin: reviewAdapter === 'native' ? undefined : prompt,
+    stdinDelayMs: reviewAdapter === 'prompt' ? 100 : 0,
   });
 
   let diffInfo = { diff: '', files: [] };
@@ -238,6 +260,7 @@ export async function dispatchCodex(tier, task, cwd, sessionId, computeDiff, opt
     verdict,
     diffInfo,
     review_adapter: reviewAdapter,
+    downgrade_reason: downgradeReason,
     rawTail: clean.split('\n').slice(-8).join('\n'),
   };
 }

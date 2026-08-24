@@ -102,17 +102,35 @@ function startWatchHeartbeat(watchDir, idleMs, bumpIdle) {
 
 // ─── runProc (pipe-based, fallback) ─────────────────────────────────────────
 // options.stdin: optional string written to child stdin then closed (for codex exec -).
-export function runProc(bin, args, { cwd, env, wallMs, idleMs, stdin, watchDir }) {
+export function runProc(bin, args, { cwd, env, wallMs, idleMs, stdin, watchDir, stdinDelayMs = 0 }) {
   return new Promise(resolve => {
     const started = Date.now();
     let stdout = '', stderr = '';
-    let timedOut = false, idleTimedOut = false, done = false;
+    let timedOut = false, idleTimedOut = false, done = false, stdinError = null;
+    let stdinPending = stdin != null;
+    let stdinTimer = null;
 
     const child = spawn(bin, args, { cwd, env, windowsHide: true });
 
-    // Write stdin prompt and close if provided.
+    // EPIPE is asynchronous on Windows when a CLI exits before consuming stdin.
+    // Always consume it so a prompt fallback cannot terminate this process.
+    child.stdin.on('error', error => {
+      stdinError = error;
+      stderr += `\n[stdin error] ${error.code || error.message}`;
+    });
+
+    // An optional review-only delay lets a quick-exit CLI close its pipe first,
+    // making the input failure deterministic even on buffered platforms.
+    const sendStdin = () => {
+      stdinPending = false;
+      try { child.stdin.write(stdin, 'utf8'); child.stdin.end(); } catch (error) {
+        stdinError = error;
+        stderr += `\n[stdin error] ${error.code || error.message}`;
+      }
+    };
     if (stdin != null) {
-      try { child.stdin.write(stdin, 'utf8'); child.stdin.end(); } catch { /* best-effort */ }
+      if (stdinDelayMs > 0) stdinTimer = setTimeout(sendStdin, stdinDelayMs);
+      else sendStdin();
     }
 
     const killTree = () => {
@@ -136,8 +154,12 @@ export function runProc(bin, args, { cwd, env, wallMs, idleMs, stdin, watchDir }
     const finish = code => {
       if (done) return;
       done = true;
-      clearTimeout(wall); clearTimeout(idle); clearInterval(heartbeat);
-      resolve({ code, stdout, stderr, timedOut, idleTimedOut, ms: Date.now() - started });
+      clearTimeout(wall); clearTimeout(idle); clearInterval(heartbeat); clearTimeout(stdinTimer);
+      if (stdinPending) {
+        stdinError = new Error('child exited before stdin was written');
+        stderr += '\n[stdin error] child exited before stdin was written';
+      }
+      resolve({ code: stdinError ? -1 : code, stdout, stderr, timedOut, idleTimedOut, ms: Date.now() - started });
     };
 
     child.stdout.on('data', chunk => { stdout += chunk.toString(); bumpIdle(); });

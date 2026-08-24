@@ -15,6 +15,7 @@
 
 import {
   existsSync,
+  mkdtempSync,
   mkdirSync,
   readFileSync,
   rmSync,
@@ -25,7 +26,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 
 import {
   AGY_BIN,
@@ -1332,6 +1333,50 @@ function reviewStatus(reviewVerdict) {
   return reviewVerdict === 'PASS' || reviewVerdict === 'WARNING' ? 'SUCCESS' : 'FAIL';
 }
 
+async function snapshotReviewTree(worktree) {
+  const groups = [
+    ['tracked', ['ls-files', '-z']],
+    ['untracked', ['ls-files', '-z', '-o', '--exclude-standard']],
+    ['ignored', ['ls-files', '-z', '-o', '-i', '--exclude-standard']],
+  ];
+  const hashes = {};
+  for (const [name, args] of groups) {
+    const listed = await runGit(worktree, args);
+    if (listed.code !== 0) throw new Error(`Unable to snapshot ${name} files in ${worktree}.`);
+    const digest = createHash('sha256');
+    for (const path of listed.stdout.split('\0').filter(Boolean)) {
+      const contents = readFileSync(join(worktree, path));
+      digest.update(path); digest.update('\0');
+      digest.update(createHash('sha256').update(contents).digest()); digest.update('\0');
+    }
+    hashes[name] = digest.digest('hex');
+  }
+  return hashes;
+}
+
+function reviewSnapshotsMatch(before, after) {
+  return ['tracked', 'untracked', 'ignored'].every(group => before[group] === after[group]);
+}
+
+async function createReviewClone(target, candidateSha) {
+  const root = mkdtempSync(join(tmpdir(), 'aa-review-'));
+  const clone = join(root, 'candidate');
+  const cloned = await runProc('git', ['clone', '--no-local', '--no-checkout', target, clone], {
+    cwd: target, env: process.env, wallMs: 60_000, idleMs: 60_000,
+  });
+  if (cloned.code !== 0) {
+    rmSync(root, { recursive: true, force: true });
+    throw new Error(`Unable to create review clone: ${stripAnsi(cloned.stderr || cloned.stdout)}`);
+  }
+  const checkout = await runGit(clone, ['checkout', '--detach', candidateSha]);
+  const head = await runGit(clone, ['rev-parse', 'HEAD']);
+  if (checkout.code !== 0 || head.code !== 0 || head.stdout.trim() !== candidateSha) {
+    rmSync(root, { recursive: true, force: true });
+    throw new Error(`Review clone HEAD does not match candidate_sha ${candidateSha}.`);
+  }
+  return { root, clone };
+}
+
 async function reviewTask(args) {
   if (CONFIG_ERROR) return { error: CONFIG_ERROR };
 
@@ -1405,7 +1450,6 @@ async function reviewTask(args) {
     return { error: e.message };
   }
 
-  const task = buildReviewPrompt({ target, focus, diffInfo: initialDiffInfo, baseSha, candidateSha });
   const taskId = newTaskId();
   const sessionId = taskId.replace(/[^a-zA-Z0-9_-]/g, '');
 
@@ -1416,37 +1460,61 @@ async function reviewTask(args) {
   });
 
   const started = Date.now();
-  // Review runs in-place (no new worktree)
-
   let out;
-  if (entry.vendor === 'antigravity') {
-    const tierObj = {
-      id: `${agentId}-review`,
-      vendor: 'antigravity',
-      model: entry.model || '',
-      cliModel: entry.cliModel || entry.model || '',
-      effort: entry.effort || null,
-    };
-    out = await dispatchAgy(tierObj, task, target, sessionId, computeDiff, { ...timerOpts, inPlace: true, reviewMode: true });
-  } else if (entry.vendor === 'codex') {
-    const tierObj = { id: `${agentId}-review`, vendor: entry.vendor, model: entry.model || null, effort: entry.effort || null };
-    out = await dispatchCodex(tierObj, task, target, sessionId, computeDiff, {
-      ...timerOpts, inPlace: true, reviewMode: true, baseSha, candidateSha,
-    });
-  } else if (entry.vendor === 'claude') {
-    const tierObj = { id: `${agentId}-review`, vendor: entry.vendor, model: entry.model || null, effort: entry.effort || null };
-    out = await dispatchClaude(tierObj, task, target, sessionId, computeDiff, { ...timerOpts, inPlace: true, reviewMode: true });
-  } else {
+  let readOnlyViolation = null;
+  let reviewRoot = null;
+  try {
+    // All providers receive a disposable candidate clone.  Snapshot both trees:
+    // clone changes prove a reviewer attempted a write, source changes prove a
+    // containment failure.
+    const sourceBefore = await snapshotReviewTree(target);
+    const isolated = await createReviewClone(target, candidateSha);
+    reviewRoot = isolated.root;
+    const reviewClone = isolated.clone;
+    const cloneBefore = await snapshotReviewTree(reviewClone);
+    const task = buildReviewPrompt({ target: reviewClone, focus, diffInfo: initialDiffInfo, baseSha, candidateSha });
+
+    if (entry.vendor === 'antigravity') {
+      const tierObj = {
+        id: `${agentId}-review`, vendor: 'antigravity', model: entry.model || '',
+        cliModel: entry.cliModel || entry.model || '', effort: entry.effort || null,
+      };
+      out = await dispatchAgy(tierObj, task, reviewClone, sessionId, computeDiff, { ...timerOpts, inPlace: true, reviewMode: true });
+    } else if (entry.vendor === 'codex') {
+      const tierObj = { id: `${agentId}-review`, vendor: entry.vendor, model: entry.model || null, effort: entry.effort || null };
+      out = await dispatchCodex(tierObj, task, reviewClone, sessionId, computeDiff, {
+        ...timerOpts, inPlace: true, reviewMode: true, baseSha, candidateSha,
+      });
+    } else if (entry.vendor === 'claude') {
+      const tierObj = { id: `${agentId}-review`, vendor: entry.vendor, model: entry.model || null, effort: entry.effort || null };
+      out = await dispatchClaude(tierObj, task, reviewClone, sessionId, computeDiff, { ...timerOpts, inPlace: true, reviewMode: true });
+    } else {
+      out = {
+        result: { code: -1, stdout: '', stderr: `Unknown vendor: ${entry.vendor}`, timedOut: false, idleTimedOut: false, ms: 0 },
+        worktree: reviewClone, branch: null,
+        verdict: { verdict: 'DEAD', reason: `Unknown vendor '${entry.vendor}' for review`, reset_hint: null },
+        diffInfo: { diff: '', files: [] }, rawTail: '',
+      };
+    }
+
+    const [cloneAfter, sourceAfter] = await Promise.all([
+      snapshotReviewTree(reviewClone), snapshotReviewTree(target),
+    ]);
+    if (!reviewSnapshotsMatch(cloneBefore, cloneAfter) || !reviewSnapshotsMatch(sourceBefore, sourceAfter)) {
+      readOnlyViolation = 'READ_ONLY_VIOLATION';
+    }
+  } catch (e) {
     out = {
-      result: { code: -1, stdout: '', stderr: `Unknown vendor: ${entry.vendor}`, timedOut: false, idleTimedOut: false, ms: 0 },
-      worktree: target, branch: null,
-      verdict: { verdict: 'DEAD', reason: `Unknown vendor '${entry.vendor}' for review`, reset_hint: null },
-      diffInfo: { diff: '', files: [] },
-      rawTail: '',
+      result: { code: -1, stdout: '', stderr: e.message, timedOut: false, idleTimedOut: false, ms: 0 },
+      worktree: null, branch: null,
+      verdict: { verdict: 'FAILED', reason: e.message, reset_hint: null },
+      diffInfo: { diff: '', files: [] }, rawTail: e.message,
     };
+  } finally {
+    if (reviewRoot) rmSync(reviewRoot, { recursive: true, force: true });
   }
 
-  const executionStatus = reviewExecutionStatus(out);
+  const executionStatus = readOnlyViolation || reviewExecutionStatus(out);
   const reviewVerdict = parseReviewVerdict(out.result?.stdout, executionStatus);
   const status = reviewStatus(reviewVerdict);
   const diversityOk = reviewDiversityOk(authorVendor, entry.vendor);
@@ -1454,7 +1522,7 @@ async function reviewTask(args) {
     updateAgentState(agentId, executionStatus === 'OK' ? 'OK' : out.verdict.verdict, out.verdict.reset_hint, state);
     state.tasks[taskId] = {
       ...(state.tasks[taskId] || {}),
-      status, worktree: out.worktree, branch: out.branch,
+      status, worktree: target, branch: out.branch,
       ended_ts: new Date().toISOString(), attempts: 1,
     };
   });
@@ -1475,9 +1543,11 @@ async function reviewTask(args) {
     review_verdict: reviewVerdict,
     review_warning: reviewVerdict === 'WARNING',
     review_adapter: out.review_adapter || null,
+    downgrade_reason: out.downgrade_reason || null,
+    read_only_violation: readOnlyViolation,
     diversity_ok: diversityOk,
     review_stdout: out.result?.stdout || '',
-    exit_reason: out.verdict.reason,
+    exit_reason: readOnlyViolation || out.verdict.reason,
     duration_ms: Date.now() - started,
     raw_tail: out.rawTail,
     note: status === 'SUCCESS'
