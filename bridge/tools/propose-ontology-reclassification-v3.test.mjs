@@ -113,6 +113,20 @@ test('defect 2: concise English 1-3 words rule for proposals and legacy loading 
   assert.equal(legacyTaxonomy.domains[0].categories[0].name, 'Legacy Four Word Category Name');
 });
 
+test('prompt states new-name rules and preserves legacy candidate spelling for reuse', () => {
+  const { prompt } = buildPrompt({
+    fact: { id: 'f-prompt-rules', text: 'Plan delivery' },
+    candidates: [{ domain: '업무', category: '계획' }],
+    domainNames: ['업무'],
+    pass: 1,
+  });
+
+  assert.match(prompt, /reuse, select an exact candidate pair and preserve its domain and category spelling exactly; legacy non-English names are allowed/);
+  assert.match(prompt, /new_category, use an existing domain name with its exact existing spelling, and make only the new category an ASCII English name of 1-3 whitespace-separated words/);
+  assert.match(prompt, /new_domain, make both the new domain and new category ASCII English names of 1-3 whitespace-separated words/);
+  assert.match(prompt, /General and Misc are forbidden semantic results/);
+});
+
 test('Korean legacy taxonomy reuse, Korean existing domain + English new category, and alternative candidates', () => {
   const koreanTaxonomy = parseTaxonomy({
     domains: [
