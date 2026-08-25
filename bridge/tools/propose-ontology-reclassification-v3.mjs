@@ -228,11 +228,16 @@ export function parseProposal(value, { factText, candidates, taxonomy }) {
   return out;
 }
 
-function extractContent(body) {
+export function extractContent(body) {
   const content = body?.choices?.[0]?.message?.content;
   if (typeof content === 'string') return content;
   if (Array.isArray(content)) return content.map((part) => part.text ?? '').join('');
-  fail('endpoint response has no choices[0].message.content');
+  const anthropicContent = body?.content;
+  if (typeof anthropicContent === 'string') return anthropicContent;
+  if (Array.isArray(anthropicContent) && anthropicContent.every((part) => part && typeof part === 'object' && part.type === 'text' && typeof part.text === 'string')) {
+    return anthropicContent.map((part) => part.text).join('');
+  }
+  fail('endpoint response has no supported content');
 }
 async function emit(path, row) { await mkdir(dirname(path), { recursive: true }); await appendFile(path, `${JSON.stringify(row)}\n`, 'utf8'); }
 

@@ -7,6 +7,7 @@ import {
   buildPrompt,
   candidatesFor,
   canonicalKey,
+  extractContent,
   isConciseEnglish1To3Words,
   isLineSafeConciseName,
   parseArgs,
@@ -24,6 +25,15 @@ const taxonomyData = {
     { name: 'Home', categories: [{ name: 'Repair' }] },
   ],
 };
+
+test('extractContent preserves OpenAI responses and strictly supports Anthropic text content', () => {
+  assert.equal(extractContent({ choices: [{ message: { content: 'openai text' } }] }), 'openai text');
+  assert.equal(extractContent({ choices: [{ message: { content: [{ text: 'openai ' }, { text: 'parts' }] } }] }), 'openai parts');
+  assert.equal(extractContent({ content: 'anthropic text' }), 'anthropic text');
+  assert.equal(extractContent({ content: [{ type: 'text', text: 'anthropic ' }, { type: 'text', text: 'parts' }] }), 'anthropic parts');
+  assert.throws(() => extractContent({ content: [{ type: 'tool_use', text: 'not text' }] }), /no supported content/);
+  assert.throws(() => extractContent({}), /no supported content/);
+});
 
 test('strict taxonomy, bounded candidates, and proposal validation', () => {
   const taxonomy = parseTaxonomy(taxonomyData);
