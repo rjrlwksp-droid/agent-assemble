@@ -180,7 +180,7 @@ export function parseProposal(value, { factText, candidates, taxonomy }) {
   const evidence_excerpt = text(proposal.evidence_excerpt);
   const rationale = text(proposal.rationale);
 
-  if (!isConciseEnglish1To3Words(rawDomain) || !isConciseEnglish1To3Words(rawCategory)) fail('proposal domain and category names must be English concise 1-3 words');
+  if (!isLineSafeConciseName(rawDomain) || !isLineSafeConciseName(rawCategory)) fail('proposal domain and category names must be line and length safe strings');
   if (!rationale || !evidence_excerpt || evidence_excerpt.length > 500 || !String(factText).includes(evidence_excerpt)) fail('proposal has invalid rationale, evidence excerpt, or unsupported evidence');
   if (forbidden(rawDomain) || forbidden(rawCategory)) fail('proposal has invalid forbidden names');
   if (!['reuse', 'new_category', 'new_domain'].includes(assignment_mode)) fail('proposal assignment_mode is invalid');
@@ -200,9 +200,11 @@ export function parseProposal(value, { factText, candidates, taxonomy }) {
     categorySpelling = candidateMatch.category;
   } else if (assignment_mode === 'new_category') {
     if (!existingDomain) fail('new_category requires an existing domain');
+    if (!isConciseEnglish1To3Words(rawCategory)) fail('proposal domain and category names must be English concise 1-3 words');
     domainSpelling = existingDomain.name;
     if (existingCategory) fail('new_category category must not already exist in that domain');
   } else if (assignment_mode === 'new_domain') {
+    if (!isConciseEnglish1To3Words(rawDomain) || !isConciseEnglish1To3Words(rawCategory)) fail('proposal domain and category names must be English concise 1-3 words');
     if (existingDomain) fail('new_domain must not reuse an existing domain');
   }
 
@@ -218,7 +220,7 @@ export function parseProposal(value, { factText, candidates, taxonomy }) {
     if (!proposal.alternative || typeof proposal.alternative !== 'object' || Array.isArray(proposal.alternative) || Object.keys(proposal.alternative).sort().join(',') !== 'category,domain') fail('proposal alternative structure is invalid');
     const altDomain = text(proposal.alternative.domain);
     const altCategory = text(proposal.alternative.category);
-    if (!isConciseEnglish1To3Words(altDomain) || !isConciseEnglish1To3Words(altCategory)) fail('proposal alternative domain and category names must be English concise 1-3 words');
+    if (!isLineSafeConciseName(altDomain) || !isLineSafeConciseName(altCategory)) fail('proposal alternative domain and category names must be line and length safe strings');
 
     const altMatch = candidates.find((c) => canonicalKey(c.domain) === canonicalKey(altDomain) && canonicalKey(c.category) === canonicalKey(altCategory));
     if (!altMatch) fail('proposal alternative must exactly match an existing candidate pair');

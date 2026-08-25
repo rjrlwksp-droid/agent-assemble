@@ -84,14 +84,14 @@ test('defect 2: concise English 1-3 words rule for proposals and legacy loading 
   assert.equal(isConciseEnglish1To3Words('한글 카테고리'), false);
 
   const taxonomy = parseTaxonomy(taxonomyData);
-  // Rejects >3 words in proposal domain/category
+  // Rejects >3 words in proposal domain/category for new proposals
   assert.throws(
     () => parseProposal(
       JSON.stringify({
         proposal: {
           domain: 'Work Space For Too Many Words',
           category: 'Planning',
-          assignment_mode: 'reuse',
+          assignment_mode: 'new_domain',
           evidence_excerpt: 'Plan',
           rationale: 'reason',
         },
@@ -111,6 +111,110 @@ test('defect 2: concise English 1-3 words rule for proposals and legacy loading 
     ],
   });
   assert.equal(legacyTaxonomy.domains[0].categories[0].name, 'Legacy Four Word Category Name');
+});
+
+test('Korean legacy taxonomy reuse, Korean existing domain + English new category, and alternative candidates', () => {
+  const koreanTaxonomy = parseTaxonomy({
+    domains: [
+      {
+        name: '업무',
+        categories: [{ name: '계획', description: 'plans' }, { name: '진행' }],
+      },
+      {
+        name: 'Work',
+        categories: [{ name: 'Planning' }],
+      },
+    ],
+  });
+
+  const candidates = [
+    { domain: '업무', category: '계획' },
+    { domain: 'Work', category: 'Planning' },
+  ];
+
+  // 1. Korean reuse: domain/category may be legacy non-English if matching exact candidate pair
+  const koreanReuse = parseProposal(
+    JSON.stringify({
+      proposal: {
+        domain: '업무',
+        category: '계획',
+        assignment_mode: 'reuse',
+        evidence_excerpt: 'Plan',
+        rationale: 'reuse legacy korean pair',
+      },
+    }),
+    { factText: 'Plan delivery', candidates, taxonomy: koreanTaxonomy }
+  );
+  assert.equal(koreanReuse.domain, '업무');
+  assert.equal(koreanReuse.category, '계획');
+  assert.equal(koreanReuse.assignment_mode, 'reuse');
+
+  // 2. Korean existing domain + English new category
+  const koreanDomainNewCat = parseProposal(
+    JSON.stringify({
+      proposal: {
+        domain: '업무',
+        category: 'Delivery Planning',
+        assignment_mode: 'new_category',
+        evidence_excerpt: 'Plan',
+        rationale: 'new english category in legacy korean domain',
+      },
+    }),
+    { factText: 'Plan delivery', candidates, taxonomy: koreanTaxonomy }
+  );
+  assert.equal(koreanDomainNewCat.domain, '업무');
+  assert.equal(koreanDomainNewCat.category, 'Delivery Planning');
+  assert.equal(koreanDomainNewCat.assignment_mode, 'new_category');
+
+  // 3. Rejection of Korean new category
+  assert.throws(
+    () => parseProposal(
+      JSON.stringify({
+        proposal: {
+          domain: '업무',
+          category: '새카테고리',
+          assignment_mode: 'new_category',
+          evidence_excerpt: 'Plan',
+          rationale: 'korean new category is invalid',
+        },
+      }),
+      { factText: 'Plan delivery', candidates, taxonomy: koreanTaxonomy }
+    ),
+    /English concise 1-3 words/
+  );
+
+  // 4. Rejection of Korean new domain
+  assert.throws(
+    () => parseProposal(
+      JSON.stringify({
+        proposal: {
+          domain: '새도메인',
+          category: 'Planning',
+          assignment_mode: 'new_domain',
+          evidence_excerpt: 'Plan',
+          rationale: 'korean new domain is invalid',
+        },
+      }),
+      { factText: 'Plan delivery', candidates, taxonomy: koreanTaxonomy }
+    ),
+    /English concise 1-3 words/
+  );
+
+  // 5. Korean alternative: matching candidate pair
+  const koreanAlt = parseProposal(
+    JSON.stringify({
+      proposal: {
+        domain: 'Work',
+        category: 'Planning',
+        assignment_mode: 'reuse',
+        evidence_excerpt: 'Plan',
+        rationale: 'reuse work planning with korean alternative',
+        alternative: { domain: '업무', category: '계획' },
+      },
+    }),
+    { factText: 'Plan delivery', candidates, taxonomy: koreanTaxonomy }
+  );
+  assert.deepEqual(koreanAlt.alternative, { domain: '업무', category: '계획' });
 });
 
 test('defect 3: case-insensitive canonical key identity, duplicate check, and spelling preservation', () => {
