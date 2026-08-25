@@ -318,8 +318,10 @@ export async function runPasses(options) {
     const base = { fact_id: factId, source_hash: hash, model: options.model, prompt_version: PROMPT_VERSION, taxonomy_hash: taxonomyHash, candidates_hash: candidatesHash };
     const baseKey = provenanceKey(base);
     const rows = [];
+    let reusedCurrentPasses = Boolean(candidates);
     for (let pass = 1; pass <= 3; pass += 1) {
       if (!candidates) {
+        reusedCurrentPasses = false;
         await emit(options.out, { ...base, pass, timestamp: new Date().toISOString(), prompt_strategy: STRATEGIES[pass - 1][0], error: { message: 'bounded valid candidates are required; routed to review' } }); written += 1;
         continue;
       }
@@ -327,6 +329,7 @@ export async function runPasses(options) {
       const promptHash = stableHash({ prompt_version: PROMPT_VERSION, prompt, model: options.model });
       const existing = state.passes.get(`${baseKey}\u0000${pass}`);
       if (existing?.prompt_strategy === promptStrategy && existing.prompt_hash === promptHash) { rows.push(existing); skipped += 1; continue; }
+      reusedCurrentPasses = false;
       const completeBase = { ...base, pass, timestamp: new Date().toISOString(), prompt_strategy: promptStrategy, prompt_hash: promptHash };
       try {
         const headers = { 'content-type': 'application/json' }; if (options.apiKey) headers.authorization = `Bearer ${options.apiKey}`;
@@ -336,9 +339,9 @@ export async function runPasses(options) {
         const row = { ...completeBase, proposal }; await emit(options.out, row); state.passes.set(`${baseKey}\u0000${pass}`, row); rows.push(row); written += 1;
       } catch (error) { await emit(options.out, { ...completeBase, error: { message: error.message } }); written += 1; }
     }
-    const complete = [1, 2, 3].map((pass) => state.passes.get(`${baseKey}\u0000${pass}`)).filter(Boolean);
+    const complete = rows;
     const historicalResolution = state.outcomes.get(baseKey);
-    if (historicalResolution) {
+    if (historicalResolution && reusedCurrentPasses) {
       if (historicalResolution.status === 'review') {
         review += 1;
         continue;

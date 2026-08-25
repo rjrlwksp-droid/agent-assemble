@@ -325,6 +325,39 @@ test('three exact assignments emit one eligible proposal and resume makes no req
   assert.deepEqual({ written: resumed.written, skipped: resumed.skipped, eligible: resumed.eligible }, { written: 0, skipped: 3, eligible: 1 });
 });
 
+test('resume reuses a historical resolution only when all current passes were reused', async () => {
+  const proposal = JSON.stringify({ proposal: { domain: 'Work', category: 'Planning', assignment_mode: 'reuse', evidence_excerpt: 'Plan', rationale: 'matches plan' } });
+  const fetchWithCounter = (counter) => async () => {
+    counter.calls += 1;
+    return { ok: true, json: async () => ({ choices: [{ message: { content: proposal } }] }) };
+  };
+  const makeInput = (out, id) => ({ manifestData: { facts: [{ id, text: 'Plan the delivery.' }] }, taxonomyData, out, endpoint: 'http://example.test', model: 'mock' });
+
+  const reviewOut = join(directory, 'historical-review.jsonl');
+  const reviewInput = makeInput(reviewOut, 'f-historical-review');
+  let calls = 0;
+  await runPasses({ ...reviewInput, fetch: async () => ({ ok: true, json: async () => ({ choices: [{ message: { content: JSON.stringify({ proposal: { domain: 'Work', category: calls++ === 1 ? 'Delivery' : 'Planning', assignment_mode: 'reuse', evidence_excerpt: 'Plan', rationale: 'matches' } }) } }] }) }) });
+  const reviewResumed = await runPasses({ ...reviewInput, resume: true, fetch: async () => { throw new Error('unchanged review must not call'); } });
+  assert.deepEqual({ written: reviewResumed.written, skipped: reviewResumed.skipped, review: reviewResumed.review }, { written: 0, skipped: 3, review: 1 });
+
+  const staleReviewRows = (await readFile(reviewOut, 'utf8')).trim().split(/\r?\n/).map(JSON.parse).map((row) => row.pass ? { ...row, prompt_hash: 'stale' } : row);
+  await writeFile(reviewOut, `${staleReviewRows.map(JSON.stringify).join('\n')}\n`, 'utf8');
+  const staleReviewCounter = { calls: 0 };
+  const freshReview = await runPasses({ ...reviewInput, resume: true, fetch: fetchWithCounter(staleReviewCounter) });
+  assert.deepEqual({ calls: staleReviewCounter.calls, written: freshReview.written, eligible: freshReview.eligible }, { calls: 3, written: 4, eligible: 1 });
+  assert.equal((await readFile(reviewOut, 'utf8')).trim().split(/\r?\n/).map(JSON.parse).at(-1).resolution.status, 'eligible_proposal');
+
+  const eligibleOut = join(directory, 'stale-eligible.jsonl');
+  const eligibleInput = makeInput(eligibleOut, 'f-stale-eligible');
+  await runPasses({ ...eligibleInput, fetch: fetchWithCounter({ calls: 0 }) });
+  const staleEligibleRows = (await readFile(eligibleOut, 'utf8')).trim().split(/\r?\n/).map(JSON.parse).map((row) => row.pass ? { ...row, prompt_strategy: 'stale' } : row);
+  await writeFile(eligibleOut, `${staleEligibleRows.map(JSON.stringify).join('\n')}\n`, 'utf8');
+  const staleEligibleCounter = { calls: 0 };
+  const freshEligible = await runPasses({ ...eligibleInput, resume: true, fetch: fetchWithCounter(staleEligibleCounter) });
+  assert.deepEqual({ calls: staleEligibleCounter.calls, written: freshEligible.written, eligible: freshEligible.eligible }, { calls: 3, written: 4, eligible: 1 });
+  assert.equal((await readFile(eligibleOut, 'utf8')).trim().split(/\r?\n/).map(JSON.parse).at(-1).resolution.status, 'eligible_proposal');
+});
+
 test('resume provenance changes force calls for taxonomy, candidates, and forged prompt fields', async () => {
   const proposal = JSON.stringify({ proposal: { domain: 'Work', category: 'Planning', assignment_mode: 'reuse', evidence_excerpt: 'Plan', rationale: 'matches plan' } });
   const out = join(directory, 'provenance.jsonl');
