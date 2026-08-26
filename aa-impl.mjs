@@ -1325,8 +1325,14 @@ export function reviewIdentity(value) {
     const model = String(value.model || '');
     const inferred = /gemini/i.test(model) ? 'gemini'
       : /claude|sonnet|opus|haiku/i.test(model) ? 'claude'
-        : /codex|gpt|o1|o3/i.test(model) ? 'codex' : backend;
-    return { backend, family: value.family || inferred, model: value.model || null };
+        : /codex|gpt|o1|o3/i.test(model) ? 'codex' : null;
+    const explicitFamily = value.family || null;
+    // Stored backend-as-family is a legacy/generic value. Prefer an unambiguous
+    // model family, but leave explicitly chosen custom families untouched.
+    const family = inferred && (!explicitFamily || String(explicitFamily).toLowerCase() === backend)
+      ? inferred
+      : (explicitFamily || inferred || backend);
+    return { backend, family, model: value.model || null };
   }
   const backend = reviewProvider(value);
   return { backend, family: backend, model: null };
@@ -1850,6 +1856,25 @@ async function fastReviewTask(args) {
   const { overrideApplied } = overrideResult;
   const entry = overrideResult.effectiveChain[0];
   if (!entry) return { error: `Agent '${agentId}' has no chain entries.` };
+  const dispatchedIdentity = reviewIdentity(entry);
+  const dispatchedRoute = {
+    ...route.review_route,
+    selected_vendor: entry.vendor,
+    selected_backend: dispatchedIdentity.backend,
+    selected_family: dispatchedIdentity.family,
+    selected_model: entry.model || null,
+    selected_effort: entry.effort || null,
+    selected: {
+      ...(route.review_route.selected || {}),
+      agent: agentId,
+      tier: route.tier,
+      vendor: entry.vendor,
+      backend: dispatchedIdentity.backend,
+      family: dispatchedIdentity.family,
+      model: entry.model || null,
+      effort: entry.effort || null,
+    },
+  };
 
   const taskId = newTaskId();
   const receiptTaskId = args.task_id || taskId;
@@ -1939,10 +1964,11 @@ async function fastReviewTask(args) {
   } else {
     reviewVerdict = parseReviewVerdict(out.result?.stdout, executionStatus);
   }
-  const reviewerIdentity = reviewIdentity(entry);
+  const reviewerIdentity = dispatchedIdentity;
   const diversityOk = authorIdentity ? reviewDiversityOk(authorIdentity, reviewerIdentity) : null;
-  if (diversityOk === false && risk !== 'LOW') reviewVerdict = 'INDETERMINATE';
+  if (diversityOk === false && risk !== 'LOW' && !route.fallback_same_family) reviewVerdict = 'INDETERMINATE';
 
+  const reviewWarningReason = route.fallback_same_family ? 'REDUCED_REVIEW_INDEPENDENCE' : null;
   if (route.fallback_same_family && reviewVerdict === 'PASS') {
     reviewVerdict = 'WARNING';
   }
@@ -1984,7 +2010,8 @@ async function fastReviewTask(args) {
     raw_review: rawReview,
     raw_review_sha256: createHash('sha256').update(rawReview).digest('hex'),
     created_at: args.ts || null,
-    review_route: route.review_route,
+    review_route: dispatchedRoute,
+    review_warning_reason: reviewWarningReason,
   };
   receipt.deterministic_receipt_sha256 = createHash('sha256').update(JSON.stringify(receipt)).digest('hex');
   let receiptPath = null;
@@ -2033,7 +2060,8 @@ async function fastReviewTask(args) {
     read_only_violation: readOnlyViolation,
     diversity_ok: diversityOk,
     review_risk: risk,
-    review_route: route.review_route,
+    review_route: dispatchedRoute,
+    review_warning_reason: reviewWarningReason,
     review_stdout: rawReview,
     findings: parsedFindings.findings,
     finding_parse_error: parseFailure,

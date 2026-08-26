@@ -10,7 +10,7 @@ if (process.env.FAKE_TIMING_LOG && args[0] === 'review' && args[1] !== '--help')
 if (args[0] === 'review' && args[1] === '--help') {
   process.stdout.write(process.env.FAKE_NO_BASE
     ? 'usage: codex review [--commit <SHA>]\n'
-    : 'usage: codex review [--base <BRANCH>] [--commit <SHA>]\n');
+    : 'usage: codex review [--base <BRANCH>] [--commit <SHA>] [-m <MODEL>] [-c <CONFIG>]\n');
   process.exit(0);
 }
 
@@ -28,6 +28,8 @@ if (args[0] === 'exec' && process.env.FAKE_QUICK_EXIT === '1') {
   const emit = () => {
     if (process.env.FAKE_STRUCTURED === '1') {
       process.stdout.write('```json\n{"findings":[{"id":"fake-1","severity":"HIGH","category":"correctness","file":"sample.txt","line":1,"title":"Fake failure","failure_scenario":"fake input","evidence":"fake evidence","status":"confirmed"}]}\n```\nFAIL\n');
+    } else if (process.env.FAKE_STRUCTURED_PASS === '1') {
+      process.stdout.write('```json\n{"findings":[]}\n```\nPASS\n');
     } else process.stdout.write(`fake review\n${process.env.FAKE_VERDICT || 'PASS'}: fake\n`);
     process.exit(0);
   };

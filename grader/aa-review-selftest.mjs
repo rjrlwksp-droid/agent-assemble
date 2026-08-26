@@ -86,6 +86,11 @@ check('dedupe uses root cause and near overlapping ranges', () => {
 check('review identity infers model family but keeps backend separate', () => {
   assert.deepEqual(reviewIdentity({ vendor:'antigravity', model:'Claude Sonnet 4.6' }), { backend:'antigravity', family:'claude', model:'Claude Sonnet 4.6' });
 });
+check('review identity replaces generic stored family but preserves custom family', () => {
+  assert.equal(reviewIdentity({ backend:'antigravity', family:'antigravity', model:'Gemini 3.6 Flash' }).family, 'gemini');
+  assert.equal(reviewIdentity({ backend:'antigravity', family:'antigravity', model:'Claude Sonnet 4.6' }).family, 'claude');
+  assert.equal(reviewIdentity({ backend:'antigravity', family:'custom-review-pool', model:'Gemini 3.6 Flash' }).family, 'custom-review-pool');
+});
 
 const reviewer = selectReviewVendor('codex', ['codex', 'claude']);
 check('cross-provider reviewer', () => {

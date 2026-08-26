@@ -50,6 +50,8 @@ try {
       qa_codex_2: { role: 'worker', review_only: true, chain: [{ vendor: 'codex', family: 'codex', model: 'fake-model-2' }] },
       qa_codex_3: { role: 'worker', review_only: true, chain: [{ vendor: 'codex', family: 'codex', model: 'fake-model-3' }] },
       qa_claude: { role: 'worker', review_only: true, chain: [{ vendor: 'codex', family: 'claude', model: 'fake-model-4' }] },
+      qa_bound: { role: 'worker', review_only: true, chain: [{ vendor: 'codex', family: 'gemini', model: 'Gemini mock tier0' }, { vendor: 'codex', family: 'codex', model: 'fake-bound-tier1' }] },
+      qa_same: { role: 'worker', review_only: true, chain: [{ vendor: 'codex', family: 'codex', model: 'fake-same-family' }] },
     },
   }));
   process.env.AA_CONFIG = config;
@@ -67,6 +69,15 @@ try {
   const setTask = (taskId, task) => {
     const state = JSON.parse(readFileSync(process.env.AA_STATE, 'utf8'));
     state.tasks[taskId] = task;
+    writeFileSync(process.env.AA_STATE, JSON.stringify(state, null, 2));
+  };
+  const setAvailableReviewers = (...available) => {
+    let state = { agents: {}, tasks: {}, quota_events: [] };
+    try { state = JSON.parse(readFileSync(process.env.AA_STATE, 'utf8')); } catch { /* initialize controller state */ }
+    state.agents ||= {};
+    for (const agent of ['qa', 'qa_codex', 'qa_codex_2', 'qa_codex_3', 'qa_claude', 'qa_bound', 'qa_same']) {
+      state.agents[agent] = { ...(state.agents[agent] || {}), state: available.includes(agent) ? 'AVAILABLE' : 'COOLDOWN' };
+    }
     writeFileSync(process.env.AA_STATE, JSON.stringify(state, null, 2));
   };
   const makeRecoveryPair = (name, file) => {
@@ -91,6 +102,48 @@ try {
     const ds = diffSha256(pair.worktree, pair.base, pair.candidate);
     writeDetReceipt(pair.dest, ds, { base: pair.base, candidate: pair.candidate, checks: [], verdict: 'PASS' });
   };
+
+  const boundRouting = makeRecoveryPair('bound-routing', 'grader/x.mjs');
+  setAvailableReviewers('qa_bound');
+  setTask('bound-routing', {
+    status: 'SUCCESS', cwd: boundRouting.dest, worktree: boundRouting.worktree,
+    base_sha: boundRouting.base, candidate_sha: boundRouting.candidate,
+    vendor_used: 'antigravity', author_vendor: 'antigravity', author_backend: 'antigravity',
+    author_family: 'antigravity', author_model: 'Gemini 3.6 Flash',
+  });
+  let routingResult = await handleToolCall('aa_review', { task_id: 'bound-routing', ts: '2026-08-24T00:00:00.500Z' });
+  check('bound generic Gemini author dispatches cross-family tier with matching risk effort route and receipt', () => {
+    assert.equal(routingResult.review_agent, 'qa_bound');
+    assert.equal(routingResult.review_tier, 1);
+    assert.equal(routingResult.reviewer_identity.family, 'codex');
+    assert.equal(routingResult.effort_used, 'high');
+    assert.equal(routingResult.review_route.selected_vendor, 'codex');
+    assert.equal(routingResult.review_route.selected_family, 'codex');
+    assert.equal(routingResult.review_route.selected_model, 'fake-bound-tier1');
+    assert.equal(routingResult.review_route.selected_effort, 'high');
+    const argv = JSON.parse(readFileSync(fakeLog, 'utf8').trim().split(/\r?\n/).at(-1));
+    assert.ok(argv.includes('fake-bound-tier1'));
+    assert.ok(argv.includes('model_reasoning_effort="high"'));
+    const receipt = JSON.parse(readFileSync(join(boundRouting.dest, '.git', 'aa-reviews', `${routingResult.diff_sha256}.json`), 'utf8'));
+    assert.equal(receipt.review_route.selected_tier, 1);
+    assert.equal(receipt.review_route.selected_model, routingResult.model_used);
+    assert.equal(receipt.review_route.selected_effort, routingResult.effort_used);
+  });
+  const sameFamily = makeRecoveryPair('same-family', 'grader/x.mjs');
+  setAvailableReviewers('qa_same');
+  process.env.FAKE_STRUCTURED_PASS = '1';
+  routingResult = await handleToolCall('aa_review', {
+    cwd: sameFamily.dest, worktree: sameFamily.worktree, base_sha: sameFamily.base, candidate_sha: sameFamily.candidate,
+    author_vendor: 'codex', author_model: 'gpt-5.6', ts: '2026-08-24T00:00:00.750Z',
+  });
+  check('high-risk same-family fallback preserves a structured PASS as WARNING', () => {
+    assert.equal(routingResult.execution_status, 'OK');
+    assert.equal(routingResult.diversity_ok, false);
+    assert.equal(routingResult.review_verdict, 'WARNING');
+    assert.equal(routingResult.review_warning_reason, 'REDUCED_REVIEW_INDEPENDENCE');
+  });
+  delete process.env.FAKE_STRUCTURED_PASS;
+  setAvailableReviewers('qa', 'qa_codex', 'qa_codex_2', 'qa_codex_3', 'qa_claude', 'qa_bound', 'qa_same');
 
   check('capability token matcher', () => {
     assert.equal(supportsCodexReviewBase('--base'), true);
