@@ -66,6 +66,8 @@ check('structured findings controller verdict priority overrides prose verdict',
   assert.equal(computeStructuredVerdict(lowFinding, 'HIGH'), 'PASS');
   // LOW finding with min_severity LOW yields WARNING
   assert.equal(computeStructuredVerdict(lowFinding, 'LOW'), 'WARNING');
+  assert.equal(computeStructuredVerdict([{ ...highFinding[0], status: 'rejected' }], 'LOW'), 'PASS');
+  assert.equal(computeStructuredVerdict([{ ...highFinding[0], status: 'needs_manual_review' }], 'LOW'), 'WARNING');
 });
 check('dedupe uses root cause and near overlapping ranges', () => {
   const findings = dedupeReviewFindings([

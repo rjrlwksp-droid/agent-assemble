@@ -1336,8 +1336,10 @@ const FINDING_STATUSES = new Set(['confirmed', 'rejected', 'needs_manual_review'
 
 export function computeStructuredVerdict(findings, minSeverity = 'LOW') {
   const minSev = String(minSeverity || 'LOW').toUpperCase();
-  const accepted = (findings || []).filter(f => (SEVERITY_RANK[f.severity] || 0) >= (SEVERITY_RANK[minSev] || 1));
-  if (accepted.some(f => f.severity === 'CRITICAL' || f.severity === 'HIGH')) return 'FAIL';
+  const accepted = (findings || []).filter(f => f.status !== 'rejected'
+    && (SEVERITY_RANK[f.severity] || 0) >= (SEVERITY_RANK[minSev] || 1));
+  if (accepted.some(f => f.status !== 'needs_manual_review' && (f.severity === 'CRITICAL' || f.severity === 'HIGH'))) return 'FAIL';
+  if (accepted.some(f => f.status === 'needs_manual_review')) return 'WARNING';
   if (accepted.some(f => f.severity === 'MEDIUM' || f.severity === 'LOW')) return 'WARNING';
   return 'PASS';
 }
