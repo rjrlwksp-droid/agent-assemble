@@ -1333,6 +1333,7 @@ export function reviewIdentity(value) {
 
 const FINDING_SEVERITIES = new Set(['LOW', 'MEDIUM', 'HIGH', 'CRITICAL']);
 const FINDING_STATUSES = new Set(['confirmed', 'rejected', 'needs_manual_review']);
+const SEVERITY_RANK = { LOW: 1, MEDIUM: 2, HIGH: 3, CRITICAL: 4 };
 
 export function computeStructuredVerdict(findings, minSeverity = 'LOW') {
   const minSev = String(minSeverity || 'LOW').toUpperCase();
@@ -1525,6 +1526,17 @@ async function writeReviewReceipt(cwd, receipt) {
 async function fastReviewTask(args) {
   if (CONFIG_ERROR) return { error: CONFIG_ERROR };
 
+  const minSeverity = String(args.min_severity || 'LOW').toUpperCase();
+  if (!Object.hasOwn(SEVERITY_RANK, minSeverity)) {
+    return {
+      status: 'FAIL',
+      execution_status: 'INDETERMINATE',
+      review_verdict: 'INDETERMINATE',
+      mode: 'fast',
+      reason: 'min_severity must be LOW, MEDIUM, HIGH, or CRITICAL.',
+    };
+  }
+
   const boundTask = args.task_id ? loadState().tasks?.[args.task_id] : null;
   if (args.task_id && !boundTask) return { error: `Task '${args.task_id}' was not found in controller state.` };
   if (args.task_id && (!boundTask.worktree || !boundTask.base_sha || !boundTask.candidate_sha)) {
@@ -1694,10 +1706,9 @@ async function fastReviewTask(args) {
     if (reviewRoot) rmSync(reviewRoot, { recursive: true, force: true });
   }
 
-  const executionStatus = taskBindingMismatch
+  let executionStatus = taskBindingMismatch
     ? 'TASK_BINDING_HEAD_MISMATCH'
     : (readOnlyViolation || reviewExecutionStatus(out));
-  const minSeverity = String(args.min_severity || 'LOW').toUpperCase();
   const parsedFindings = parseReviewFindings(out.result?.stdout, { requireStatuses: args.phase === 'verify' });
   const parseFailure = parsedFindings.error;
   let reviewVerdict;
@@ -1712,7 +1723,7 @@ async function fastReviewTask(args) {
   const diversityOk = authorIdentity ? reviewDiversityOk(authorIdentity, reviewerIdentity) : null;
   const risk = reviewRisk(initialDiffInfo.files);
   if (diversityOk === false && risk !== 'LOW') reviewVerdict = 'INDETERMINATE';
-  const status = reviewStatus(reviewVerdict);
+  let status = reviewStatus(reviewVerdict);
   const rawReview = out.result?.stdout || '';
   let detHash = null;
   try {
@@ -1757,6 +1768,11 @@ async function fastReviewTask(args) {
     if (!args.internal_pass) receiptPath = await writeReviewReceipt(cwd, receipt);
   } catch (e) {
     receiptError = e.message;
+  }
+  if (receiptError && !args.internal_pass) {
+    executionStatus = 'INDETERMINATE';
+    reviewVerdict = 'INDETERMINATE';
+    status = 'FAIL';
   }
   updateState(state => {
     updateAgentState(agentId, executionStatus === 'OK' ? 'OK' : out.verdict.verdict, out.verdict.reset_hint, state);
@@ -1807,7 +1823,6 @@ async function fastReviewTask(args) {
 }
 
 const REVIEW_LENSES = new Set(['correctness', 'security', 'robustness', 'tests']);
-const SEVERITY_RANK = { LOW: 1, MEDIUM: 2, HIGH: 3, CRITICAL: 4 };
 
 function deepAgents(args) {
   const requested = args.agents === undefined
@@ -1920,8 +1935,8 @@ async function deepReviewTask(args) {
   const verifierDiversityOk = authorIdentity ? reviewDiversityOk(authorIdentity, verifierIdentity) : null;
 
   const normalized = (verifierFailed || verifierDiversityOk === false) ? [] : dedupeReviewFindings(verifier.findings || []);
-  const reviewVerdict = (discoveryFailed || verifierFailed || verifierDiversityOk === false) ? 'INDETERMINATE' : policyVerdict(normalized, minSeverity);
-  const executionStatus = (discoveryFailed || verifierFailed || verifierDiversityOk === false) ? 'INDETERMINATE' : 'OK';
+  let reviewVerdict = (discoveryFailed || verifierFailed || verifierDiversityOk === false) ? 'INDETERMINATE' : policyVerdict(normalized, minSeverity);
+  let executionStatus = (discoveryFailed || verifierFailed || verifierDiversityOk === false) ? 'INDETERMINATE' : 'OK';
   const diffSha = discovery[0]?.diff_sha256 || verifier?.diff_sha256 || null;
   const baseSha = discovery[0]?.base_sha || verifier?.base_sha || null;
   const candidateSha = discovery[0]?.candidate_sha || verifier?.candidate_sha || null;
@@ -1960,6 +1975,10 @@ async function deepReviewTask(args) {
     if (!receiptCwd) throw new Error('cwd is required to write a deep review receipt.');
     receiptPath = await writeReviewReceipt(receiptCwd, receipt);
   } catch (error) { receiptError = error.message; }
+  if (receiptError) {
+    executionStatus = 'INDETERMINATE';
+    reviewVerdict = 'INDETERMINATE';
+  }
   return {
     status: reviewStatus(reviewVerdict), mode: 'deep', review_agent: verifierAgent, discovery_agents: discoveryAgents,
     base_sha: baseSha, candidate_sha: candidateSha, diff_sha256: diffSha, execution_status: executionStatus,

@@ -209,6 +209,44 @@ try {
     assert.equal(result.diversity_ok, false);
   });
 
+  result = await handleToolCall('aa_review', {
+    cwd: repo, base_sha: base, candidate_sha: candidate, min_severity: 'INVALID_SEV',
+  });
+  check('fast review rejects invalid min_severity before execution', () => {
+    assert.equal(result.status, 'FAIL');
+    assert.equal(result.execution_status, 'INDETERMINATE');
+    assert.equal(result.review_verdict, 'INDETERMINATE');
+    assert.equal(result.mode, 'fast');
+    assert.match(result.reason, /min_severity/);
+  });
+
+  const receiptDir = join(repo, '.git', 'aa-reviews');
+  rmSync(receiptDir, { recursive: true, force: true });
+  writeFileSync(receiptDir, 'blocking file');
+
+  result = await handleToolCall('aa_review', {
+    agent: 'qa_codex', cwd: repo, base_sha: base, candidate_sha: candidate,
+  });
+  check('fast receipt write failure returns INDETERMINATE/FAIL', () => {
+    assert.equal(result.status, 'FAIL');
+    assert.equal(result.execution_status, 'INDETERMINATE');
+    assert.equal(result.review_verdict, 'INDETERMINATE');
+    assert.ok(result.receipt_error);
+  });
+
+  result = await handleToolCall('aa_review', {
+    cwd: repo, base_sha: base, candidate_sha: candidate, mode: 'deep',
+    agents: ['qa_codex', 'qa_codex_2', 'qa_claude'], lenses: ['correctness', 'security'],
+  });
+  check('deep receipt write failure returns INDETERMINATE/FAIL', () => {
+    assert.equal(result.status, 'FAIL');
+    assert.equal(result.execution_status, 'INDETERMINATE');
+    assert.equal(result.review_verdict, 'INDETERMINATE');
+    assert.ok(result.receipt_error);
+  });
+
+  rmSync(receiptDir, { force: true });
+
   delete process.env.FAKE_STRUCTURED;
   delete process.env.FAKE_REVIEW_DELAY_MS;
 
