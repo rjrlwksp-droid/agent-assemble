@@ -81,13 +81,17 @@ claude -p --dangerously-skip-permissions [--model <model>]
 - If `claude` is not on PATH, returns `DEAD` with an explanatory message immediately.
 - Classification (`classifyClaude`) is identical in structure to `classifyCodexDirect`.
 
-`aa_review` has two policies. `fast` (the default) runs the selected review agent's first
-chain entry and remains compatible with provider prose plus the final verdict parser.
-`deep` requires at least three distinct configured review IDs: two or more discovery
-lenses execute concurrently against independent disposable candidate clones, then an
-agent that did not discover candidates verifies the deduplicated list. A short pool is
-an explicit `INDETERMINATE`, never a silent fast fallback. Every pass snapshots both its
-clone and the immutable source; any mutation is an isolation failure.
+`aa_review` has two policies. `fast` (the default) uses `selectReviewRoute` for model-independent
+auto-routing across all available candidate chain tiers (non-entry, non-orchestrator/pm nodes):
+COOLDOWN/DEAD candidates are excluded; candidates matching a different model family from the author
+are prioritized, followed by different backend, and lower tier index. When only same-family candidates
+exist, `fallback_same_family` is set and a `PASS` verdict is elevated to `WARNING`. When no author info is
+available in manual calls, `unknown_author=true` is set. Effort is automatically set based on risk
+(LOW->low, MEDIUM->medium, HIGH->high) unless overridden. `deep` requires at least three distinct configured
+review IDs: two or more discovery lenses execute concurrently against independent disposable candidate clones,
+then an agent that did not discover candidates verifies the deduplicated list. A short pool is an explicit
+`INDETERMINATE`, never a silent fast fallback. Every pass snapshots both its clone and the immutable source;
+any mutation is an isolation failure.
 
 Findings use `{id,severity,category,file,line,title,failure_scenario,evidence,status,origins}`.
 Controller parsing accepts a JSON fence or `REVIEW_FINDINGS_JSON:` marker. Malformed

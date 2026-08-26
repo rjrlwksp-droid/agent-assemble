@@ -14,6 +14,7 @@ import {
   reviewIdentity,
   reviewDiversityOk,
   selectReviewVendor,
+  selectReviewRoute,
 } from '../aa-impl.mjs';
 import {
   normalizeAgyEffort,
@@ -108,6 +109,132 @@ check('claude effort helper appends --effort when configured', () => {
   const args = buildClaudeArgv({ model: 'claude-3-5-sonnet', effort: 'high' });
   assert.ok(args.includes('--effort'));
   assert.ok(args.includes('high'));
+});
+
+// (a) Gemini author -> non-Gemini
+check('(a) Gemini author selects non-Gemini route', () => {
+  const cfg = {
+    entry: 'pm',
+    agents: {
+      pm: { role: 'orchestrator', chain: [{ vendor: 'claude' }] },
+      qa_gemini: { role: 'worker', review_only: true, chain: [{ vendor: 'antigravity', model: 'Gemini 3.5 Flash' }] },
+      qa_claude: { role: 'worker', review_only: true, chain: [{ vendor: 'claude', model: 'claude-3-7-sonnet' }] },
+    },
+  };
+  const author = { backend: 'antigravity', family: 'gemini', model: 'Gemini 3.5 Flash' };
+  const res = selectReviewRoute({ config: cfg, state: { agents: {} }, authorIdentity: author, risk: 'LOW' });
+  assert.equal(res.ok, true);
+  assert.equal(res.agent, 'qa_claude');
+  assert.notEqual(res.family, 'gemini');
+});
+
+// (b) Claude author -> non-Claude
+check('(b) Claude author selects non-Claude route', () => {
+  const cfg = {
+    entry: 'pm',
+    agents: {
+      pm: { role: 'orchestrator', chain: [{ vendor: 'claude' }] },
+      qa_claude: { role: 'worker', review_only: true, chain: [{ vendor: 'claude', model: 'claude-3-7-sonnet' }] },
+      qa_gemini: { role: 'worker', review_only: true, chain: [{ vendor: 'antigravity', model: 'Gemini 3.5 Flash' }] },
+    },
+  };
+  const author = { backend: 'claude', family: 'claude', model: 'claude-3-7-sonnet' };
+  const res = selectReviewRoute({ config: cfg, state: { agents: {} }, authorIdentity: author, risk: 'LOW' });
+  assert.equal(res.ok, true);
+  assert.equal(res.agent, 'qa_gemini');
+  assert.notEqual(res.family, 'claude');
+});
+
+// (c) Codex author -> non-Codex
+check('(c) Codex author selects non-Codex route', () => {
+  const cfg = {
+    entry: 'pm',
+    agents: {
+      pm: { role: 'orchestrator', chain: [{ vendor: 'claude' }] },
+      qa_codex: { role: 'worker', review_only: true, chain: [{ vendor: 'codex', model: 'gpt-5.6' }] },
+      qa_gemini: { role: 'worker', review_only: true, chain: [{ vendor: 'antigravity', model: 'Gemini 3.5 Flash' }] },
+    },
+  };
+  const author = { backend: 'codex', family: 'codex', model: 'gpt-5.6' };
+  const res = selectReviewRoute({ config: cfg, state: { agents: {} }, authorIdentity: author, risk: 'LOW' });
+  assert.equal(res.ok, true);
+  assert.equal(res.agent, 'qa_gemini');
+  assert.notEqual(res.family, 'codex');
+});
+
+// (d) Antigravity backend에서 model family 정확 추론
+check('(d) reviewIdentity infers model family accurately from model string for Antigravity backend', () => {
+  assert.equal(reviewIdentity({ vendor: 'antigravity', model: 'Gemini 3.6 Flash' }).family, 'gemini');
+  assert.equal(reviewIdentity({ vendor: 'antigravity', model: 'Claude Sonnet 4.6' }).family, 'claude');
+  assert.equal(reviewIdentity({ vendor: 'antigravity', model: 'Codex gpt-5.5' }).family, 'codex');
+});
+
+// (e) COOLDOWN 후보 제외
+check('(e) selectReviewRoute excludes COOLDOWN candidate routes', () => {
+  const cfg = {
+    entry: 'pm',
+    agents: {
+      pm: { role: 'orchestrator', chain: [{ vendor: 'claude' }] },
+      qa_codex: { role: 'worker', review_only: true, chain: [{ vendor: 'codex', model: 'gpt-5.6' }] },
+      qa_claude: { role: 'worker', review_only: true, chain: [{ vendor: 'claude', model: 'claude-3-7-sonnet' }] },
+    },
+  };
+  const author = { backend: 'antigravity', family: 'gemini', model: 'Gemini 3.5 Flash' };
+  const st = { agents: { qa_codex: { state: 'COOLDOWN' } } };
+  const res = selectReviewRoute({ config: cfg, state: st, authorIdentity: author, risk: 'LOW' });
+  assert.equal(res.ok, true);
+  assert.equal(res.agent, 'qa_claude');
+});
+
+// (f) LOW/MEDIUM/HIGH 자동 effort
+check('(f) selectReviewRoute applies LOW/MEDIUM/HIGH automatic effort', () => {
+  const cfg = {
+    entry: 'pm',
+    agents: {
+      pm: { role: 'orchestrator', chain: [{ vendor: 'claude' }] },
+      qa: { role: 'worker', review_only: true, chain: [{ vendor: 'codex', model: 'gpt-5.6' }] },
+    },
+  };
+  assert.equal(selectReviewRoute({ config: cfg, state: { agents: {} }, risk: 'LOW' }).effort, 'low');
+  assert.equal(selectReviewRoute({ config: cfg, state: { agents: {} }, risk: 'MEDIUM' }).effort, 'medium');
+  assert.equal(selectReviewRoute({ config: cfg, state: { agents: {} }, risk: 'HIGH' }).effort, 'high');
+});
+
+// (g) 동일 family밖에 없을 때 WARNING
+check('(g) selectReviewRoute flags fallback_same_family when only same family candidates exist', () => {
+  const cfg = {
+    entry: 'pm',
+    agents: {
+      pm: { role: 'orchestrator', chain: [{ vendor: 'claude' }] },
+      qa_gemini: { role: 'worker', review_only: true, chain: [{ vendor: 'antigravity', model: 'Gemini 3.5 Flash' }] },
+    },
+  };
+  const author = { backend: 'antigravity', family: 'gemini', model: 'Gemini 3.5 Flash' };
+  const res = selectReviewRoute({ config: cfg, state: { agents: {} }, authorIdentity: author, risk: 'LOW' });
+  assert.equal(res.ok, true);
+  assert.equal(res.fallback_same_family, true);
+});
+
+// (h) 명시 agent+tier 존중
+check('(h) selectReviewRoute respects explicitly requested agent and tier', () => {
+  const cfg = {
+    entry: 'pm',
+    agents: {
+      pm: { role: 'orchestrator', chain: [{ vendor: 'claude' }] },
+      coder: {
+        role: 'worker',
+        chain: [
+          { vendor: 'codex', model: 'gpt-5.6-terra' },
+          { vendor: 'antigravity', model: 'Claude Sonnet 4.6' },
+        ],
+      },
+    },
+  };
+  const res = selectReviewRoute({ config: cfg, state: { agents: {} }, agent: 'coder', tier: 1, risk: 'LOW' });
+  assert.equal(res.ok, true);
+  assert.equal(res.agent, 'coder');
+  assert.equal(res.tier, 1);
+  assert.equal(res.model, 'Claude Sonnet 4.6');
 });
 
 const repo = mkdtempSync(join(tmpdir(), 'aa-review-selftest-'));

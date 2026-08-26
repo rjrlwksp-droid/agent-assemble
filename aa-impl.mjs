@@ -783,6 +783,7 @@ async function delegateTask(args) {
       author_vendor: entry.vendor,
       author_backend: authorIdentity.backend,
       author_family: authorIdentity.family,
+      author_model: authorIdentity.model || entry.model || null,
     });
   return result;
 }
@@ -1323,12 +1324,213 @@ export function reviewIdentity(value) {
     const backend = reviewProvider(value.backend || value.vendor);
     const model = String(value.model || '');
     const inferred = /gemini/i.test(model) ? 'gemini'
-      : /claude|sonnet|opus/i.test(model) ? 'claude'
-        : /codex|gpt/i.test(model) ? 'codex' : backend;
+      : /claude|sonnet|opus|haiku/i.test(model) ? 'claude'
+        : /codex|gpt|o1|o3/i.test(model) ? 'codex' : backend;
     return { backend, family: value.family || inferred, model: value.model || null };
   }
   const backend = reviewProvider(value);
   return { backend, family: backend, model: null };
+}
+
+export function selectReviewRoute({
+  config = CONFIG,
+  state = loadState(),
+  authorIdentity = null,
+  agent = null,
+  tier = null,
+  risk = 'LOW',
+  effort = null,
+} = {}) {
+  if (!config || !config.agents) {
+    return { ok: false, reason: 'Invalid configuration' };
+  }
+
+  // Explicit agent specified
+  if (agent) {
+    const def = config.agents[agent];
+    if (!def) {
+      return { ok: false, reason: `Agent '${agent}' not defined in config.` };
+    }
+    const chain = def.chain || [];
+    if (chain.length === 0) {
+      return { ok: false, reason: `Agent '${agent}' has no chain entries.` };
+    }
+    const targetTier = Number(tier ?? 0);
+    if (!Number.isInteger(targetTier) || targetTier < 0 || targetTier >= chain.length) {
+      return { ok: false, reason: `tier ${targetTier} is invalid or out of range for agent '${agent}' (${chain.length} tier(s)).` };
+    }
+    const tierEntry = chain[targetTier];
+    const tierId = reviewIdentity(tierEntry);
+    const candidateVendor = normalizeVendor(tierEntry.vendor);
+    const candidateModel = tierEntry.model || null;
+    const tierEffort = tierEntry.effort || null;
+
+    const autoRiskEffort = risk === 'HIGH' ? 'high' : risk === 'MEDIUM' ? 'medium' : 'low';
+    const effectiveEffort = effort || tierEffort || autoRiskEffort;
+
+    const fallbackSameFamily = authorIdentity ? (tierId.family === authorIdentity.family) : false;
+    const unknownAuthor = authorIdentity === null;
+
+    const routeInfo = {
+      author_backend: authorIdentity?.backend || null,
+      author_family: authorIdentity?.family || null,
+      author_model: authorIdentity?.model || null,
+      selected_agent: agent,
+      selected_tier: targetTier,
+      selected_backend: tierId.backend,
+      selected_family: tierId.family,
+      selected_model: candidateModel,
+      risk,
+      selection_reason: 'explicit_agent_requested',
+      fallback_same_family: fallbackSameFamily,
+      unknown_author: unknownAuthor,
+      author: authorIdentity ? {
+        backend: authorIdentity.backend,
+        family: authorIdentity.family,
+        model: authorIdentity.model || null,
+      } : null,
+      selected: {
+        agent,
+        tier: targetTier,
+        backend: tierId.backend,
+        family: tierId.family,
+        model: candidateModel,
+      },
+    };
+
+    return {
+      ok: true,
+      agent,
+      tier: targetTier,
+      vendor: candidateVendor,
+      model: candidateModel,
+      effort: effectiveEffort,
+      backend: tierId.backend,
+      family: tierId.family,
+      risk,
+      selection_reason: 'explicit_agent_requested',
+      fallback_same_family: fallbackSameFamily,
+      unknown_author: unknownAuthor,
+      review_route: routeInfo,
+    };
+  }
+
+  // Auto route selection
+  const candidates = [];
+  for (const [agentId, def] of Object.entries(config.agents)) {
+    if (agentId === config.entry) continue;
+    if (def.role === 'orchestrator' || def.role === 'pm') continue;
+    const chain = def.chain || [];
+    for (let tIdx = 0; tIdx < chain.length; tIdx++) {
+      const tierEntry = chain[tIdx];
+      const tierId = reviewIdentity(tierEntry);
+      candidates.push({
+        agent: agentId,
+        tier: tIdx,
+        vendor: normalizeVendor(tierEntry.vendor),
+        model: tierEntry.model || null,
+        effort: tierEntry.effort || null,
+        backend: tierId.backend,
+        family: tierId.family,
+        rawEntry: tierEntry,
+      });
+    }
+  }
+
+  const availableCandidates = candidates.filter(c => {
+    const agentState = state?.agents?.[c.agent]?.state || 'AVAILABLE';
+    return agentState === 'AVAILABLE';
+  });
+
+  if (availableCandidates.length === 0) {
+    return {
+      ok: false,
+      reason: 'ALL_REVIEW_CANDIDATES_UNAVAILABLE',
+      review_verdict: 'INDETERMINATE',
+      execution_status: 'INDETERMINATE',
+    };
+  }
+
+  const unknownAuthor = authorIdentity === null;
+  let selected = null;
+  let fallbackSameFamily = false;
+  let selectionReason = '';
+
+  if (unknownAuthor) {
+    availableCandidates.sort((a, b) => a.tier - b.tier);
+    selected = availableCandidates[0];
+    fallbackSameFamily = false;
+    selectionReason = 'unknown_author';
+  } else {
+    const diffFamilyCandidates = availableCandidates.filter(c => c.family !== authorIdentity.family);
+    if (diffFamilyCandidates.length > 0) {
+      diffFamilyCandidates.sort((a, b) => {
+        const diffBackendA = a.backend !== authorIdentity.backend ? 1 : 0;
+        const diffBackendB = b.backend !== authorIdentity.backend ? 1 : 0;
+        if (diffBackendA !== diffBackendB) return diffBackendB - diffBackendA;
+        return a.tier - b.tier;
+      });
+      selected = diffFamilyCandidates[0];
+      fallbackSameFamily = false;
+      selectionReason = 'cross_family_diversity';
+    } else {
+      availableCandidates.sort((a, b) => {
+        const diffBackendA = a.backend !== authorIdentity.backend ? 1 : 0;
+        const diffBackendB = b.backend !== authorIdentity.backend ? 1 : 0;
+        if (diffBackendA !== diffBackendB) return diffBackendB - diffBackendA;
+        return a.tier - b.tier;
+      });
+      selected = availableCandidates[0];
+      fallbackSameFamily = true;
+      selectionReason = 'fallback_same_family';
+    }
+  }
+
+  const autoRiskEffort = risk === 'HIGH' ? 'high' : risk === 'MEDIUM' ? 'medium' : 'low';
+  const effectiveEffort = effort || selected.effort || autoRiskEffort;
+
+  const routeInfo = {
+    author_backend: authorIdentity?.backend || null,
+    author_family: authorIdentity?.family || null,
+    author_model: authorIdentity?.model || null,
+    selected_agent: selected.agent,
+    selected_tier: selected.tier,
+    selected_backend: selected.backend,
+    selected_family: selected.family,
+    selected_model: selected.model,
+    risk,
+    selection_reason: selectionReason,
+    fallback_same_family: fallbackSameFamily,
+    unknown_author: unknownAuthor,
+    author: authorIdentity ? {
+      backend: authorIdentity.backend,
+      family: authorIdentity.family,
+      model: authorIdentity.model || null,
+    } : null,
+    selected: {
+      agent: selected.agent,
+      tier: selected.tier,
+      backend: selected.backend,
+      family: selected.family,
+      model: selected.model,
+    },
+  };
+
+  return {
+    ok: true,
+    agent: selected.agent,
+    tier: selected.tier,
+    vendor: selected.vendor,
+    model: selected.model,
+    effort: effectiveEffort,
+    backend: selected.backend,
+    family: selected.family,
+    risk,
+    selection_reason: selectionReason,
+    fallback_same_family: fallbackSameFamily,
+    unknown_author: unknownAuthor,
+    review_route: routeInfo,
+  };
 }
 
 const FINDING_SEVERITIES = new Set(['LOW', 'MEDIUM', 'HIGH', 'CRITICAL']);
@@ -1548,27 +1750,8 @@ async function fastReviewTask(args) {
   const focus = args.focus;
   const requestedBaseSha = boundTask ? boundTask.base_sha : args.base_sha;
   const requestedCandidateSha = boundTask ? boundTask.candidate_sha : args.candidate_sha;
-  const authorVendor = boundTask?.author_vendor || boundTask?.vendor_used || args.author_vendor;
-  const authorIdentity = authorVendor
-    ? reviewIdentity({
-      vendor: authorVendor,
-      backend: boundTask?.author_backend,
-      family: boundTask?.author_family,
-    })
-    : null;
-  let agentId = args.agent;
 
   if (!cwd) return { error: 'cwd is required.' };
-
-  // Resolve review agent
-  if (!agentId) {
-    agentId = selectReviewAgentId(authorVendor, authorIdentity?.family);
-    if (!agentId) return { error: 'No agent specified and no review_only:true agent found in config.' };
-  }
-
-  const def = CONFIG.agents[agentId];
-  if (!def) return { error: `Agent '${agentId}' not defined.` };
-
   const target = worktree || cwd;
   if (worktree && !isAbsolute(worktree)) return { error: `worktree must be an absolute path: ${worktree}` };
 
@@ -1609,27 +1792,64 @@ async function fastReviewTask(args) {
     wallMs: Number(cfgTimeouts.hard_ms || MAX_WALL_MS),
   };
 
-  // Apply optional vendor/model/effort override to review agent's first tier
-  const baseChain = def.chain || [];
-  if (baseChain.length === 0) return { error: `Agent '${agentId}' has no chain entries.` };
-
-  const overrideResult = buildOverriddenChain(baseChain, {
-    tier:   0,
-    vendor: args.vendor  || null,
-    model:  args.model   || null,
-    effort: args.effort  || null,
-  });
-  if (overrideResult.error) return { error: overrideResult.error };
-  const { overrideApplied } = overrideResult;
-  const entry = overrideResult.effectiveChain[0];
-  if (!entry) return { error: `Agent '${agentId}' has no chain entries.` };
-
   let initialDiffInfo;
   try {
     initialDiffInfo = await computeReviewDiff(target, baseSha, candidateSha);
   } catch (e) {
     return { error: e.message };
   }
+
+  const risk = reviewRisk(initialDiffInfo.files);
+
+  const authorVendor = boundTask?.author_vendor || boundTask?.vendor_used || args.author_vendor;
+  const authorModel  = boundTask?.author_model  || boundTask?.model_used  || args.author_model;
+  const authorIdentity = authorVendor
+    ? reviewIdentity({
+      vendor: authorVendor,
+      backend: boundTask?.author_backend,
+      family: boundTask?.author_family,
+      model: authorModel,
+    })
+    : null;
+
+  const route = selectReviewRoute({
+    config: CONFIG,
+    state: loadState(),
+    authorIdentity,
+    agent: args.agent || null,
+    tier: args.tier !== undefined ? Number(args.tier) : null,
+    risk,
+    effort: args.effort || null,
+  });
+
+  if (!route.ok) {
+    return {
+      status: 'FAIL',
+      execution_status: 'INDETERMINATE',
+      review_verdict: 'INDETERMINATE',
+      mode: 'fast',
+      reason: route.reason,
+      error: route.reason,
+    };
+  }
+
+  const agentId = route.agent;
+  const def = CONFIG.agents[agentId];
+  if (!def) return { error: `Agent '${agentId}' not defined.` };
+
+  const baseChain = def.chain || [];
+  if (baseChain.length === 0) return { error: `Agent '${agentId}' has no chain entries.` };
+
+  const overrideResult = buildOverriddenChain(baseChain, {
+    tier:   route.tier,
+    vendor: args.vendor  || null,
+    model:  args.model   || null,
+    effort: args.effort  || route.effort || null,
+  });
+  if (overrideResult.error) return { error: overrideResult.error };
+  const { overrideApplied } = overrideResult;
+  const entry = overrideResult.effectiveChain[0];
+  if (!entry) return { error: `Agent '${agentId}' has no chain entries.` };
 
   const taskId = newTaskId();
   const receiptTaskId = args.task_id || taskId;
@@ -1721,8 +1941,12 @@ async function fastReviewTask(args) {
   }
   const reviewerIdentity = reviewIdentity(entry);
   const diversityOk = authorIdentity ? reviewDiversityOk(authorIdentity, reviewerIdentity) : null;
-  const risk = reviewRisk(initialDiffInfo.files);
   if (diversityOk === false && risk !== 'LOW') reviewVerdict = 'INDETERMINATE';
+
+  if (route.fallback_same_family && reviewVerdict === 'PASS') {
+    reviewVerdict = 'WARNING';
+  }
+
   let status = reviewStatus(reviewVerdict);
   const rawReview = out.result?.stdout || '';
   let detHash = null;
@@ -1760,6 +1984,7 @@ async function fastReviewTask(args) {
     raw_review: rawReview,
     raw_review_sha256: createHash('sha256').update(rawReview).digest('hex'),
     created_at: args.ts || null,
+    review_route: route.review_route,
   };
   receipt.deterministic_receipt_sha256 = createHash('sha256').update(JSON.stringify(receipt)).digest('hex');
   let receiptPath = null;
@@ -1788,8 +2013,10 @@ async function fastReviewTask(args) {
     task_id: taskId,
     bound_task_id: args.task_id || null,
     review_agent: agentId,
+    review_tier: route.tier,
     vendor_used: entry.vendor,
     model_used: entry.model || null,
+    effort_used: entry.effort || route.effort || null,
     override_applied: overrideApplied,
     review_target: target,
     base_sha: baseSha,
@@ -1806,6 +2033,7 @@ async function fastReviewTask(args) {
     read_only_violation: readOnlyViolation,
     diversity_ok: diversityOk,
     review_risk: risk,
+    review_route: route.review_route,
     review_stdout: rawReview,
     findings: parsedFindings.findings,
     finding_parse_error: parseFailure,
@@ -1890,11 +2118,13 @@ async function deepReviewTask(args) {
   const receiptCwd = args.cwd || (args.task_id ? loadState().tasks?.[args.task_id]?.cwd : null);
   const boundTask = args.task_id ? loadState().tasks?.[args.task_id] : null;
   const authorVendor = boundTask?.author_vendor || boundTask?.vendor_used || args.author_vendor;
+  const authorModel  = boundTask?.author_model  || boundTask?.model_used  || args.author_model;
   const authorIdentity = authorVendor
     ? reviewIdentity({
       vendor: authorVendor,
       backend: boundTask?.author_backend,
       family: boundTask?.author_family,
+      model: authorModel,
     })
     : null;
 
@@ -2131,7 +2361,8 @@ export const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        agent:    { type: 'string', description: 'Agent ID to use for review. Defaults to first review_only:true agent.' },
+        agent:    { type: 'string', description: 'Agent ID to use for review. Defaults to auto-selected route.' },
+        tier:     { type: 'integer', description: 'Optional chain start index (0-based) for review agent.' },
         task_id:  { type: 'string', description: 'Optional controller task ID. Its persisted worktree/base_sha/candidate_sha/author vendor override manual review inputs.' },
         cwd:      { type: 'string', description: 'Absolute path to the destination git repository; required unless task_id supplies controller cwd.' },
         worktree: { type: 'string', description: 'Optional absolute path of a coder worktree to review in-place.' },
