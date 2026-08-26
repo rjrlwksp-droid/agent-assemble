@@ -1365,7 +1365,7 @@ export function parseReviewFindings(stdout, { requireStatuses = false } = {}) {
     const severity = String(raw.severity || '').toUpperCase();
     const status = raw.status == null ? null : String(raw.status).toLowerCase();
     if (!FINDING_SEVERITIES.has(severity) || !raw.file || !Number.isInteger(Number(raw.line)) || Number(raw.line) < 1
-      || !raw.title || !raw.failure_scenario || !raw.evidence || (requireStatuses && !FINDING_STATUSES.has(status))) {
+      || !raw.title || !raw.failure_scenario || !raw.evidence || (status !== null && !FINDING_STATUSES.has(status)) || (requireStatuses && status === null)) {
       return { present: true, findings: [], error: 'MALFORMED_FINDING' };
     }
     findings.push({

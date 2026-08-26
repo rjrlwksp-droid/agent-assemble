@@ -53,6 +53,7 @@ check('structured finding parser normalizes a candidate', () => {
   assert.equal(parsed.error, null); assert.equal(parsed.findings[0].file, 'a/b.mjs');
 });
 check('malformed structured output fails closed', () => assert.equal(parseReviewFindings('REVIEW_FINDINGS_JSON: nope').error, 'MALFORMED_FINDINGS_JSON'));
+check('unknown finding status fails closed in fast mode', () => assert.equal(parseReviewFindings('REVIEW_FINDINGS_JSON: {"findings":[{"severity":"HIGH","status":"bogus","file":"a.mjs","line":1,"title":"t","failure_scenario":"f","evidence":"e"}]}\nPASS').error, 'MALFORMED_FINDING'));
 check('structured findings controller verdict priority overrides prose verdict', () => {
   const highFinding = [{ severity: 'HIGH', category: 'correctness', file: 'a.mjs', line: 1, title: 't', failure_scenario: 'f', evidence: 'e' }];
   const emptyFindings = [];
