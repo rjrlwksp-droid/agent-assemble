@@ -7,7 +7,10 @@ import { join } from 'node:path';
 
 import {
   computeReviewDiff,
+  dedupeReviewFindings,
+  parseReviewFindings,
   parseReviewVerdict,
+  reviewIdentity,
   reviewDiversityOk,
   selectReviewVendor,
 } from '../aa-impl.mjs';
@@ -37,6 +40,21 @@ check('parse standalone PASS', () => assert.equal(parseReviewVerdict('PASS'), 'P
 check('parse final ANSI PASS', () => assert.equal(parseReviewVerdict('[2K\rWARNING[0m\r\n[2K\rPASS[0m'), 'PASS'));
 check('parse cursor-addressed PASS', () => assert.equal(parseReviewVerdict('No findings.[15;1HPASS[17;1HRESULT_OK::x'), 'PASS'));
 check('parse cursor-addressed WARNING', () => assert.equal(parseReviewVerdict('[3;1H### Review[5;1HWARNING[6;1HReason: nit'), 'WARNING'));
+check('structured finding parser normalizes a candidate', () => {
+  const parsed = parseReviewFindings('```json\n{"findings":[{"severity":"HIGH","category":"correctness","file":"a\\\\b.mjs","line":7,"title":"Null dereference","failure_scenario":"missing input","evidence":"x"}]}\n```\nFAIL');
+  assert.equal(parsed.error, null); assert.equal(parsed.findings[0].file, 'a/b.mjs');
+});
+check('malformed structured output fails closed', () => assert.equal(parseReviewFindings('REVIEW_FINDINGS_JSON: nope').error, 'MALFORMED_FINDINGS_JSON'));
+check('dedupe uses root cause and near overlapping ranges', () => {
+  const findings = dedupeReviewFindings([
+    { id:'a', severity:'MEDIUM', category:'correctness', file:'x.mjs', line:10, line_end:10, title:'Missing null guard', failure_scenario:'null input crashes', evidence:'a', origins:['one'] },
+    { id:'b', severity:'HIGH', category:'correctness', file:'x.mjs', line:12, line_end:12, title:'Missing null guard', failure_scenario:'null input crashes', evidence:'b', origins:['two'] },
+  ]);
+  assert.equal(findings.length, 1); assert.equal(findings[0].severity, 'HIGH'); assert.deepEqual(findings[0].origins.sort(), ['one', 'two']);
+});
+check('review identity infers model family but keeps backend separate', () => {
+  assert.deepEqual(reviewIdentity({ vendor:'antigravity', model:'Claude Sonnet 4.6' }), { backend:'antigravity', family:'claude', model:'Claude Sonnet 4.6' });
+});
 
 const reviewer = selectReviewVendor('codex', ['codex', 'claude']);
 check('cross-provider reviewer', () => {

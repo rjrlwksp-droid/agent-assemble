@@ -3,6 +3,9 @@ import { appendFileSync, writeFileSync } from 'node:fs';
 
 const args = process.argv.slice(2);
 if (process.env.FAKE_LOG) appendFileSync(process.env.FAKE_LOG, `${JSON.stringify(args)}\n`);
+if (process.env.FAKE_TIMING_LOG && args[0] === 'review' && args[1] !== '--help') {
+  appendFileSync(process.env.FAKE_TIMING_LOG, `${Date.now()}\n`);
+}
 
 if (args[0] === 'review' && args[1] === '--help') {
   process.stdout.write(process.env.FAKE_NO_BASE
@@ -22,6 +25,12 @@ if (args[0] === 'exec' && process.env.FAKE_QUICK_EXIT === '1') {
     process.exit(0);
   });
 } else if (args[0] === 'review' && args.includes('--base')) {
-  process.stdout.write(`fake review\n${process.env.FAKE_VERDICT || 'PASS'}: fake\n`);
-  process.exit(0);
+  const emit = () => {
+    if (process.env.FAKE_STRUCTURED === '1') {
+      process.stdout.write('```json\n{"findings":[{"id":"fake-1","severity":"HIGH","category":"correctness","file":"sample.txt","line":1,"title":"Fake failure","failure_scenario":"fake input","evidence":"fake evidence","status":"confirmed"}]}\n```\nFAIL\n');
+    } else process.stdout.write(`fake review\n${process.env.FAKE_VERDICT || 'PASS'}: fake\n`);
+    process.exit(0);
+  };
+  const delay = Number(process.env.FAKE_REVIEW_DELAY_MS || 0);
+  if (delay > 0) setTimeout(emit, delay); else emit();
 }

@@ -81,8 +81,22 @@ claude -p --dangerously-skip-permissions [--model <model>]
 - If `claude` is not on PATH, returns `DEAD` with an explanatory message immediately.
 - Classification (`classifyClaude`) is identical in structure to `classifyCodexDirect`.
 
-`aa_review` runs the **first chain entry** of the review agent only (no failover loop).
-Review is always in-place (no new worktree; `inPlace: true` passed to adapters).
+`aa_review` has two policies. `fast` (the default) runs the selected review agent's first
+chain entry and remains compatible with provider prose plus the final verdict parser.
+`deep` requires at least three distinct configured review IDs: two or more discovery
+lenses execute concurrently against independent disposable candidate clones, then an
+agent that did not discover candidates verifies the deduplicated list. A short pool is
+an explicit `INDETERMINATE`, never a silent fast fallback. Every pass snapshots both its
+clone and the immutable source; any mutation is an isolation failure.
+
+Findings use `{id,severity,category,file,line,title,failure_scenario,evidence,status,origins}`.
+Controller parsing accepts a JSON fence or `REVIEW_FINDINGS_JSON:` marker. Malformed
+structured output fails its pass closed. Dedupe keys normalized file, nearby/overlapping
+line range, and normalized root cause; the highest severity and all origins/evidence stay.
+Schema-3 receipts are atomically written under `.git/aa-reviews/<diff>.json` and bind the
+fixed SHA range, policy, every pass identity/execution/raw hash, counts, normalized findings,
+deterministic-check receipt hash, and receipt hash. `aa-recover` accepts schemas 1/2 for
+compatibility but requires a fully valid schema-3 receipt when one is presented.
 
 ### Failover loop (`aa_delegate`)
 

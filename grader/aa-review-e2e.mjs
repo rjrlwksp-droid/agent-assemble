@@ -14,6 +14,7 @@ const temp = mkdtempSync(join(tmpdir(), 'aa-review-e2e-'));
 const repo = join(temp, 'candidate');
 const config = join(temp, 'aa.config.jsonc');
 const fakeLog = join(temp, 'fake.log');
+const fakeTimingLog = join(temp, 'fake-timing.log');
 
 function git(args) {
   return execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8' }).trim();
@@ -46,6 +47,8 @@ try {
       pm: { role: 'orchestrator', chain: [{ vendor: 'codex' }] },
       qa: { role: 'worker', review_only: true, chain: [{ vendor: 'antigravity', family: 'gemini' }] },
       qa_codex: { role: 'worker', review_only: true, chain: [{ vendor: 'codex', family: 'codex', model: 'fake-model' }] },
+      qa_codex_2: { role: 'worker', review_only: true, chain: [{ vendor: 'codex', family: 'codex', model: 'fake-model-2' }] },
+      qa_codex_3: { role: 'worker', review_only: true, chain: [{ vendor: 'codex', family: 'codex', model: 'fake-model-3' }] },
     },
   }));
   process.env.AA_CONFIG = config;
@@ -53,6 +56,7 @@ try {
   process.env.AA_CODEX_DIR = fakeDir;
   process.env.PATH = `${fakeDir}${process.platform === 'win32' ? ';' : ':'}${process.env.PATH || ''}`;
   process.env.FAKE_LOG = fakeLog;
+  process.env.FAKE_TIMING_LOG = fakeTimingLog;
   const { handleToolCall } = await import('../aa-impl.mjs');
   const { recover } = await import('../bridge/tools/aa-recover.mjs');
   const { supportsCodexReviewBase } = await import('../adapters/codex.mjs');
@@ -129,15 +133,16 @@ try {
     assert.equal(result.review_agent, 'qa_codex');
     assert.equal(result.diversity_ok, true);
   });
-  check('content-addressed receipt v2 fields are written to destination git dir', () => {
+  check('content-addressed schema3 receipt is atomically written to destination git dir', () => {
     const receipt = JSON.parse(readFileSync(join(repo, '.git', 'aa-reviews', `${result.diff_sha256}.json`), 'utf8'));
     assert.equal(receipt.task_id, 'bound-review');
     assert.equal(receipt.review_verdict, 'PASS');
     assert.equal(receipt.reviewer_backend, 'codex');
-    assert.equal(receipt.schema, 2);
+    assert.equal(receipt.schema, 3);
     assert.ok(Object.hasOwn(receipt, 'reviewer_model'));
     assert.ok(Object.hasOwn(receipt, 'rubric_sha256'));
     assert.ok(Object.hasOwn(receipt, 'deterministic_checks_receipt_sha256'));
+    assert.ok(Object.hasOwn(receipt, 'deterministic_receipt_sha256'));
   });
   writeFileSync(join(repo, 'head-mismatch.txt'), 'changed\n');
   git(['add', 'head-mismatch.txt']);
@@ -158,6 +163,31 @@ try {
     assert.equal(git(['status', '--porcelain']), '');
   });
   delete process.env.FAKE_MUTATE;
+
+  result = await handleToolCall('aa_review', {
+    cwd: repo, base_sha: base, candidate_sha: candidate, mode: 'deep', agents: ['qa_codex', 'qa_codex_2'],
+  });
+  check('deep review refuses an insufficient separate reviewer pool', () => {
+    assert.equal(result.review_verdict, 'INDETERMINATE');
+    assert.match(result.reason, /INSUFFICIENT_POOL/);
+  });
+  process.env.FAKE_STRUCTURED = '1';
+  process.env.FAKE_REVIEW_DELAY_MS = '150';
+  writeFileSync(fakeTimingLog, '');
+  result = await handleToolCall('aa_review', {
+    cwd: repo, base_sha: base, candidate_sha: candidate, mode: 'deep',
+    agents: ['qa_codex', 'qa_codex_2', 'qa_codex_3'], lenses: ['correctness', 'security'],
+  });
+  check('deep discovery runs in parallel and separate verifier confirms findings', () => {
+    assert.equal(result.execution_status, 'OK');
+    assert.equal(result.review_verdict, 'FAIL');
+    assert.equal(result.passes.length, 3);
+    const starts = readFileSync(fakeTimingLog, 'utf8').trim().split(/\r?\n/).map(Number);
+    assert.equal(starts.length, 3);
+    assert.ok(Math.abs(starts[0] - starts[1]) < 500, `expected overlapping discovery starts: ${starts}`);
+  });
+  delete process.env.FAKE_STRUCTURED;
+  delete process.env.FAKE_REVIEW_DELAY_MS;
 
   const high = makeRecoveryPair('high', 'grader/x.mjs');
   result = recover({ worktree: high.worktree, dest: high.dest, apply: true });
@@ -185,9 +215,19 @@ try {
     candidate_sha: gitAt(high.worktree, ['rev-parse', 'HEAD']), vendor_used: 'antigravity',
     author_vendor: 'antigravity', author_backend: 'antigravity', author_family: 'gemini',
   });
-  await handleToolCall('aa_review', { task_id: 'high-review', ts: '2026-08-24T00:00:04.000Z' });
   high.candidate = gitAt(high.worktree, ['rev-parse', 'HEAD']);
   writePassDetReceipt(high);
+  await handleToolCall('aa_review', { task_id: 'high-review', ts: '2026-08-24T00:00:04.000Z' });
+  const highDiff = diffSha256(high.worktree, high.base, high.candidate);
+  const highReceiptPath = join(high.dest, '.git', 'aa-reviews', `${highDiff}.json`);
+  const tampered = JSON.parse(readFileSync(highReceiptPath, 'utf8'));
+  tampered.deterministic_receipt_sha256 = '0'.repeat(64);
+  writeFileSync(highReceiptPath, JSON.stringify(tampered));
+  result = recover({ worktree: high.worktree, dest: high.dest, apply: true });
+  check('schema3 receipt hash tampering blocks recovery', () => {
+    assert.equal(result.ok, false); assert.equal(result.reason, 'REVIEW_RECEIPT_SCHEMA3_REJECTED');
+  });
+  await handleToolCall('aa_review', { task_id: 'high-review', ts: '2026-08-24T00:00:05.000Z' });
   result = recover({ worktree: high.worktree, dest: high.dest, apply: true });
   check('matching PASS receipt permits high-risk apply', () => assert.equal(result.ok, true));
 

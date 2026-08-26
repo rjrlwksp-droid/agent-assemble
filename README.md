@@ -92,7 +92,7 @@ array) are automatically normalized to `chain:[{...}]` on load — no migration 
 | `aa_hierarchy` | Returns the full agent graph (nodes, edges, chain tiers, `review_only` flags). |
 | `aa_agents` | Flat list of agents with vendor, model, role, chain, and `review_only`. |
 | `aa_delegate` | Dispatch a coding task to an agent. Tries chain tiers in order, fails over on quota/timeout/auth/silent-bail. Returns status, vendor used, file diff, and `merge_cmd`/`discard_cmd`. Supports `tier`, `vendor`, `model`, `effort` per-dispatch overrides. |
-| `aa_review` | Dispatch a code review to a `review_only` agent (auto-selected if `agent` omitted). The agent writes severity findings (`[CRITICAL]`/`[HIGH]`/`[MED]`/`[LOW]`) and a `PASS`/`WARNING`/`FAIL` verdict to `REVIEW.md` in the review workspace. Supports `vendor`, `model`, `effort` overrides. |
+| `aa_review` | Dispatches a read-only, SHA-bound review. `mode:'fast'` (default) keeps one-reviewer compatibility; `mode:'deep'` runs at least two parallel discovery lenses and a separate verifier. Receipts are atomic schema 3 JSON under `.git/aa-reviews/`. |
 | `aa_quota` | Quota and availability state per agent (AVAILABLE / COOLDOWN / DEAD). Optional `agent` filter. |
 
 ## Per-dispatch overrides
@@ -107,7 +107,10 @@ aa_delegate({ agent:'coder', task:'...', cwd:'...', model:'gpt-5.6-sol', effort:
 aa_delegate({ agent:'coder', task:'...', cwd:'...', tier:2 })
 
 // Run this one review on Sonnet instead
-aa_review({ cwd:'...', model:'Claude Sonnet 4.6 (Thinking)' })
+aa_review({ cwd:'...', model:'Claude Sonnet 4.6 (Thinking)', mode:'fast' })
+
+// Deep mode requires distinct configured IDs: two discovery reviewers plus a verifier
+aa_review({ cwd:'...', mode:'deep', lenses:['correctness','security'], agents:['qa-a','qa-b','qa-verifier'], min_severity:'LOW' })
 ```
 
 Overrides apply to the start tier only; the rest of the failover chain is preserved.

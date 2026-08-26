@@ -18,6 +18,7 @@ import {
   mkdtempSync,
   mkdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -1261,7 +1262,7 @@ async function runBackgroundTask(taskId) {
 // ─── aa_review ────────────────────────────────────────────────────────────────
 // { task_id?, agent?, cwd?, worktree?, focus?, base_sha?, candidate_sha?, author_vendor?, ts? }
 // agent defaults to first review_only:true node; error if none found.
-function buildReviewPrompt({ target, focus, diffInfo, baseSha, candidateSha }) {
+function buildReviewPrompt({ target, focus, diffInfo, baseSha, candidateSha, phase = 'fast', candidates = [] }) {
   const cap = Number(process.env.AA_REVIEW_DIFF_CAP || 20_000);
   const changedFiles = diffInfo?.files?.length ? diffInfo.files.join('\n') : '(none)';
   const initialDiff = diffInfo?.diff
@@ -1275,10 +1276,14 @@ function buildReviewPrompt({ target, focus, diffInfo, baseSha, candidateSha }) {
     `Review only the fixed commit range ${baseSha}..${candidateSha}.`,
     'Do not modify files, git refs, the index, or the candidate worktree.',
     'Write findings only to stdout; do not create or update any files.',
-    'Use severity tags [CRITICAL], [HIGH], [MED], and [LOW] for each finding.',
+    'Return a single JSON fenced block or REVIEW_FINDINGS_JSON marker containing {"findings":[...]}.',
+    'Each finding needs severity, category, file, line, title, failure_scenario, and evidence; file and line are required for confirmable findings.',
+    'Use severity values CRITICAL, HIGH, MEDIUM, or LOW.',
+    phase === 'verify' ? 'Validate the supplied candidates. Set every finding status to confirmed, rejected, or needs_manual_review.' : null,
     'End stdout with a single standalone PASS, WARNING, or FAIL verdict line.',
     'If no issues are found, print a concise no-findings summary followed by PASS.',
     focus ? `Focus area: ${focus}` : null,
+    candidates.length ? `Candidates to verify:\n${JSON.stringify(candidates)}` : null,
     '',
     `Review workspace: ${target}`,
     '',
@@ -1313,13 +1318,71 @@ function reviewProvider(vendor) {
   return normalized === 'gemini' ? 'antigravity' : normalized;
 }
 
-function reviewIdentity(value) {
+export function reviewIdentity(value) {
   if (typeof value === 'object' && value) {
     const backend = reviewProvider(value.backend || value.vendor);
-    return { backend, family: value.family || backend };
+    const model = String(value.model || '');
+    const inferred = /gemini/i.test(model) ? 'gemini'
+      : /claude|sonnet|opus/i.test(model) ? 'claude'
+        : /codex|gpt/i.test(model) ? 'codex' : backend;
+    return { backend, family: value.family || inferred, model: value.model || null };
   }
   const backend = reviewProvider(value);
-  return { backend, family: backend };
+  return { backend, family: backend, model: null };
+}
+
+const FINDING_SEVERITIES = new Set(['LOW', 'MEDIUM', 'HIGH', 'CRITICAL']);
+const FINDING_STATUSES = new Set(['confirmed', 'rejected', 'needs_manual_review']);
+
+function normalizedText(value) {
+  return String(value || '').toLowerCase().replace(/[^a-z0-9가-힣]+/g, ' ').trim();
+}
+
+export function parseReviewFindings(stdout, { requireStatuses = false } = {}) {
+  const text = String(stdout || '');
+  const marker = /REVIEW_FINDINGS_JSON\s*[:=]\s*([\s\S]*?)(?:\n(?:PASS|WARNING|FAIL)\b|$)/i.exec(text);
+  const fenced = /```json\s*([\s\S]*?)```/i.exec(text);
+  const payload = marker?.[1]?.trim() || fenced?.[1]?.trim();
+  if (!payload) return { present: false, findings: [], error: null };
+  let parsed;
+  try { parsed = JSON.parse(payload); } catch { return { present: true, findings: [], error: 'MALFORMED_FINDINGS_JSON' }; }
+  if (!parsed || !Array.isArray(parsed.findings)) return { present: true, findings: [], error: 'MALFORMED_FINDINGS_SCHEMA' };
+  const findings = [];
+  for (let index = 0; index < parsed.findings.length; index += 1) {
+    const raw = parsed.findings[index];
+    if (!raw || typeof raw !== 'object') return { present: true, findings: [], error: 'MALFORMED_FINDING' };
+    const severity = String(raw.severity || '').toUpperCase();
+    const status = raw.status == null ? null : String(raw.status).toLowerCase();
+    if (!FINDING_SEVERITIES.has(severity) || !raw.file || !Number.isInteger(Number(raw.line)) || Number(raw.line) < 1
+      || !raw.title || !raw.failure_scenario || !raw.evidence || (requireStatuses && !FINDING_STATUSES.has(status))) {
+      return { present: true, findings: [], error: 'MALFORMED_FINDING' };
+    }
+    findings.push({
+      id: String(raw.id || `f${index + 1}`), severity, category: String(raw.category || 'correctness'),
+      file: String(raw.file).replace(/\\/g, '/'), line: Number(raw.line), line_end: Number(raw.line_end || raw.line),
+      title: String(raw.title), failure_scenario: String(raw.failure_scenario), evidence: String(raw.evidence),
+      status, origins: Array.isArray(raw.origins) ? raw.origins.map(String) : [],
+    });
+  }
+  return { present: true, findings, error: null };
+}
+
+export function dedupeReviewFindings(findings) {
+  const rank = { LOW: 1, MEDIUM: 2, HIGH: 3, CRITICAL: 4 };
+  const merged = [];
+  for (const finding of findings) {
+    const fp = normalizedText(`${finding.category} ${finding.title} ${finding.failure_scenario}`);
+    const hit = merged.find(existing => existing.file === finding.file
+      && Math.max(existing.line, finding.line) <= Math.min(existing.line_end, finding.line_end) + 3
+      && (existing.fingerprint === fp || normalizedText(existing.title) === normalizedText(finding.title)));
+    if (!hit) merged.push({ ...finding, fingerprint: fp, origins: [...new Set(finding.origins || [])] });
+    else {
+      if (rank[finding.severity] > rank[hit.severity]) hit.severity = finding.severity;
+      hit.origins = [...new Set([...hit.origins, ...(finding.origins || [])])];
+      hit.evidence = [...new Set([hit.evidence, finding.evidence])].join('\n');
+    }
+  }
+  return merged.map(({ fingerprint, ...finding }) => finding);
 }
 
 export function reviewDiversityOk(author, reviewer) {
@@ -1443,11 +1506,13 @@ async function writeReviewReceipt(cwd, receipt) {
   const receiptDir = resolve(cwd, gitDir.stdout.trim(), 'aa-reviews');
   mkdirSync(receiptDir, { recursive: true });
   const receiptPath = join(receiptDir, `${receipt.diff_sha256}.json`);
-  writeFileSync(receiptPath, `${JSON.stringify(receipt, null, 2)}\n`, 'utf8');
+  const tempPath = join(receiptDir, `.${receipt.diff_sha256}.${process.pid}.${Date.now()}.tmp`);
+  writeFileSync(tempPath, `${JSON.stringify(receipt, null, 2)}\n`, 'utf8');
+  renameSync(tempPath, receiptPath);
   return receiptPath;
 }
 
-async function reviewTask(args) {
+async function fastReviewTask(args) {
   if (CONFIG_ERROR) return { error: CONFIG_ERROR };
 
   const boundTask = args.task_id ? loadState().tasks?.[args.task_id] : null;
@@ -1575,7 +1640,7 @@ async function reviewTask(args) {
     reviewRoot = isolated.root;
     const reviewClone = isolated.clone;
     const cloneBefore = await snapshotReviewTree(reviewClone);
-    const task = buildReviewPrompt({ target: reviewClone, focus, diffInfo: initialDiffInfo, baseSha, candidateSha });
+    const task = buildReviewPrompt({ target: reviewClone, focus, diffInfo: initialDiffInfo, baseSha, candidateSha, phase: args.phase || 'fast', candidates: args.candidates || [] });
 
     if (entry.vendor === 'antigravity') {
       const tierObj = {
@@ -1587,6 +1652,7 @@ async function reviewTask(args) {
       const tierObj = { id: `${agentId}-review`, vendor: entry.vendor, model: entry.model || null, effort: entry.effort || null };
       out = await dispatchCodex(tierObj, task, reviewClone, sessionId, computeDiff, {
         ...timerOpts, inPlace: true, reviewMode: true, baseSha, candidateSha,
+        reviewContract: 'Return only the structured review findings and final verdict.',
       });
     } else if (entry.vendor === 'claude') {
       const tierObj = { id: `${agentId}-review`, vendor: entry.vendor, model: entry.model || null, effort: entry.effort || null };
@@ -1621,7 +1687,9 @@ async function reviewTask(args) {
   const executionStatus = taskBindingMismatch
     ? 'TASK_BINDING_HEAD_MISMATCH'
     : (readOnlyViolation || reviewExecutionStatus(out));
-  let reviewVerdict = parseReviewVerdict(out.result?.stdout, executionStatus);
+  const parsedFindings = parseReviewFindings(out.result?.stdout, { requireStatuses: args.phase === 'verify' });
+  const parseFailure = parsedFindings.error;
+  let reviewVerdict = parseFailure ? 'INDETERMINATE' : parseReviewVerdict(out.result?.stdout, executionStatus);
   const reviewerIdentity = reviewIdentity(entry);
   const diversityOk = authorIdentity ? reviewDiversityOk(authorIdentity, reviewerIdentity) : null;
   const risk = reviewRisk(initialDiffInfo.files);
@@ -1637,7 +1705,7 @@ async function reviewTask(args) {
     }
   } catch { /* det receipt optional at write time */ }
   const receipt = {
-    schema: 2,
+    schema: 3,
     task_id: receiptTaskId,
     base_sha: baseSha,
     candidate_sha: candidateSha,
@@ -1652,14 +1720,23 @@ async function reviewTask(args) {
     diversity_ok: diversityOk,
     execution_status: executionStatus,
     review_verdict: reviewVerdict,
-    findings: rawReview,
+    mode: 'fast',
+    policy: { min_severity: args.min_severity || 'LOW', lenses: args.lenses || null },
+    required_pass_success: !parseFailure && executionStatus === 'OK',
+    passes: [{ role: args.phase || 'fast', agent: agentId, provider: entry.vendor, backend: reviewerIdentity.backend, family: reviewerIdentity.family, model: entry.model || null, execution_status: executionStatus, adapter: out.review_adapter || null, requested_capabilities: out.requested_capabilities || null, effective_capabilities: out.effective_capabilities || null, raw_sha256: createHash('sha256').update(rawReview).digest('hex') }],
+    raw_finding_count: parsedFindings.findings.length,
+    deduped_finding_count: parsedFindings.findings.length,
+    confirmed_finding_count: 0,
+    findings: parsedFindings.findings,
+    raw_review: rawReview,
     raw_review_sha256: createHash('sha256').update(rawReview).digest('hex'),
     created_at: args.ts || null,
   };
+  receipt.deterministic_receipt_sha256 = createHash('sha256').update(JSON.stringify(receipt)).digest('hex');
   let receiptPath = null;
   let receiptError = null;
   try {
-    receiptPath = await writeReviewReceipt(cwd, receipt);
+    if (!args.internal_pass) receiptPath = await writeReviewReceipt(cwd, receipt);
   } catch (e) {
     receiptError = e.message;
   }
@@ -1690,10 +1767,16 @@ async function reviewTask(args) {
     review_warning: reviewVerdict === 'WARNING',
     review_adapter: out.review_adapter || null,
     downgrade_reason: out.downgrade_reason || null,
+    requested_capabilities: out.requested_capabilities || null,
+    effective_capabilities: out.effective_capabilities || null,
     read_only_violation: readOnlyViolation,
     diversity_ok: diversityOk,
     review_risk: risk,
     review_stdout: rawReview,
+    findings: parsedFindings.findings,
+    finding_parse_error: parseFailure,
+    reviewer_identity: reviewerIdentity,
+    pass: receipt.passes[0],
     receipt_path: receiptPath,
     receipt_error: receiptError,
     exit_reason: readOnlyViolation || out.verdict.reason,
@@ -1703,6 +1786,113 @@ async function reviewTask(args) {
       ? 'Review complete. Findings and verdict are captured from reviewer stdout.'
       : 'Review did not produce a PASS/WARNING verdict. Inspect raw_tail and exit_reason for details.',
   };
+}
+
+const REVIEW_LENSES = new Set(['correctness', 'security', 'robustness', 'tests']);
+const SEVERITY_RANK = { LOW: 1, MEDIUM: 2, HIGH: 3, CRITICAL: 4 };
+
+function deepAgents(args) {
+  const requested = args.agents === undefined
+    ? Object.entries(CONFIG.agents).filter(([, def]) => def.review_only === true).map(([id]) => id)
+    : args.agents;
+  if (!Array.isArray(requested) || requested.some(id => typeof id !== 'string') || new Set(requested).size !== requested.length) {
+    return { error: 'agents must be an array of distinct configured agent IDs.' };
+  }
+  if (requested.some(id => !CONFIG.agents[id])) return { error: 'agents contains an unknown configured agent ID.' };
+  if (requested.length < 3) return { error: 'DEEP_REVIEW_INSUFFICIENT_POOL: need two discovery agents and one separate verifier.' };
+  return { agents: requested };
+}
+
+function policyVerdict(findings, minSeverity) {
+  const accepted = findings.filter(f => SEVERITY_RANK[f.severity] >= SEVERITY_RANK[minSeverity]);
+  if (accepted.some(f => f.status === 'confirmed' && (f.severity === 'CRITICAL' || f.severity === 'HIGH'))) return 'FAIL';
+  if (accepted.some(f => f.status === 'confirmed' || f.status === 'needs_manual_review')) return 'WARNING';
+  return 'PASS';
+}
+
+async function deepReviewTask(args) {
+  const receiptCwd = args.cwd || (args.task_id ? loadState().tasks?.[args.task_id]?.cwd : null);
+  const agentResult = deepAgents(args);
+  const lenses = args.lenses === undefined ? ['correctness', 'security'] : args.lenses;
+  const minSeverity = String(args.min_severity || 'LOW').toUpperCase();
+  if (agentResult.error) return { status: 'FAIL', execution_status: 'INDETERMINATE', review_verdict: 'INDETERMINATE', mode: 'deep', reason: agentResult.error };
+  if (!Array.isArray(lenses) || lenses.length < 2 || lenses.some(lens => !REVIEW_LENSES.has(lens))) {
+    return { status: 'FAIL', execution_status: 'INDETERMINATE', review_verdict: 'INDETERMINATE', mode: 'deep', reason: 'lenses must be an allowlist of at least two supported review lenses.' };
+  }
+  if (!Object.hasOwn(SEVERITY_RANK, minSeverity)) {
+    return { status: 'FAIL', execution_status: 'INDETERMINATE', review_verdict: 'INDETERMINATE', mode: 'deep', reason: 'min_severity must be LOW, MEDIUM, HIGH, or CRITICAL.' };
+  }
+  const discoveryAgents = agentResult.agents.slice(0, lenses.length);
+  const verifierAgent = agentResult.agents.find(id => !discoveryAgents.includes(id));
+  if (!verifierAgent) return { status: 'FAIL', execution_status: 'INDETERMINATE', review_verdict: 'INDETERMINATE', mode: 'deep', reason: 'DEEP_REVIEW_INSUFFICIENT_POOL: separate verifier unavailable.' };
+
+  const discoveryStarted = Date.now();
+  const settled = await Promise.allSettled(discoveryAgents.map((agent, index) => fastReviewTask({
+    ...args, mode: 'fast', phase: `discovery:${lenses[index]}`, focus: [args.focus, `Lens: ${lenses[index]}`].filter(Boolean).join('\n'),
+    agent, internal_pass: true, lenses, min_severity: minSeverity,
+  })));
+  const discovery = settled.map((entry, index) => entry.status === 'fulfilled'
+    ? { lens: lenses[index], ...entry.value }
+    : { lens: lenses[index], execution_status: 'FAILED', review_verdict: 'INDETERMINATE', finding_parse_error: 'PASS_EXCEPTION', review_stdout: String(entry.reason || '') });
+  const discoveryFailed = discovery.some(pass => pass.execution_status !== 'OK' || pass.finding_parse_error || !parseReviewFindings(pass.review_stdout).present);
+  const candidates = dedupeReviewFindings(discovery.flatMap(pass => (pass.findings || []).map(finding => ({ ...finding, origins: [...new Set([...(finding.origins || []), pass.review_agent])]}))));
+  let verifier = null;
+  if (!discoveryFailed) verifier = await fastReviewTask({
+    ...args, mode: 'fast', phase: 'verify', focus: [args.focus, 'Verify deduplicated findings only.'].filter(Boolean).join('\n'),
+    agent: verifierAgent, candidates, internal_pass: true, lenses, min_severity: minSeverity,
+  });
+  const verifierFailed = !verifier || verifier.execution_status !== 'OK' || verifier.finding_parse_error
+    || !parseReviewFindings(verifier?.review_stdout).present;
+  const normalized = verifierFailed ? [] : dedupeReviewFindings(verifier.findings || []);
+  const reviewVerdict = (discoveryFailed || verifierFailed) ? 'INDETERMINATE' : policyVerdict(normalized, minSeverity);
+  const executionStatus = (discoveryFailed || verifierFailed) ? 'INDETERMINATE' : 'OK';
+  const diffSha = discovery[0]?.diff_sha256 || verifier?.diff_sha256 || null;
+  const baseSha = discovery[0]?.base_sha || verifier?.base_sha || null;
+  const candidateSha = discovery[0]?.candidate_sha || verifier?.candidate_sha || null;
+  const allPasses = [...discovery, ...(verifier ? [verifier] : [])].map(pass => ({
+    role: pass.phase || pass.lens || 'verify', agent: pass.review_agent || verifierAgent,
+    provider: pass.vendor_used || null, backend: pass.reviewer_identity?.backend || null, family: pass.reviewer_identity?.family || null,
+    model: pass.model_used || null, execution_status: pass.execution_status, adapter: pass.review_adapter || null,
+    requested_capabilities: pass.requested_capabilities || null, effective_capabilities: pass.effective_capabilities || null,
+    raw_sha256: createHash('sha256').update(pass.review_stdout || '').digest('hex'),
+  }));
+  let detHash = null;
+  try {
+    const gd = receiptCwd ? await runGit(receiptCwd, ['rev-parse', '--git-dir']) : { code: -1 };
+    const detPath = gd.code === 0 && diffSha ? resolve(receiptCwd, gd.stdout.trim(), 'aa-reviews', 'deterministic', `${diffSha}.json`) : null;
+    if (detPath && existsSync(detPath)) detHash = createHash('sha256').update(readFileSync(detPath)).digest('hex');
+  } catch { /* gate validates the deterministic receipt independently */ }
+  const receipt = {
+    schema: 3, task_id: args.task_id || null, base_sha: baseSha, candidate_sha: candidateSha, diff_sha256: diffSha,
+    mode: 'deep', policy: { lenses, min_severity: minSeverity }, execution_status: executionStatus, review_verdict: reviewVerdict,
+    required_pass_success: !discoveryFailed && !verifierFailed, passes: allPasses,
+    raw_finding_count: discovery.reduce((count, pass) => count + (pass.findings || []).length, 0),
+    deduped_finding_count: candidates.length, confirmed_finding_count: normalized.filter(f => f.status === 'confirmed').length,
+    findings: normalized, deterministic_checks_receipt_sha256: detHash,
+    raw_review_sha256: createHash('sha256').update([...discovery, ...(verifier ? [verifier] : [])].map(p => p.review_stdout || '').join('\0')).digest('hex'),
+    created_at: args.ts || null,
+  };
+  receipt.deterministic_receipt_sha256 = createHash('sha256').update(JSON.stringify(receipt)).digest('hex');
+  let receiptPath = null; let receiptError = null;
+  try {
+    if (!receiptCwd) throw new Error('cwd is required to write a deep review receipt.');
+    receiptPath = await writeReviewReceipt(receiptCwd, receipt);
+  } catch (error) { receiptError = error.message; }
+  return {
+    status: reviewStatus(reviewVerdict), mode: 'deep', review_agent: verifierAgent, discovery_agents: discoveryAgents,
+    base_sha: baseSha, candidate_sha: candidateSha, diff_sha256: diffSha, execution_status: executionStatus,
+    review_verdict: reviewVerdict, findings: normalized, raw_finding_count: receipt.raw_finding_count,
+    deduped_finding_count: candidates.length, confirmed_finding_count: receipt.confirmed_finding_count,
+    passes: allPasses, receipt_path: receiptPath, receipt_error: receiptError, duration_ms: Date.now() - discoveryStarted,
+    reason: executionStatus === 'OK' ? null : 'DEEP_REVIEW_PASS_FAILED_OR_MALFORMED',
+  };
+}
+
+async function reviewTask(args = {}) {
+  const mode = args.mode === undefined ? 'fast' : args.mode;
+  if (mode !== 'fast' && mode !== 'deep') return { error: 'mode must be fast or deep.' };
+  if (mode === 'deep') return deepReviewTask(args);
+  return fastReviewTask({ ...args, mode: 'fast' });
 }
 
 // ─── Tool definitions ─────────────────────────────────────────────────────────
@@ -1835,7 +2025,7 @@ export const TOOLS = [
   },
   {
     name: 'aa_review',
-    description: 'Dispatch a read-only code review to a review_only agent (or a specified agent). Returns execution_status, parsed PASS/WARNING/FAIL review_verdict, fixed commit range, diff hash, and stdout tail.',
+    description: 'Dispatch a read-only review. fast (default) preserves one-reviewer compatibility; deep runs parallel discovery lenses and a separate verifier, then writes a schema-3 receipt.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1850,6 +2040,10 @@ export const TOOLS = [
         vendor:   { type: 'string', description: 'Override vendor for the review tier. Supported: claude|codex|chatgpt|antigravity.' },
         model:    { type: 'string', description: 'Override model for the review tier. Example: "Gemini 3.5 Flash (High)".' },
         effort:   { type: 'string', description: 'Override effort for the review tier. Example: "high".' },
+        mode:     { type: 'string', enum: ['fast', 'deep'], description: 'Review policy. fast is one compatible reviewer; deep requires two discovery agents plus a separate verifier.' },
+        lenses:   { type: 'array', items: { type: 'string', enum: ['correctness', 'security', 'robustness', 'tests'] }, description: 'Optional deep-mode discovery lens allowlist; at least two.' },
+        agents:   { type: 'array', items: { type: 'string' }, description: 'Optional distinct configured IDs for deep mode; two discoveries and a separate verifier are required.' },
+        min_severity: { type: 'string', enum: ['LOW', 'MEDIUM', 'HIGH', 'CRITICAL'], description: 'Lowest severity included in deep policy verdict.' },
         ts:       { type: 'string', description: 'Caller-supplied receipt timestamp. Stored verbatim; aa_review does not synthesize it.' },
       },
     },

@@ -77,6 +77,18 @@ export function supportsCodexReviewBase(helpText) {
   return String(helpText).split(/[^A-Za-z0-9_-]+/).includes('--base');
 }
 
+// Do not assume `codex review` accepts exec flags merely because a different
+// installed version did.  Review capability is negotiated from this binary's
+// help text, token by token, before argv is constructed.
+export function supportsCodexReviewFlag(helpText, flag) {
+  return String(helpText).split(/[^A-Za-z0-9_-]+/).includes(flag);
+}
+
+export function supportsCodexReviewPrompt(helpText) {
+  return /\b(?:prompt|instructions?)\b/i.test(String(helpText))
+    && /[\[<](?:prompt|instructions?)[\]>]/i.test(String(helpText));
+}
+
 function isNodeShebangScript(path) {
   try { return /^#!.*\bnode(?:\s|$)/.test(readFileSync(path, 'utf8').slice(0, 128)); }
   catch { return false; }
@@ -208,19 +220,35 @@ export async function dispatchCodex(tier, task, cwd, sessionId, computeDiff, opt
   let args;
   let reviewAdapter = null;
   let downgradeReason = null;
+  let requestedCapabilities = null;
+  let effectiveCapabilities = null;
   if (options.reviewMode) {
     const capability = await runProc(codexInvocation.bin, [...codexInvocation.prefix, 'review', '--help'], {
       cwd: targetDir, env, wallMs: 30_000, idleMs: 30_000,
     });
     const helpText = stripAnsi(`${capability.stdout}\n${capability.stderr}`);
+    requestedCapabilities = { base: Boolean(options.baseSha), model: Boolean(tier.model), effort: Boolean(tier.effort) };
     if (capability.code === 0 && supportsCodexReviewBase(helpText) && options.baseSha) {
       reviewAdapter = 'native';
       // `codex review` is inherently read-only and REJECTS -s/--color on the real
       // CLI (only --base/--commit/-c/-m/--title are valid); the fake CLI masked this.
       // Output ANSI is normalized downstream by parseReviewVerdict.
       args = ['review', '--base', options.baseSha];
-      if (tier.model) args.push('-m', tier.model);
-      if (tier.effort) args.push('-c', `model_reasoning_effort="${tier.effort}"`);
+      if (tier.model && (supportsCodexReviewFlag(helpText, '-m') || supportsCodexReviewFlag(helpText, '--model'))) {
+        args.push(supportsCodexReviewFlag(helpText, '-m') ? '-m' : '--model', tier.model);
+      }
+      if (tier.effort && (supportsCodexReviewFlag(helpText, '-c') || supportsCodexReviewFlag(helpText, '--config'))) {
+        args.push(supportsCodexReviewFlag(helpText, '-c') ? '-c' : '--config', `model_reasoning_effort="${tier.effort}"`);
+      }
+      // Native review sometimes supports a positional prompt; it is optional.
+      // Never pass the diff here: native review already reads the fixed range.
+      if (options.reviewContract && supportsCodexReviewPrompt(helpText)) args.push(options.reviewContract);
+      effectiveCapabilities = {
+        base: true,
+        model: args.includes('-m') || args.includes('--model'),
+        effort: args.includes('-c') || args.includes('--config'),
+        prompt: Boolean(options.reviewContract && supportsCodexReviewPrompt(helpText)),
+      };
     } else {
       reviewAdapter = 'prompt';
       downgradeReason = capability.code !== 0
@@ -230,6 +258,7 @@ export async function dispatchCodex(tier, task, cwd, sessionId, computeDiff, opt
       if (tier.model) args.push('-m', tier.model);
       if (tier.effort) args.push('-c', `model_reasoning_effort="${tier.effort}"`);
       args.push('-');
+      effectiveCapabilities = { base: false, model: Boolean(tier.model), effort: Boolean(tier.effort), prompt: true };
     }
   } else {
     args = ['exec', '-C', targetDir, '-s', sandbox, '--color', 'never', '--skip-git-repo-check', '-m', tier.model || 'gpt-5.5'];
@@ -265,5 +294,7 @@ export async function dispatchCodex(tier, task, cwd, sessionId, computeDiff, opt
     review_adapter: reviewAdapter,
     downgrade_reason: downgradeReason,
     rawTail: clean.split('\n').slice(-8).join('\n'),
+    requested_capabilities: requestedCapabilities,
+    effective_capabilities: effectiveCapabilities,
   };
 }

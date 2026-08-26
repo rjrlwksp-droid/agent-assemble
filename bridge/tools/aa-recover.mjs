@@ -236,11 +236,25 @@ function reviewGate(dest, worktree, files, metadata) {
   } catch {
     return { risk, status: 'BLOCKED', reason: 'REVIEW_RECEIPT_STALE', warning: null, diff_sha256, receipt_path: receiptPath };
   }
-  if (receipt.schema !== 1 && receipt.schema !== 2
+  if (receipt.schema !== 1 && receipt.schema !== 2 && receipt.schema !== 3
     || receipt.base_sha !== metadata.base_sha
     || receipt.candidate_sha !== metadata.worktree_sha
     || receipt.diff_sha256 !== diff_sha256) {
     return { risk, status: 'BLOCKED', reason: 'REVIEW_RECEIPT_STALE', warning: null, diff_sha256, receipt_path: receiptPath };
+  }
+  if (receipt.schema === 3) {
+    const { deterministic_receipt_sha256, ...unsigned } = receipt;
+    const expectedReceiptHash = createHash('sha256').update(JSON.stringify(unsigned)).digest('hex');
+    const requiredPassesOk = receipt.required_pass_success === true
+      && Array.isArray(receipt.passes) && receipt.passes.length > 0
+      && receipt.passes.every(pass => pass && pass.execution_status === 'OK');
+    if (receipt.execution_status !== 'OK'
+      || !['PASS', 'WARNING', 'FAIL'].includes(receipt.review_verdict)
+      || !requiredPassesOk
+      || deterministic_receipt_sha256 !== expectedReceiptHash
+      || receipt.deterministic_checks_receipt_sha256 !== createHash('sha256').update(readFileSync(detPath)).digest('hex')) {
+      return { risk, status: 'BLOCKED', reason: 'REVIEW_RECEIPT_SCHEMA3_REJECTED', warning: null, diff_sha256, receipt_path: receiptPath };
+    }
   }
   if (receipt.review_verdict === 'FAIL' || receipt.review_verdict === 'INDETERMINATE') {
     return { risk, status: 'BLOCKED', reason: 'REVIEW_VERDICT_REJECTED', warning: null, diff_sha256, receipt_path: receiptPath };
