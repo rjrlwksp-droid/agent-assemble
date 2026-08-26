@@ -308,8 +308,33 @@ export async function createWorktree(cwd, sessionId, tierId) {
   });
 }
 
+export function normalizeAgyEffort(effort) {
+  if (effort == null || effort === '') return null;
+  const e = String(effort).toLowerCase();
+  if (['low', 'medium', 'high'].includes(e)) return e;
+  return undefined;
+}
+
+export function buildAgyArgv(tier, prompt, worktree) {
+  const normEffort = normalizeAgyEffort(tier.effort);
+  if (normEffort === undefined) {
+    throw new Error(`Invalid AGY effort '${tier.effort}'. Must be low, medium, or high.`);
+  }
+  const args = [
+    '--dangerously-skip-permissions',
+    '--add-dir', worktree,
+    '--model', tier.cliModel,
+    '--print-timeout', AGY_PRINT_TIMEOUT,
+    '-p', prompt,
+  ];
+  if (normEffort) {
+    args.push('--effort', normEffort);
+  }
+  return args;
+}
+
 // ─── dispatchAgy ────────────────────────────────────────────────────────────
-// tier = { id, cliModel, ... }
+// tier = { id, cliModel, effort, ... }
 // computeDiff = async fn(worktree) => { diff, files }
 export async function dispatchAgy(tier, task, cwd, sessionId, computeDiff, options = {}) {
   if (!existsSync(AGY_BIN)) {
@@ -326,6 +351,21 @@ export async function dispatchAgy(tier, task, cwd, sessionId, computeDiff, optio
     };
   }
 
+  if (tier.effort != null && tier.effort !== '') {
+    const normEffort = normalizeAgyEffort(tier.effort);
+    if (normEffort === undefined) {
+      const errMsg = `Invalid AGY effort '${tier.effort}'. Must be low, medium, or high.`;
+      return {
+        result: { code: -1, stdout: '', stderr: errMsg, timedOut: false, idleTimedOut: false, ms: 0 },
+        worktree: null,
+        branch: null,
+        verdict: { verdict: 'FAILED', reason: errMsg, reset_hint: null },
+        diffInfo: { diff: '', files: [] },
+        rawTail: errMsg,
+      };
+    }
+  }
+
   const { worktree, branch } = options.inPlace
     ? { worktree: cwd, branch: null }
     : await createWorktree(cwd, sessionId, tier.id);
@@ -338,15 +378,10 @@ export async function dispatchAgy(tier, task, cwd, sessionId, computeDiff, optio
     `When finished, include RESULT_OK::${sessionId} in your final response.`,
   ].join('\n');
 
-  const args = [
-    '--dangerously-skip-permissions',
-    '--add-dir', worktree,
-    '--model', tier.cliModel,
-    '--print-timeout', AGY_PRINT_TIMEOUT,
-    '-p', prompt,
-  ];
+  const args = buildAgyArgv(tier, prompt, worktree);
+  const normEffort = normalizeAgyEffort(tier.effort);
 
-  log(`dispatch ${tier.id} via agy --model ${tier.cliModel}`);
+  log(`dispatch ${tier.id} via agy --model ${tier.cliModel}${normEffort ? ` --effort ${normEffort}` : ''}`);
 
   const result = await runPty(AGY_BIN, args, {
     cwd: worktree,

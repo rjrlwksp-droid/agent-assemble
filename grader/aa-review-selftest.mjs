@@ -7,6 +7,7 @@ import { join } from 'node:path';
 
 import {
   computeReviewDiff,
+  computeStructuredVerdict,
   dedupeReviewFindings,
   parseReviewFindings,
   parseReviewVerdict,
@@ -14,6 +15,13 @@ import {
   reviewDiversityOk,
   selectReviewVendor,
 } from '../aa-impl.mjs';
+import {
+  normalizeAgyEffort,
+  buildAgyArgv,
+} from '../adapters/agy.mjs';
+import {
+  buildClaudeArgv,
+} from '../adapters/claude.mjs';
 
 function git(repo, args) {
   return execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8' }).trim();
@@ -45,6 +53,20 @@ check('structured finding parser normalizes a candidate', () => {
   assert.equal(parsed.error, null); assert.equal(parsed.findings[0].file, 'a/b.mjs');
 });
 check('malformed structured output fails closed', () => assert.equal(parseReviewFindings('REVIEW_FINDINGS_JSON: nope').error, 'MALFORMED_FINDINGS_JSON'));
+check('structured findings controller verdict priority overrides prose verdict', () => {
+  const highFinding = [{ severity: 'HIGH', category: 'correctness', file: 'a.mjs', line: 1, title: 't', failure_scenario: 'f', evidence: 'e' }];
+  const emptyFindings = [];
+  const lowFinding = [{ severity: 'LOW', category: 'correctness', file: 'a.mjs', line: 1, title: 't', failure_scenario: 'f', evidence: 'e' }];
+
+  // HIGH finding overrides prose PASS to FAIL
+  assert.equal(computeStructuredVerdict(highFinding, 'LOW'), 'FAIL');
+  // Empty findings overrides prose FAIL to PASS
+  assert.equal(computeStructuredVerdict(emptyFindings, 'LOW'), 'PASS');
+  // LOW finding with min_severity HIGH yields PASS
+  assert.equal(computeStructuredVerdict(lowFinding, 'HIGH'), 'PASS');
+  // LOW finding with min_severity LOW yields WARNING
+  assert.equal(computeStructuredVerdict(lowFinding, 'LOW'), 'WARNING');
+});
 check('dedupe uses root cause and near overlapping ranges', () => {
   const findings = dedupeReviewFindings([
     { id:'a', severity:'MEDIUM', category:'correctness', file:'x.mjs', line:10, line_end:10, title:'Missing null guard', failure_scenario:'null input crashes', evidence:'a', origins:['one'] },
@@ -62,6 +84,23 @@ check('cross-provider reviewer', () => {
   assert.equal(reviewDiversityOk('codex', reviewer), true);
 });
 check('forced same-provider reviewer', () => assert.equal(reviewDiversityOk('codex', 'codex'), false));
+
+check('agy effort helper accepts low|medium|high and rejects invalid', () => {
+  assert.equal(normalizeAgyEffort('high'), 'high');
+  assert.equal(normalizeAgyEffort('MEDIUM'), 'medium');
+  assert.equal(normalizeAgyEffort(null), null);
+  assert.equal(normalizeAgyEffort('invalid'), undefined);
+  const args = buildAgyArgv({ cliModel: 'gemini-2.5-pro', effort: 'high' }, 'task prompt', 'C:/tmp/wt');
+  assert.ok(args.includes('--effort'));
+  assert.ok(args.includes('high'));
+  assert.throws(() => buildAgyArgv({ cliModel: 'gemini-2.5-pro', effort: 'invalid' }, 'task prompt', 'C:/tmp/wt'), /Invalid AGY effort/);
+});
+
+check('claude effort helper appends --effort when configured', () => {
+  const args = buildClaudeArgv({ model: 'claude-3-5-sonnet', effort: 'high' });
+  assert.ok(args.includes('--effort'));
+  assert.ok(args.includes('high'));
+});
 
 const repo = mkdtempSync(join(tmpdir(), 'aa-review-selftest-'));
 try {

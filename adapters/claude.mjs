@@ -82,6 +82,13 @@ function resolveClaudeBin() {
   return process.platform === 'win32' ? 'claude.exe' : 'claude';
 }
 
+export function buildClaudeArgv(tier) {
+  const args = ['-p', '--dangerously-skip-permissions'];
+  if (tier.model) args.push('--model', tier.model);
+  if (tier.effort) args.push('--effort', String(tier.effort));
+  return args;
+}
+
 // ─── dispatchClaude ───────────────────────────────────────────────────────────
 // Dispatches via `claude -p --dangerously-skip-permissions` with stdin prompt.
 // tier = { id, vendor, model, effort }
@@ -118,15 +125,11 @@ export async function dispatchClaude(tier, task, cwd, sessionId, computeDiff, op
   const targetDir = options.reviewMode ? cwd : worktree;
   const prompt = buildPrompt(worktree);
 
-  // claude -p: headless/print mode.
-  // --dangerously-skip-permissions: bypass interactive permission prompts.
-  // Verified flag: --dangerously-skip-permissions (present in claude CLI >= 0.2).
-  const args = ['-p', '--dangerously-skip-permissions'];
-  if (tier.model) args.push('--model', tier.model);
+  const args = buildClaudeArgv(tier);
 
   const env = { ...process.env };
 
-  log(`dispatch ${tier.id} (claude) via claude -p --dangerously-skip-permissions${tier.model ? ` --model ${tier.model}` : ''} cwd=${targetDir}`);
+  log(`dispatch ${tier.id} (claude) via claude -p --dangerously-skip-permissions${tier.model ? ` --model ${tier.model}` : ''}${tier.effort ? ` --effort ${tier.effort}` : ''} cwd=${targetDir}`);
 
   const res = await runProc(claudeBin, args, {
     cwd: targetDir,

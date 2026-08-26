@@ -49,6 +49,7 @@ try {
       qa_codex: { role: 'worker', review_only: true, chain: [{ vendor: 'codex', family: 'codex', model: 'fake-model' }] },
       qa_codex_2: { role: 'worker', review_only: true, chain: [{ vendor: 'codex', family: 'codex', model: 'fake-model-2' }] },
       qa_codex_3: { role: 'worker', review_only: true, chain: [{ vendor: 'codex', family: 'codex', model: 'fake-model-3' }] },
+      qa_claude: { role: 'worker', review_only: true, chain: [{ vendor: 'codex', family: 'claude', model: 'fake-model-4' }] },
     },
   }));
   process.env.AA_CONFIG = config;
@@ -171,12 +172,22 @@ try {
     assert.equal(result.review_verdict, 'INDETERMINATE');
     assert.match(result.reason, /INSUFFICIENT_POOL/);
   });
+
+  result = await handleToolCall('aa_review', {
+    cwd: repo, base_sha: base, candidate_sha: candidate, mode: 'deep',
+    agents: ['qa_codex', 'qa_codex_2', 'qa_codex_3'],
+  });
+  check('deep review refuses a single family reviewer pool', () => {
+    assert.equal(result.review_verdict, 'INDETERMINATE');
+    assert.match(result.reason, /INSUFFICIENT_POOL/);
+  });
+
   process.env.FAKE_STRUCTURED = '1';
   process.env.FAKE_REVIEW_DELAY_MS = '150';
   writeFileSync(fakeTimingLog, '');
   result = await handleToolCall('aa_review', {
     cwd: repo, base_sha: base, candidate_sha: candidate, mode: 'deep',
-    agents: ['qa_codex', 'qa_codex_2', 'qa_codex_3'], lenses: ['correctness', 'security'],
+    agents: ['qa_codex', 'qa_codex_2', 'qa_claude'], lenses: ['correctness', 'security'],
   });
   check('deep discovery runs in parallel and separate verifier confirms findings', () => {
     assert.equal(result.execution_status, 'OK');
@@ -186,6 +197,18 @@ try {
     assert.equal(starts.length, 3);
     assert.ok(Math.abs(starts[0] - starts[1]) < 500, `expected overlapping discovery starts: ${starts}`);
   });
+
+  result = await handleToolCall('aa_review', {
+    cwd: repo, base_sha: base, candidate_sha: candidate, mode: 'deep',
+    agents: ['qa_codex', 'qa_codex_2', 'qa_claude'], lenses: ['correctness', 'security'],
+    author_vendor: 'codex',
+  });
+  check('author present forces same-family verifier to fail-close', () => {
+    assert.equal(result.review_verdict, 'INDETERMINATE');
+    assert.equal(result.execution_status, 'INDETERMINATE');
+    assert.equal(result.diversity_ok, false);
+  });
+
   delete process.env.FAKE_STRUCTURED;
   delete process.env.FAKE_REVIEW_DELAY_MS;
 
