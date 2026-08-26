@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://aa.local/contracts/risk-action.schema.json",
+  "title": "RiskAction",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["actionDescription", "impact", "worstCase", "avoidance", "externalTransfer", "costImpact", "approval"],
+  "properties": {
+    "actionDescription": { "type": "string", "minLength": 1, "description": "Plain-language description of the proposed action." },
+    "impact": { "type": "string", "minLength": 1 },
+    "worstCase": { "type": "string", "minLength": 1 },
+    "avoidance": { "type": "string", "minLength": 1 },
+    "externalTransfer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["occurs"],
+      "properties": {
+        "occurs": { "type": "boolean" },
+        "destination": { "type": "string", "minLength": 1 },
+        "dataCategories": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "occurs": { "const": true } }, "required": ["occurs"] },
+          "then": { "required": ["destination", "dataCategories"] }
+        }
+      ]
+    },
+    "costImpact": { "type": "string", "minLength": 1 },
+    "approval": { "type": "string", "enum": ["not_required", "pending", "approved", "rejected"] }
+  }
+}

@@ -1,0 +1,26 @@
+{
+  "version": 2,
+  "entry": "pm",
+  "strict": true,
+  /* These real vendor IDs satisfy loadConfig validation only; they are not product defaults or model recommendations. */
+  "agents": {
+    "pm": {
+      "role": "orchestrator",
+      "chain": [{ "vendor": "codex", "model": "model-alpha" }],
+      "delegates_to": ["worker-a", "worker-b", "reviewer"]
+    },
+    "worker-a": {
+      "role": "worker",
+      "chain": [{ "vendor": "codex", "model": "model-alpha" }]
+    },
+    "worker-b": {
+      "role": "worker",
+      "chain": [{ "vendor": "antigravity", "model": "model-beta" }]
+    },
+    "reviewer": {
+      "role": "worker",
+      "review_only": true,
+      "chain": [{ "vendor": "antigravity", "model": "model-beta" }]
+    }
+  }
+}

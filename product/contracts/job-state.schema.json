@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://aa.local/contracts/job-state.schema.json",
+  "title": "JobState",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["jobId", "status", "updatedAt"],
+  "properties": {
+    "jobId": { "type": "string", "minLength": 1 },
+    "status": { "type": "string", "enum": ["planned", "awaiting_approval", "running", "blocked", "completed", "failed", "cancelled"] },
+    "updatedAt": { "type": "string", "format": "date-time" },
+    "message": { "type": "string" },
+    "blocker": { "type": "string" }
+  }
+}
