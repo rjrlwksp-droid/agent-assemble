@@ -118,9 +118,13 @@ Overrides apply to the start tier only; the rest of the failover chain is preser
 
 ## Recommended workflow (merge gate)
 
-1. PM decomposes the task and calls `aa_delegate({ agent: "coder", task: "...", cwd: "..." })`.
-2. On `SUCCESS`, call `aa_review({ cwd: "...", worktree: "<returned worktree>" })`.
-3. Read `REVIEW.md` in the worktree. If verdict is `PASS`, run `merge_cmd`. On `WARNING`/`FAIL`, address findings and repeat or discard with `discard_cmd`.
+For normal implementation, high-effort work, or anything expected to exceed four minutes, use the detached async path:
+
+1. PM calls `aa_dispatch({ agent: "coder", task: "...", cwd: "..." })`; it returns task IDs immediately.
+2. Poll with `aa_collect({ task_ids: ["..."], timeout_ms: 30000 })` (or 60000) until `running` is empty. `aa_status` exposes the child PID, lifecycle phase, active provider route, and heartbeat while it runs.
+3. For each completed `SUCCESS`, call `aa_review({ cwd: "...", worktree: "<returned worktree>" })`, then use `merge_cmd`/`recover_cmd` only after a `PASS` review receipt. On `WARNING`/`FAIL`, address findings and repeat or use `discard_cmd`.
+
+Use `aa_delegate` only for short diagnostics or work expected to finish within a few minutes, because it keeps the MCP request open.
 
 ## Troubleshooting
 
@@ -128,7 +132,7 @@ Overrides apply to the start tier only; the rest of the failover chain is preser
 |---------|-----|
 | `agy` MCP registration shows "manual steps required" | The installer prints the exact JSON snippet. Add it to your agy MCP config file and restart agy. |
 | `agy` adapter logs "node-pty unavailable, falling back to pipe spawn" | Run `npm install` in the repo root to install `node-pty`. Without it, ConPTY is disabled and output capture may degrade. |
-| Agent times out before producing output | Default idle timeout is 240 s. Increase via `AA_IDLE_MS` env var or `timeouts.idle_ms` in config. Wall timeout is `AA_MAX_WALL_MS` / `timeouts.hard_ms` (default 1800 s). |
+| Agent times out before producing output | The provider idle timeout is 240 s by default; set `AA_IDLE_MS` or `timeouts.idle_ms` if appropriate. The provider hard wall timeout is `AA_MAX_WALL_MS` / `timeouts.hard_ms` (default 1800 s). These are separate from the MCP response timeout: use detached `aa_dispatch` and `aa_collect` polls of at most 120 s for long work. |
 | Config file parse error mentioning BOM | Save `aa.config.jsonc` as **UTF-8 without BOM**. Notepad's default "UTF-8" in Windows 10+ adds a BOM. Use VS Code or PowerShell's `[System.IO.File]::WriteAllText`. |
 
 ## Status

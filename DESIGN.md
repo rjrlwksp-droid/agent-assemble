@@ -121,6 +121,14 @@ parameters, delegated to `buildOverriddenChain`:
 - **Return**: `{ effectiveChain, overrideApplied }` where `overrideApplied` is `null` (no override) or `{ tier, vendor, model, effort }`. Exposed in responses as `override_applied` and `effective_chain`.
 - **Vendor alias**: `'chatgpt'` (case-insensitive) is normalized to `'codex'` by `normalizeVendor()`, applied both at config load and at override time.
 
+### Detached dispatch lifecycle
+
+`aa_dispatch` persists a task before spawning its detached child, so an MCP request can return immediately while the child continues running. The lifecycle phase is `QUEUED` before child entry, `RUNNING_AGENT` while the child initializes, `RUNNING_PROVIDER` immediately before each chain-tier invocation, `FINALIZING` while results and worktree metadata are assembled, and `COMPLETED` after the terminal result is persisted. Terminal task status remains the existing `SUCCESS`, `FAILED`, `TIMEOUT`, `KILLED`, or `INTERRUPTED` value; the phase is supplemental state and does not change API compatibility.
+
+The child updates `heartbeat_ts` at least every 10 seconds while its task is still running, including when a provider emits no stdout. `updated_ts` changes with lifecycle state. `aa_status` and the `running` entries from `aa_collect` expose the phase, heartbeat timestamp and age, active vendor/model/effort, and creation timestamp. A stale heartbeat is evidence to investigate the detached child, while a live heartbeat only proves that the child process is still executing—not that the provider has made semantic progress. Heartbeat timers are unreferenced and are cleared when the child completes or fails; killing the child terminates its timer with the process.
+
+`aa_collect.timeout_ms` is deliberately capped at 120000 ms, below the MCP response limit. Long-running tasks must be retrieved through repeated short polls rather than one request held open for a provider's whole hard timeout.
+
 ## MCP tool surface (`aa-mcp.mjs`)
 
 - `aa_hierarchy()` → `{ entry, version, strict, agents:[{id,vendor,model,role,review_only,chain,delegates_to}], edges:[[from,to]] }`

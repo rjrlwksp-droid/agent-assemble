@@ -51,6 +51,8 @@ const CODER_CHARTER_PATH = join(HERE, 'bridge', 'charter', 'coder-charter.md');
 // Default timeouts — idle 240000 (120s causes Codex skill warmup deaths).
 const MAX_WALL_MS = Number(process.env.AA_MAX_WALL_MS || 1_800_000);
 const IDLE_MS     = Number(process.env.AA_IDLE_MS     || 240_000);
+const HEARTBEAT_MS = 10_000;
+const COLLECT_TIMEOUT_MAX_MS = 120_000;
 export const AUTO_COMMIT_MAX_FILES = Number(process.env.AA_AUTOCOMMIT_MAX_FILES || 100);
 export const AUTO_COMMIT_MAX_BYTES = Number(process.env.AA_AUTOCOMMIT_MAX_BYTES || 10 * 1024 * 1024);
 
@@ -656,12 +658,18 @@ async function delegateTask(args) {
 
   const taskId = args.__task_id || newTaskId();
   const sessionId = taskId.replace(/[^a-zA-Z0-9_-]/g, '');
-  updateTaskState(taskId, current => ({
-    ...current,
-    status: 'RUNNING', cwd, agent,
-    created_ts: current.created_ts || new Date().toISOString(),
-    attempts: 0, chain_attempts: [],
-  }));
+  const initialState = updateTaskState(taskId, current => isKillProtected(current)
+    ? current
+    : {
+      ...current,
+      status: 'RUNNING', cwd, agent,
+      created_ts: current.created_ts || new Date().toISOString(),
+      phase: current.phase || 'RUNNING_AGENT',
+      heartbeat_ts: current.heartbeat_ts || new Date().toISOString(),
+      updated_ts: new Date().toISOString(),
+      attempts: 0, chain_attempts: [],
+    });
+  if (isKillProtected(initialState)) return initialState.result || { status: initialState.status, task_id: taskId };
 
   const started = Date.now();
   const chainAttempts = [];
@@ -671,6 +679,18 @@ async function delegateTask(args) {
     const entry = effectiveChain[i];
     const globalTierIdx = Number(args.tier ?? 0) + i;
     log(`chain[${globalTierIdx}] ${agent} vendor=${entry.vendor} model=${entry.model || '(default)'}`);
+    const providerState = updateTaskState(taskId, current => isKillProtected(current)
+      ? current
+      : {
+        ...current,
+        phase: 'RUNNING_PROVIDER',
+        active_vendor: entry.vendor,
+        active_model: entry.model || null,
+        active_effort: entry.effort || null,
+        heartbeat_ts: new Date().toISOString(),
+        updated_ts: new Date().toISOString(),
+      });
+    if (isKillProtected(providerState)) return providerState.result || { status: providerState.status, task_id: taskId };
 
     const out = await dispatchChainEntry(entry, agent, task, cwd, sessionId, timerOpts);
     const verdict = out.verdict.verdict;
@@ -695,15 +715,16 @@ async function delegateTask(args) {
     updateState(state => {
       updateAgentState(agent, verdict, out.verdict.reset_hint, state);
       const current = state.tasks[taskId] || {};
-      const wasKilled = current.status === 'KILLED';
+      const terminal = isKillProtected(current);
+      if (terminal) return;
       state.tasks[taskId] = {
         ...current,
-        status: wasKilled ? 'KILLED' : (willFailover ? 'RUNNING' : status),
+        status: terminal ? current.status : (willFailover ? 'RUNNING' : status),
         worktree: out.worktree,
         branch: out.branch,
         attempts: chainAttempts.length,
         chain_attempts: chainAttempts,
-        ended_ts: wasKilled ? current.ended_ts : (willFailover ? undefined : new Date().toISOString()),
+        ended_ts: terminal ? current.ended_ts : (willFailover ? undefined : new Date().toISOString()),
       };
     });
 
@@ -719,6 +740,9 @@ async function delegateTask(args) {
   if (!last) return { error: 'No chain entries available.' };
 
   const { out, status, entry } = last;
+  updateTaskState(taskId, current => isKillProtected(current)
+    ? current
+    : { ...current, phase: 'FINALIZING', heartbeat_ts: new Date().toISOString(), updated_ts: new Date().toISOString() });
   const escapedAttempts = chainAttempts.filter(attempt => attempt.escaped);
   const escaped = escapedAttempts.length > 0;
   const escapeDetail = escapedAttempts.map(attempt => attempt.escape_detail).filter(Boolean).join(' ');
@@ -771,12 +795,14 @@ async function delegateTask(args) {
         ? `All ${chainAttempts.length} chain tiers failed. See chain_attempts for details.`
         : 'Task failed. Inspect raw_tail and exit_reason for details.'}`,
   };
-  updateTaskState(taskId, current => current.status === 'KILLED'
+  updateTaskState(taskId, current => isKillProtected(current)
     ? current
     : {
       ...current,
       status: result.status,
+      phase: 'COMPLETED',
       ended_ts: new Date().toISOString(),
+      updated_ts: new Date().toISOString(),
       result,
       base_sha: out.baseCommit || null,
       candidate_sha: candidateCommit?.code === 0 ? candidateCommit.stdout.trim() : null,
@@ -855,13 +881,24 @@ function isProcessAlive(pid) {
   }
 }
 
+function isKillProtected(task) {
+  return task.status === 'KILLED' || task.status === 'INTERRUPTED' || task.phase === 'KILLING';
+}
+
 function startBackgroundTask(args) {
   const taskId = `${newTaskId()}_${process.pid}`;
+  const createdTs = new Date().toISOString();
   updateTaskState(taskId, {
     status: 'RUNNING',
+    phase: 'QUEUED',
+    heartbeat_ts: createdTs,
+    active_vendor: null,
+    active_model: null,
+    active_effort: null,
     cwd: args.cwd,
     agent: args.agent,
-    created_ts: new Date().toISOString(),
+    created_ts: createdTs,
+    updated_ts: createdTs,
     attempts: 0,
     chain_attempts: [],
     dispatch_args: args,
@@ -879,13 +916,13 @@ function startBackgroundTask(args) {
     child.unref();
   } catch (e) {
     const result = { error: `Failed to start background process: ${e.message}` };
-    updateTaskState(taskId, { status: 'FAILED', ended_ts: new Date().toISOString(), result });
+    updateTaskState(taskId, { status: 'FAILED', phase: 'COMPLETED', ended_ts: new Date().toISOString(), updated_ts: new Date().toISOString(), result });
     throw e;
   }
 
   if (!child.pid) {
     const result = { error: 'Failed to start background process: no pid returned' };
-    updateTaskState(taskId, { status: 'FAILED', ended_ts: new Date().toISOString(), result });
+    updateTaskState(taskId, { status: 'FAILED', phase: 'COMPLETED', ended_ts: new Date().toISOString(), updated_ts: new Date().toISOString(), result });
     throw new Error(result.error);
   }
   updateTaskState(taskId, { pid: child.pid });
@@ -935,11 +972,18 @@ async function startSteerableTask(task) {
   if (!turnId) throw new Error('startTurn failed to return turnId');
 
   const taskId = `${newTaskId()}_${process.pid}`;
+  const createdTs = new Date().toISOString();
   updateTaskState(taskId, {
     status: 'RUNNING',
+    phase: 'QUEUED',
+    heartbeat_ts: createdTs,
+    active_vendor: startEntry.vendor || 'codex',
+    active_model: task.model || startEntry.model || null,
+    active_effort: task.effort || startEntry.effort || null,
     cwd: task.cwd,
     agent: task.agent,
-    created_ts: new Date().toISOString(),
+    created_ts: createdTs,
+    updated_ts: createdTs,
     attempts: 0,
     chain_attempts: [],
     dispatch_args: task,
@@ -960,13 +1004,13 @@ async function startSteerableTask(task) {
     child.unref();
   } catch (e) {
     const result = { error: `Failed to start background process: ${e.message}` };
-    updateTaskState(taskId, { status: 'FAILED', ended_ts: new Date().toISOString(), result });
+    updateTaskState(taskId, { status: 'FAILED', phase: 'COMPLETED', ended_ts: new Date().toISOString(), updated_ts: new Date().toISOString(), result });
     throw e;
   }
 
   if (!child.pid) {
     const result = { error: 'Failed to start background process: no pid returned' };
-    updateTaskState(taskId, { status: 'FAILED', ended_ts: new Date().toISOString(), result });
+    updateTaskState(taskId, { status: 'FAILED', phase: 'COMPLETED', ended_ts: new Date().toISOString(), updated_ts: new Date().toISOString(), result });
     throw new Error(result.error);
   }
   updateTaskState(taskId, { pid: child.pid });
@@ -1040,7 +1084,9 @@ async function interruptTask(args) {
     const res = await adapter.interruptTurn(task.thread_id, task.turn_id);
     updateTaskState(taskId, {
       status: 'INTERRUPTED',
+      phase: 'INTERRUPTED',
       ended_ts: new Date().toISOString(),
+      updated_ts: new Date().toISOString(),
     });
     return { ok: res?.ok !== false };
   } catch (e) {
@@ -1108,28 +1154,36 @@ function elapsedMs(task) {
 }
 
 function taskSummary(taskId, task) {
+  const heartbeatAt = Date.parse(task.heartbeat_ts || '');
   return {
     task_id: taskId,
     status: task.status,
     agent: task.agent,
     elapsed_ms: elapsedMs(task),
     pid: task.pid || null,
+    phase: task.phase || null,
+    heartbeat_ts: task.heartbeat_ts || null,
+    heartbeat_age_ms: Number.isFinite(heartbeatAt) ? Math.max(0, Date.now() - heartbeatAt) : null,
+    active_vendor: task.active_vendor || null,
+    active_model: task.active_model || null,
+    active_effort: task.active_effort || null,
+    created_ts: task.created_ts || null,
   };
 }
 
 function refreshBackgroundTask(taskId) {
   let task = loadState().tasks?.[taskId];
   if (!task) return null;
-  if (task.status === 'RUNNING' && task.pid && !isProcessAlive(task.pid)) {
+  if (task.status === 'RUNNING' && task.phase !== 'KILLING' && task.pid && !isProcessAlive(task.pid)) {
     task = updateTaskState(taskId, current => {
-      if (current.status !== 'RUNNING') return current;
+      if (current.status !== 'RUNNING' || isKillProtected(current)) return current;
       const result = current.result || {
         status: 'FAILED',
         task_id: taskId,
         agent: current.agent,
         exit_reason: 'Background process exited before persisting a result.',
       };
-      return { ...current, status: 'FAILED', ended_ts: new Date().toISOString(), result };
+      return { ...current, status: 'FAILED', phase: 'COMPLETED', ended_ts: new Date().toISOString(), updated_ts: new Date().toISOString(), result };
     });
   }
   return task;
@@ -1160,7 +1214,9 @@ async function collectTasks(args = {}) {
   if (!Array.isArray(taskIds) || taskIds.length === 0 || taskIds.some(id => typeof id !== 'string')) {
     throw new Error('task_ids must be a non-empty array of strings');
   }
-  if (!Number.isFinite(timeoutMs) || timeoutMs < 0) throw new Error('timeout_ms must be a non-negative number');
+  if (!Number.isFinite(timeoutMs) || timeoutMs < 0 || timeoutMs > COLLECT_TIMEOUT_MAX_MS) {
+    throw new Error(`timeout_ms must be a non-negative number no greater than ${COLLECT_TIMEOUT_MAX_MS}`);
+  }
   for (const taskId of taskIds) {
     if (!loadState().tasks?.[taskId]) throw new Error(`Unknown task_id: ${taskId}`);
   }
@@ -1190,73 +1246,127 @@ function killTask(args = {}) {
   if (!task) throw new Error(`Unknown task_id: ${taskId}`);
   if (task.status !== 'RUNNING') return { task_id: taskId, status: task.status };
 
-  if (task.pid && isProcessAlive(task.pid)) {
-    if (process.platform === 'win32') {
-      spawnSync('taskkill', ['/PID', String(task.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
-    } else {
-      try { process.kill(task.pid, 'SIGTERM'); } catch { /* Process may have just exited. */ }
-    }
-    const deadline = Date.now() + 2_000;
-    while (isProcessAlive(task.pid) && Date.now() < deadline) sleepSync(50);
-    if (isProcessAlive(task.pid)) throw new Error(`Failed to terminate task process ${task.pid}`);
-  }
-  const killed = updateTaskState(taskId, current => current.status === 'RUNNING'
-    ? { ...current, status: 'KILLED', ended_ts: new Date().toISOString() }
+  const killing = updateTaskState(taskId, current => current.status === 'RUNNING'
+    ? { ...current, phase: 'KILLING', kill_previous_phase: current.phase || null, updated_ts: new Date().toISOString() }
     : current);
+  if (killing.status !== 'RUNNING' || killing.phase !== 'KILLING') return { task_id: taskId, status: killing.status };
+  const pid = killing.pid;
+  let killError = pid ? null : new Error(`Cannot terminate task process ${taskId}: missing pid`);
+  try {
+    if (pid && isProcessAlive(pid)) {
+      if (process.platform === 'win32') spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+      else process.kill(-pid, 'SIGTERM');
+    }
+  } catch (e) {
+    killError = e;
+  }
+  const deadline = Date.now() + 5_000;
+  while (pid && isProcessAlive(pid) && Date.now() < deadline) sleepSync(50);
+  if (!pid || isProcessAlive(pid)) {
+    killError ||= new Error(`Failed to terminate task process ${pid}`);
+    updateTaskState(taskId, current => {
+      if (current.status !== 'RUNNING' || current.phase !== 'KILLING') return current;
+      const { kill_previous_phase: previousPhase, ...rest } = current;
+      return { ...rest, phase: previousPhase, kill_error: killError.message, updated_ts: new Date().toISOString() };
+    });
+    throw killError;
+  }
+  const killed = updateTaskState(taskId, current => {
+    if (current.status !== 'RUNNING' || current.phase !== 'KILLING') return current;
+    const { kill_previous_phase, ...rest } = current;
+    return { ...rest, status: 'KILLED', phase: 'KILLED', ended_ts: new Date().toISOString(), updated_ts: new Date().toISOString() };
+  });
   return { task_id: taskId, status: killed.status };
+}
+
+function startTaskHeartbeat(taskId) {
+  const beat = () => {
+    updateTaskState(taskId, current => current.status === 'RUNNING'
+      ? { ...current, heartbeat_ts: new Date().toISOString(), updated_ts: new Date().toISOString() }
+      : current);
+  };
+  beat();
+  const timer = setInterval(beat, HEARTBEAT_MS);
+  timer.unref();
+  return () => clearInterval(timer);
 }
 
 async function runBackgroundTask(taskId) {
   const task = loadState().tasks?.[taskId];
   if (!task) throw new Error(`Unknown background task_id: ${taskId}`);
-  if (task.status === 'KILLED' || task.status === 'INTERRUPTED') return;
-
-  if (task.steerable && task.thread_id && task.turn_id) {
-    const { ok, adapter, error } = await loadCodexAppServerAdapter();
-    if (!ok) {
-      updateTaskState(taskId, current => (current.status === 'KILLED' || current.status === 'INTERRUPTED')
-        ? current
-        : { ...current, status: 'FAILED', ended_ts: new Date().toISOString(), result: { error } });
-      return;
-    }
-    if (typeof adapter.waitTurn !== 'function') {
-      updateTaskState(taskId, current => (current.status === 'KILLED' || current.status === 'INTERRUPTED')
-        ? current
-        : { ...current, status: 'FAILED', ended_ts: new Date().toISOString(), result: { error: 'Adapter missing waitTurn export' } });
-      return;
-    }
-    const cfgTimeouts = CONFIG?.timeouts || {};
-    const wallMs = Number(cfgTimeouts.hard_ms || MAX_WALL_MS);
-    let waitRes;
-    try {
-      waitRes = await adapter.waitTurn(task.thread_id, task.turn_id, wallMs);
-    } catch (e) {
-      waitRes = { error: e.message };
-    }
-
-    updateTaskState(taskId, current => {
-      if (current.status === 'KILLED' || current.status === 'INTERRUPTED') return current;
-      const status = waitRes.completed ? 'SUCCESS' : (waitRes.timedOut ? 'TIMEOUT' : 'FAILED');
-      return {
-        ...current,
-        status: waitRes.error ? 'FAILED' : status,
-        ended_ts: new Date().toISOString(),
-        result: waitRes,
-      };
+  const runningAgent = updateTaskState(taskId, current => isKillProtected(current)
+    ? current
+    : {
+      ...current,
+      phase: 'RUNNING_AGENT',
+      heartbeat_ts: new Date().toISOString(),
+      updated_ts: new Date().toISOString(),
     });
-    return;
-  }
-
-  let result;
+  if (isKillProtected(runningAgent)) return;
+  const stopHeartbeat = startTaskHeartbeat(taskId);
   try {
-    result = await delegateTask({ ...task.dispatch_args, __task_id: taskId });
-  } catch (e) {
-    result = { error: e.message };
-  }
-  if (result?.error) {
-    updateTaskState(taskId, current => (current.status === 'KILLED' || current.status === 'INTERRUPTED')
-      ? current
-      : { ...current, status: 'FAILED', ended_ts: new Date().toISOString(), result });
+    if (task.steerable && task.thread_id && task.turn_id) {
+      const runningProvider = updateTaskState(taskId, current => isKillProtected(current)
+        ? current
+        : {
+          ...current,
+          phase: 'RUNNING_PROVIDER',
+          heartbeat_ts: new Date().toISOString(),
+          updated_ts: new Date().toISOString(),
+        });
+      if (isKillProtected(runningProvider)) return;
+      const { ok, adapter, error } = await loadCodexAppServerAdapter();
+      if (!ok) {
+        updateTaskState(taskId, current => isKillProtected(current)
+          ? current
+          : { ...current, status: 'FAILED', phase: 'COMPLETED', ended_ts: new Date().toISOString(), updated_ts: new Date().toISOString(), result: { error } });
+        return;
+      }
+      if (typeof adapter.waitTurn !== 'function') {
+        updateTaskState(taskId, current => isKillProtected(current)
+          ? current
+          : { ...current, status: 'FAILED', phase: 'COMPLETED', ended_ts: new Date().toISOString(), updated_ts: new Date().toISOString(), result: { error: 'Adapter missing waitTurn export' } });
+        return;
+      }
+      const cfgTimeouts = CONFIG?.timeouts || {};
+      const wallMs = Number(cfgTimeouts.hard_ms || MAX_WALL_MS);
+      let waitRes;
+      try {
+        waitRes = await adapter.waitTurn(task.thread_id, task.turn_id, wallMs);
+      } catch (e) {
+        waitRes = { error: e.message };
+      }
+
+      updateTaskState(taskId, current => {
+        if (isKillProtected(current)) return current;
+        const status = waitRes.completed ? 'SUCCESS' : (waitRes.timedOut ? 'TIMEOUT' : 'FAILED');
+        return {
+          ...current,
+          status: waitRes.error ? 'FAILED' : status,
+          phase: 'COMPLETED',
+          ended_ts: new Date().toISOString(),
+          updated_ts: new Date().toISOString(),
+          result: waitRes,
+        };
+      });
+      return;
+    }
+
+    const beforeDelegate = loadState().tasks?.[taskId];
+    if (beforeDelegate && isKillProtected(beforeDelegate)) return;
+    let result;
+    try {
+      result = await delegateTask({ ...task.dispatch_args, __task_id: taskId });
+    } catch (e) {
+      result = { error: e.message };
+    }
+    if (result?.error) {
+      updateTaskState(taskId, current => isKillProtected(current)
+        ? current
+        : { ...current, status: 'FAILED', phase: 'COMPLETED', ended_ts: new Date().toISOString(), updated_ts: new Date().toISOString(), result });
+    }
+  } finally {
+    stopHeartbeat();
   }
 }
 
@@ -2352,7 +2462,7 @@ export const TOOLS = [
   },
   {
     name: 'aa_status',
-    description: 'Read persisted background-task status. With no task_ids, returns all RUNNING tasks. Includes elapsed_ms and pid.',
+    description: 'Read persisted background-task status. With no task_ids, returns all RUNNING tasks. Includes lifecycle phase, heartbeat, active route, elapsed_ms, and pid.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -2362,12 +2472,12 @@ export const TOOLS = [
   },
   {
     name: 'aa_collect',
-    description: 'Poll background tasks every 1000ms until timeout_ms, returning completed tasks with persisted results separately from tasks still running.',
+    description: 'Poll background tasks every 1000ms for at most 120000ms, returning completed tasks with persisted results separately from tasks still running.',
     inputSchema: {
       type: 'object',
       properties: {
         task_ids: { type: 'array', minItems: 1, items: { type: 'string' } },
-        timeout_ms: { type: 'number', minimum: 0 },
+        timeout_ms: { type: 'number', minimum: 0, maximum: 120000 },
       },
       required: ['task_ids', 'timeout_ms'],
     },
