@@ -98,6 +98,37 @@ expose `account_id` but omit `codex_home`.
 "coder-cx-3": { "role": "worker", "chain": [{ "vendor": "codex", "account_id": "codex-3", "codex_home": "C:\\Users\\you\\.codex-3", "model": "gpt-5.6-terra" }] }
 ```
 
+### TeamCodex Account Pool
+
+AA supports delegating Codex tasks to a TeamCodex proxy pool. Configure the root `teamcodex` section:
+
+```jsonc
+"teamcodex": {
+  "enabled": true,
+  "module_path": "C:/Users/you/teamcodex-aa/src/codex.js",
+  "base_url": "http://127.0.0.1:3457"
+}
+```
+
+In the tier definition, set `account_pool: "teamcodex"` and `account_id: "teamcodex-pool"`:
+
+```jsonc
+"coder-pool": {
+  "role": "worker",
+  "chain": [
+    {
+      "vendor": "codex",
+      "account_pool": "teamcodex",
+      "account_id": "teamcodex-pool",
+      "codex_home": "C:\\Users\\you\\.codex-pool",
+      "model": "gpt-5.6-terra"
+    }
+  ]
+}
+```
+
+*Upstream helper import source:* `buildCodexProxyArgs(port, userArgs)` is imported from `teamcodex.module_path` (or via `adapters/teamcodex-helper.mjs`) to generate inline CLI flags (`-c model_provider="teamcodex_proxy"`, `-c chatgpt_base_url="http://127.0.0.1:<port>"`) and loopback environment variables (`CHATGPT_BASE_URL`, `OPENAI_BASE_URL`) without writing to global Codex configuration files.
+
 Known `COOLDOWN` or `DEAD` tiers are skipped before launch. Quota, transient
 capacity, timeout, auth, and silent-bail failures continue to the next tier.
 

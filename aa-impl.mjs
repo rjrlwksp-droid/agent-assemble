@@ -36,7 +36,6 @@ import {
   dispatchAgy,
 } from './adapters/agy.mjs';
 
-import { resolveCodexDir, dispatchCodex } from './adapters/codex.mjs';
 import { dispatchClaude } from './adapters/claude.mjs';
 import { classifyRisk } from './bridge/policy/risk.mjs';
 
@@ -58,8 +57,26 @@ export const AUTO_COMMIT_MAX_BYTES = Number(process.env.AA_AUTOCOMMIT_MAX_BYTES 
 
 function log(...a) { process.stderr.write(`[aa-mcp] ${a.join(' ')}\n`); }
 
+// ─── Cache-busting Adapter Loader ────────────────────────────────────────────
+async function importAdapter(relativePath) {
+  const fullPath = join(HERE, relativePath);
+  let mtime = 0;
+  try { mtime = statSync(fullPath).mtimeMs; } catch {}
+  return import(`${relativePath}?v=${mtime}`);
+}
+
+export async function resolveCodexDir() {
+  const { resolveCodexDir: fn } = await importAdapter('./adapters/codex.mjs');
+  return fn();
+}
+
+async function dispatchCodex(...args) {
+  const { dispatchCodex: fn } = await importAdapter('./adapters/codex.mjs');
+  return fn(...args);
+}
+
 // ─── Codex dir (for banner log) ──────────────────────────────────────────────
-const CODEX_DIR = resolveCodexDir();
+const CODEX_DIR = await resolveCodexDir();
 
 // ─── JSONC Parser ────────────────────────────────────────────────────────────
 function parseJsonc(text) {
@@ -122,6 +139,20 @@ function validateChainEntry(agentId, entry, tierIndex) {
   }
   const hasAccountId = entry.account_id !== undefined;
   const hasCodexHome = entry.codex_home !== undefined;
+  const hasAccountPool = entry.account_pool !== undefined;
+
+  if (hasAccountPool) {
+    if (entry.account_pool !== 'teamcodex') {
+      throw new Error(`Agent '${agentId}' tier ${tierIndex} account_pool must be 'teamcodex'`);
+    }
+    if (vendor !== 'codex') {
+      throw new Error(`Agent '${agentId}' tier ${tierIndex} account_pool is only valid for vendor 'codex'`);
+    }
+    if (entry.account_id !== 'teamcodex-pool') {
+      throw new Error(`Agent '${agentId}' tier ${tierIndex} account_pool 'teamcodex' requires account_id 'teamcodex-pool'`);
+    }
+  }
+
   if (hasAccountId && (typeof entry.account_id !== 'string' || !entry.account_id.trim())) {
     throw new Error(`Agent '${agentId}' tier ${tierIndex} account_id must be a non-empty string`);
   }
@@ -172,6 +203,56 @@ function validateConfig(cfg) {
   if (entryRole !== 'orchestrator' && entryRole !== 'both') {
     throw new Error(`Entry agent '${cfg.entry}' must have role 'orchestrator' or 'both'`);
   }
+
+  if (cfg.teamcodex !== undefined) {
+    if (typeof cfg.teamcodex !== 'object' || cfg.teamcodex === null) {
+      throw new Error("'teamcodex' config must be an object");
+    }
+    if (cfg.teamcodex.enabled !== false) {
+      if (!cfg.teamcodex.module_path || typeof cfg.teamcodex.module_path !== 'string' || !isAbsolute(cfg.teamcodex.module_path)) {
+        throw new Error("'teamcodex.module_path' must be an absolute path");
+      }
+      if (!existsSync(cfg.teamcodex.module_path)) {
+        throw new Error(`'teamcodex.module_path' file does not exist: '${cfg.teamcodex.module_path}'`);
+      }
+      if (!cfg.teamcodex.base_url || typeof cfg.teamcodex.base_url !== 'string') {
+        throw new Error("'teamcodex.base_url' must be a valid URL string");
+      }
+      let url;
+      try {
+        url = new URL(cfg.teamcodex.base_url);
+      } catch {
+        throw new Error("'teamcodex.base_url' is an invalid URL");
+      }
+      if (url.protocol !== 'http:') {
+        throw new Error("'teamcodex.base_url' must use http protocol");
+      }
+      if (url.hostname !== '127.0.0.1' && url.hostname !== 'localhost') {
+        throw new Error("'teamcodex.base_url' host must be loopback (127.0.0.1 or localhost)");
+      }
+      if (url.username || url.password) {
+        throw new Error("'teamcodex.base_url' must not contain user info");
+      }
+      if (url.pathname && url.pathname !== '/') {
+        throw new Error("'teamcodex.base_url' must not contain URL path");
+      }
+      if (url.search) {
+        throw new Error("'teamcodex.base_url' must not contain query parameters");
+      }
+      if (url.hash) {
+        throw new Error("'teamcodex.base_url' must not contain hash fragment");
+      }
+      const hasExplicitPort = /:\d+$/.test(cfg.teamcodex.base_url.replace(/\/$/, ''));
+      if (!hasExplicitPort || !url.port) {
+        throw new Error("'teamcodex.base_url' must specify an explicit port");
+      }
+      const port = Number(url.port);
+      if (!Number.isInteger(port) || port < 1 || port > 65535) {
+        throw new Error("'teamcodex.base_url' must specify a valid port (1-65535)");
+      }
+    }
+  }
+
   for (const [agentId, def] of Object.entries(cfg.agents)) {
     for (const [tierIndex, chainEntry] of (def.chain || []).entries()) {
       validateChainEntry(agentId, chainEntry, tierIndex);
@@ -258,6 +339,7 @@ function saveState(s) {
 let STATE = loadState();
 
 function accountStateKey(agentId, entry = {}) {
+  if (entry.account_pool) return `${agentId}::${entry.account_pool}::${entry.account_id || 'pool'}`;
   if (entry.account_id) return `${agentId}::${entry.account_id}`;
   const vendor = normalizeVendor(entry.vendor) || 'unknown';
   const model = entry.model || 'default';
@@ -268,6 +350,7 @@ function newAvailabilityState(agentId, entry = {}, chainLength = 1) {
   return {
     agent: agentId,
     account_id: entry.account_id || null,
+    account_pool: entry.account_pool || null,
     vendor: entry.vendor || null,
     model: entry.model || null,
     chain_length: chainLength,
@@ -541,6 +624,8 @@ async function dispatchChainEntry(entry, agentId, task, cwd, sessionId, timerOpt
       effort: effort || null,
       account_id: entry.account_id || null,
       codex_home: entry.codex_home || null,
+      account_pool: entry.account_pool || null,
+      teamcodex: CONFIG?.teamcodex || null,
     };
     return finalize(await dispatchCodex(tierObj, coderTask, cwd, sessionId, computeDiff, timerOpts));
   }
@@ -605,6 +690,7 @@ function getHierarchy() {
       vendor: def.vendor || def.chain?.[0]?.vendor,
       model: def.model || def.chain?.[0]?.model,
       account_id: def.chain?.[0]?.account_id || null,
+      account_pool: def.chain?.[0]?.account_pool || null,
       role: def.role,
       review_only: def.review_only || false,
       chain: publicChain(def.chain),
@@ -625,6 +711,7 @@ function getAgents() {
     vendor: def.vendor || def.chain?.[0]?.vendor,
     model: def.model || def.chain?.[0]?.model,
     account_id: def.chain?.[0]?.account_id || null,
+    account_pool: def.chain?.[0]?.account_pool || null,
     role: def.role,
     review_only: def.review_only || false,
     chain: publicChain(def.chain),
@@ -778,6 +865,7 @@ async function delegateTask(args) {
         tier_index: globalTierIdx,
         vendor: entry.vendor,
         account_id: entry.account_id || null,
+        account_pool: entry.account_pool || null,
         model: entry.model || null,
         effort: entry.effort || null,
         status,
@@ -816,6 +904,7 @@ async function delegateTask(args) {
       tier_index: globalTierIdx,
       vendor: entry.vendor,
       account_id: entry.account_id || null,
+      account_pool: entry.account_pool || null,
       model: entry.model || null,
       effort: entry.effort || null,
       status,
@@ -883,6 +972,7 @@ async function delegateTask(args) {
     agent,
     vendor_used: entry.vendor,
     account_id_used: entry.account_id || null,
+    account_pool: entry.account_pool || null,
     model_used: entry.model || null,
     effort_used: entry.effort || null,
     override_applied: overrideApplied,
@@ -1050,7 +1140,7 @@ function startBackgroundTask(args) {
 // ─── Codex App-Server Adapter Dynamic Loader ──────────────────────────────────
 async function loadCodexAppServerAdapter() {
   try {
-    const mod = await import('./adapters/codex-appserver.mjs');
+    const mod = await importAdapter('./adapters/codex-appserver.mjs');
     return { ok: true, adapter: mod };
   } catch (e) {
     return { ok: false, error: `Failed to load codex-appserver adapter: ${e.message}` };
@@ -1080,7 +1170,11 @@ async function startSteerableTask(task) {
   if (typeof adapter.startDaemon !== 'function') {
     throw new Error('Adapter missing startDaemon export');
   }
-  await adapter.startDaemon({ codexHome: startEntry.codex_home || null });
+  await adapter.startDaemon({
+    codexHome: startEntry.codex_home || null,
+    accountPool: startEntry.account_pool || null,
+    teamcodex: CONFIG?.teamcodex || null,
+  });
 
   const threadRes = await adapter.startThread({
     cwd: task.cwd,
@@ -1793,7 +1887,7 @@ function normalizedText(value) {
 }
 
 export function parseReviewFindings(stdout, { requireStatuses = false } = {}) {
-  const text = String(stdout || '');
+  const text = stripAnsi(String(stdout || ''));
   const marker = /REVIEW_FINDINGS_JSON\s*[:=]\s*([\s\S]*?)(?:\n(?:PASS|WARNING|FAIL)\b|$)/i.exec(text);
   const fenced = /```json\s*([\s\S]*?)```/i.exec(text);
   const payload = marker?.[1]?.trim() || fenced?.[1]?.trim();
@@ -2158,6 +2252,8 @@ async function fastReviewTask(args) {
         effort: entry.effort || null,
         account_id: entry.account_id || null,
         codex_home: entry.codex_home || null,
+        account_pool: entry.account_pool || null,
+        teamcodex: CONFIG?.teamcodex || null,
       };
       out = await dispatchCodex(tierObj, task, reviewClone, sessionId, computeDiff, {
         ...timerOpts, inPlace: true, reviewMode: true, baseSha, candidateSha,

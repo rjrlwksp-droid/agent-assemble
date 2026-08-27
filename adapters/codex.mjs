@@ -97,7 +97,7 @@ function isNodeShebangScript(path) {
 // ─── classifyCodexDirect — success-signal-first ──────────────────────────────
 // IMPORTANT: exit 0 && (RESULT_OK:: || diff) is checked BEFORE error regexes,
 // mirroring classifyAgy to avoid false failover from agent-written task content.
-export function classifyCodexDirect(res, diffInfo) {
+export function classifyCodexDirect(res, diffInfo, options = {}) {
   const rawText = stripAnsi(`${res.stdout}\n${res.stderr}`);
 
   // 1. TIMEOUT wins unconditionally.
@@ -113,12 +113,46 @@ export function classifyCodexDirect(res, diffInfo) {
   const exitOk = res.code === 0;
   const hasResultOk = /RESULT_OK::/.test(stripAnsi(res.stdout));
   const hasDiff = (diffInfo?.files?.length ?? 0) > 0;
-  if (exitOk && (hasResultOk || hasDiff)) {
-    return {
-      verdict: 'OK',
-      reason: hasDiff ? 'codex exit 0 with git diff' : 'codex exit 0 with RESULT_OK sentinel',
-      reset_hint: null,
-    };
+  const requireChanges = Boolean(options.requireChanges || options.require_changes);
+
+  if (exitOk) {
+    if (options.reviewMode) {
+      if (hasResultOk || res.stdout.trim().length > 0) {
+        return {
+          verdict: 'OK',
+          reason: 'codex review exit 0',
+          reset_hint: null,
+        };
+      }
+    } else {
+      if (requireChanges) {
+        if (hasDiff && hasResultOk) {
+          return {
+            verdict: 'OK',
+            reason: 'codex exit 0 with git diff and RESULT_OK (requireChanges satisfied)',
+            reset_hint: null,
+          };
+        }
+      } else {
+        if (hasDiff || hasResultOk) {
+          if (!hasDiff && hasResultOk) {
+            const raw = stripAnsi(`${res.stdout}\n${res.stderr}`);
+            if (/(?:\b(no changes (?:needed|made|required)|refus(?:e|ed|ing)|cannot modify|did not make any changes)\b|작업을 시작할 수 없|변경 파일\/커밋\/테스트 출력:\s*없음|현재 실행 환경이 읽기 전용)/i.test(stripAnsi(res.stdout).split('\n').slice(-16).join('\n'))) {
+              return {
+                verdict: 'SILENT_BAIL',
+                reason: 'codex exit 0 with RESULT_OK but explicit refusal/no-change detected and zero git diff',
+                reset_hint: null,
+              };
+            }
+          }
+          return {
+            verdict: 'OK',
+            reason: hasDiff ? 'codex exit 0 with git diff' : 'codex exit 0 with RESULT_OK sentinel',
+            reset_hint: null,
+          };
+        }
+      }
+    }
   }
 
   // 3. Bounded errorRegion — last 40 lines to avoid false positives from task content.
@@ -229,7 +263,19 @@ export async function dispatchCodex(tier, task, cwd, sessionId, computeDiff, opt
   const targetDir = options.reviewMode ? cwd : worktree;
 
   // PATH: prepend codexDir so the binary is always found by child processes.
-  const env = buildCodexEnv(codexDir, tier.codex_home || null);
+  let env = buildCodexEnv(codexDir, tier.codex_home || null);
+
+  if (tier.account_pool === 'teamcodex') {
+    if (!tier.teamcodex || tier.teamcodex.enabled === false) {
+      return {
+        result: { code: -1, stdout: '', stderr: '[config error] TeamCodex pool is disabled or not configured', timedOut: false, idleTimedOut: false, ms: 0 },
+        worktree, branch,
+        verdict: { verdict: 'FAILED', reason: 'TeamCodex pool is disabled or not configured', reset_hint: null },
+        diffInfo: { diff: '', files: [] },
+        rawTail: '',
+      };
+    }
+  }
 
   let args;
   let reviewAdapter = null;
@@ -280,6 +326,23 @@ export async function dispatchCodex(tier, task, cwd, sessionId, computeDiff, opt
     args.push('-');
   }
 
+  if (tier.account_pool === 'teamcodex') {
+    try {
+      const helper = await import('./teamcodex-helper.mjs');
+      const proxyResult = await helper.getTeamCodexProxyArgs(tier.teamcodex, args);
+      args = proxyResult.args;
+      env = { ...env, ...(proxyResult.env || {}) };
+    } catch (e) {
+      return {
+        result: { code: -1, stdout: '', stderr: `[teamcodex error] ${e.message}`, timedOut: false, idleTimedOut: false, ms: 0 },
+        worktree, branch,
+        verdict: { verdict: 'FAILED', reason: `TeamCodex proxy configuration failed: ${e.message}`, reset_hint: null },
+        diffInfo: { diff: '', files: [] },
+        rawTail: '',
+      };
+    }
+  }
+
   log(`dispatch ${tier.id} (${tier.vendor}) via codex ${options.reviewMode ? `review (${reviewAdapter})` : 'exec'} -C ${targetDir} -s ${sandbox}${tier.model ? ` -m ${tier.model}` : ''}${tier.effort ? ` -c model_reasoning_effort="${tier.effort}"` : ''}`);
 
   const res = await runProc(codexInvocation.bin, [...codexInvocation.prefix, ...args], {
@@ -296,7 +359,7 @@ export async function dispatchCodex(tier, task, cwd, sessionId, computeDiff, opt
     try { diffInfo = await computeDiff(worktree); } catch (err) { log(`diff failed: ${err.message}`); }
   }
 
-  const verdict = classifyCodexDirect(res, diffInfo);
+  const verdict = classifyCodexDirect(res, diffInfo, options);
   const clean = stripAnsi(`${res.stdout}\n${res.stderr}`);
 
   return {

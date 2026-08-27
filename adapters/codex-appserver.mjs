@@ -98,16 +98,20 @@ function resolveCodexBin(codexDir) {
 // 単一プロセス内で共有するシングルトン的クライアント。
 // startDaemon() で起動し、返り値の stop() で終了する。
 
-let _client = null;   // { proc, request, notify, waitFor, stop }
+let _client = null;   // { proc, request, notify, waitFor, stop, isClosed }
 let _clientCodexHome = null;
+let _clientAccountPool = null;
+let _clientTeamCodexBaseUrl = null;
+let _clientTeamCodexModulePath = null;
 const _approvals = [];
 const _turns = new Map();
 
 /**
  * NDJSON フレーミング + JSON-RPC 2.0 (id なし通知含む) のクライアント。
  * @param {string} codexBin  codex 実行ファイルのパス
- * @param {string} codexDir  PATH に追加するディレクトリ
- * @returns {{ send, waitFor, stop, proc }}
+ * @param {string[]} spawnArgs  spawn 引数配列
+ * @param {string} codexDir  PATH に追加する ディレクトリ
+ * @returns {{ send, waitFor, stop, proc, isClosed }}
  */
 export function buildCodexAppServerEnv(codexDir, codexHome, baseEnv = process.env) {
   return {
@@ -117,10 +121,10 @@ export function buildCodexAppServerEnv(codexDir, codexHome, baseEnv = process.en
   };
 }
 
-function createClient(codexBin, codexDir, codexHome) {
+function createClient(codexBin, spawnArgs, codexDir, codexHome) {
   const env = buildCodexAppServerEnv(codexDir, codexHome);
 
-  const proc = spawn(codexBin, ['app-server', '--listen', 'stdio://'], {
+  const proc = spawn(codexBin, spawnArgs, {
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
     env,
@@ -264,7 +268,7 @@ function createClient(codexBin, codexDir, codexHome) {
     try { proc.kill(); } catch {}
   }
 
-  return { proc, request, notify, waitFor, onNotification, onServerRequest, stop };
+  return { proc, request, notify, waitFor, onNotification, onServerRequest, stop, isClosed: () => closed || proc.killed || proc.exitCode !== null };
 }
 
 // ─── Public API ───────────────────────────────────────────────────────────────
@@ -372,14 +376,45 @@ function handleNotification(msg) {
  */
 export async function startDaemon(opts = {}) {
   const codexHome = opts.codexHome || null;
+  const accountPool = opts.accountPool || null;
   if (codexHome && !isAbsolute(codexHome)) {
     throw new Error('[codex-appserver] codexHome must be an absolute path');
   }
-  if (_client) {
-    if (_clientCodexHome !== codexHome) {
-      throw new Error('[codex-appserver] running daemon uses a different CODEX_HOME');
+
+  let spawnArgs = ['app-server', '--listen', 'stdio://'];
+  if (accountPool === 'teamcodex') {
+    if (!opts.teamcodex || opts.teamcodex.enabled !== true) {
+      throw new Error('[codex-appserver] TeamCodex pool is disabled or not configured');
     }
-    return _client.stop.bind(_client);
+    const helper = await import('./teamcodex-helper.mjs');
+    const proxyResult = await helper.getTeamCodexProxyArgs(opts.teamcodex, ['app-server', '--listen', 'stdio://']);
+    spawnArgs = proxyResult.args;
+  }
+
+  if (_client) {
+    if (_client.isClosed()) {
+      _client = null;
+      _clientCodexHome = null;
+      _clientAccountPool = null;
+      _clientTeamCodexBaseUrl = null;
+      _clientTeamCodexModulePath = null;
+    } else {
+      if (_clientCodexHome !== codexHome) {
+        throw new Error('[codex-appserver] running daemon uses a different CODEX_HOME');
+      }
+      if (_clientAccountPool !== accountPool) {
+        throw new Error('[codex-appserver] running daemon uses a different account_pool');
+      }
+      if (accountPool === 'teamcodex') {
+        if (_clientTeamCodexBaseUrl !== (opts.teamcodex?.base_url || null)) {
+          throw new Error('[codex-appserver] running daemon uses a different TeamCodex base_url');
+        }
+        if (_clientTeamCodexModulePath !== (opts.teamcodex?.module_path || null)) {
+          throw new Error('[codex-appserver] running daemon uses a different TeamCodex module_path');
+        }
+      }
+      return _client.stop.bind(_client);
+    }
   }
 
   _approvals.length = 0;
@@ -393,7 +428,7 @@ export async function startDaemon(opts = {}) {
     throw new Error(`[codex-appserver] codex binary not found: ${codexBin}`);
   }
 
-  const client = createClient(codexBin, codexDir, codexHome);
+  const client = createClient(codexBin, spawnArgs, codexDir, codexHome);
   client.onServerRequest(handleServerRequest);
   client.onNotification(handleNotification);
 
@@ -429,9 +464,15 @@ export async function startDaemon(opts = {}) {
 
   _client = client;
   _clientCodexHome = codexHome;
+  _clientAccountPool = accountPool;
+  _clientTeamCodexBaseUrl = accountPool === 'teamcodex' ? (opts.teamcodex?.base_url || null) : null;
+  _clientTeamCodexModulePath = accountPool === 'teamcodex' ? (opts.teamcodex?.module_path || null) : null;
   return () => {
     _client = null;
     _clientCodexHome = null;
+    _clientAccountPool = null;
+    _clientTeamCodexBaseUrl = null;
+    _clientTeamCodexModulePath = null;
     client.stop();
   };
 }
