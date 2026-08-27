@@ -85,6 +85,22 @@ emits a warning; `aa_review` auto-selects it when no `agent` argument is given.
 **v1 backward compat:** configs using inline `vendor/model/effort` fields (without a `chain`
 array) are automatically normalized to `chain:[{...}]` on load — no migration needed.
 
+### Multiple Codex accounts
+
+Give every Codex login a stable `account_id` and a distinct absolute
+`codex_home`. AA passes that directory as `CODEX_HOME` to Codex while keeping
+credentials private. `aa_agents`, `aa_hierarchy`, task results, and `aa_quota`
+expose `account_id` but omit `codex_home`.
+
+```jsonc
+"coder-cx-1": { "role": "worker", "chain": [{ "vendor": "codex", "account_id": "codex-1", "codex_home": "C:\\Users\\you\\.codex-1", "model": "gpt-5.6-terra" }] },
+"coder-cx-2": { "role": "worker", "chain": [{ "vendor": "codex", "account_id": "codex-2", "codex_home": "C:\\Users\\you\\.codex-2", "model": "gpt-5.6-terra" }] },
+"coder-cx-3": { "role": "worker", "chain": [{ "vendor": "codex", "account_id": "codex-3", "codex_home": "C:\\Users\\you\\.codex-3", "model": "gpt-5.6-terra" }] }
+```
+
+Known `COOLDOWN` or `DEAD` tiers are skipped before launch. Quota, transient
+capacity, timeout, auth, and silent-bail failures continue to the next tier.
+
 ## MCP tools
 
 | Tool | Purpose |

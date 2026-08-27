@@ -115,6 +115,27 @@ function normalizeAgentNode(def) {
   return def;
 }
 
+function validateChainEntry(agentId, entry, tierIndex) {
+  const vendor = normalizeVendor(entry?.vendor);
+  if (!SUPPORTED_VENDORS.has(vendor)) {
+    throw new Error(`Agent '${agentId}' tier ${tierIndex} has unsupported vendor '${entry?.vendor}'`);
+  }
+  const hasAccountId = entry.account_id !== undefined;
+  const hasCodexHome = entry.codex_home !== undefined;
+  if (hasAccountId && (typeof entry.account_id !== 'string' || !entry.account_id.trim())) {
+    throw new Error(`Agent '${agentId}' tier ${tierIndex} account_id must be a non-empty string`);
+  }
+  if (hasCodexHome && (typeof entry.codex_home !== 'string' || !isAbsolute(entry.codex_home))) {
+    throw new Error(`Agent '${agentId}' tier ${tierIndex} codex_home must be an absolute path`);
+  }
+  if (hasAccountId !== hasCodexHome) {
+    throw new Error(`Agent '${agentId}' tier ${tierIndex} must set account_id and codex_home together`);
+  }
+  if ((hasAccountId || hasCodexHome) && vendor !== 'codex') {
+    throw new Error(`Agent '${agentId}' tier ${tierIndex} account_id/codex_home are only valid for vendor 'codex'`);
+  }
+}
+
 function loadConfig() {
   const paths = [
     process.env.AA_CONFIG,
@@ -150,6 +171,11 @@ function validateConfig(cfg) {
   const entryRole = cfg.agents[cfg.entry].role;
   if (entryRole !== 'orchestrator' && entryRole !== 'both') {
     throw new Error(`Entry agent '${cfg.entry}' must have role 'orchestrator' or 'both'`);
+  }
+  for (const [agentId, def] of Object.entries(cfg.agents)) {
+    for (const [tierIndex, chainEntry] of (def.chain || []).entries()) {
+      validateChainEntry(agentId, chainEntry, tierIndex);
+    }
   }
   const visiting = new Set(), visited = new Set();
   function dfs(id) {
@@ -231,12 +257,55 @@ function saveState(s) {
 // and is therefore unaffected by this module being re-imported.
 let STATE = loadState();
 
+function accountStateKey(agentId, entry = {}) {
+  if (entry.account_id) return `${agentId}::${entry.account_id}`;
+  const vendor = normalizeVendor(entry.vendor) || 'unknown';
+  const model = entry.model || 'default';
+  return `${agentId}::${vendor}::${model}`;
+}
+
+function newAvailabilityState(agentId, entry = {}, chainLength = 1) {
+  return {
+    agent: agentId,
+    account_id: entry.account_id || null,
+    vendor: entry.vendor || null,
+    model: entry.model || null,
+    chain_length: chainLength,
+    state: 'AVAILABLE',
+    cooldown_until: null,
+    reset_eta: null,
+    last_ok_ts: null,
+    consecutive_fails: 0,
+  };
+}
+
+function ensureConfiguredAgentStates(state) {
+  state.agents ||= {};
+  if (!CONFIG) return state;
+  for (const [agentId, def] of Object.entries(CONFIG.agents)) {
+    if (def.role === 'orchestrator' || def.role === 'pm') continue;
+    const first = def.chain?.[0] || {};
+    const key = accountStateKey(agentId, first);
+    if (!state.agents[key]) {
+      const legacy = state.agents[agentId];
+      const legacyMatches = legacy
+        && (!legacy.vendor || normalizeVendor(legacy.vendor) === normalizeVendor(first.vendor))
+        && (!legacy.model || !first.model || legacy.model === first.model);
+      state.agents[key] = legacyMatches
+        ? { ...legacy, agent: agentId, account_id: first.account_id || null, vendor: first.vendor || legacy.vendor || null, model: first.model || legacy.model || null, chain_length: def.chain?.length || 1 }
+        : newAvailabilityState(agentId, first, def.chain?.length || 1);
+    }
+  }
+  return state;
+}
+
 function updateState(mutator) {
   return withStateLock(() => {
     const fresh = loadStateUnlocked();
     fresh.agents = { ...(STATE.agents || {}), ...(fresh.agents || {}) };
     fresh.tasks = fresh.tasks || {};
     fresh.quota_events = fresh.quota_events || [];
+    ensureConfiguredAgentStates(fresh);
     const result = mutator(fresh);
     mkdirSync(dirname(STATE_PATH), { recursive: true });
     writeFileSync(STATE_PATH, JSON.stringify(fresh, null, 2), 'utf8');
@@ -254,23 +323,9 @@ function updateTaskState(taskId, patch) {
   });
 }
 
-// Initialize per-agent state entries
-if (CONFIG) {
-  for (const [agentId, def] of Object.entries(CONFIG.agents)) {
-    if (!STATE.agents[agentId]) {
-      // Primary vendor/model from first chain entry
-      const first = def.chain?.[0] || {};
-      STATE.agents[agentId] = {
-        agent: agentId,
-        vendor: first.vendor || def.vendor || null,
-        model: first.model || def.model || null,
-        chain_length: def.chain?.length || 1,
-        state: 'AVAILABLE',
-        cooldown_until: null, reset_eta: null, last_ok_ts: null, consecutive_fails: 0,
-      };
-    }
-  }
-}
+// Initialize current primary agent/account state entries. Historical keys remain
+// persisted for audit, but aa_quota filters them out of the live view.
+ensureConfiguredAgentStates(STATE);
 
 // ─── Task ID ─────────────────────────────────────────────────────────────────
 let TASK_SEQ = 0;
@@ -451,7 +506,8 @@ async function inspectDestRepo(cwd) {
 
 async function dispatchChainEntry(entry, agentId, task, cwd, sessionId, timerOpts) {
   const { vendor, model, effort, cliModel } = entry;
-  const tierId = `${agentId}-${vendor}-${(model || '').replace(/[^a-zA-Z0-9]/g, '_').slice(0, 20)}`;
+  const accountSuffix = entry.account_id ? `-${entry.account_id}` : '';
+  const tierId = `${agentId}${accountSuffix}-${vendor}-${(model || '').replace(/[^a-zA-Z0-9]/g, '_').slice(0, 20)}`;
   const destBefore = await inspectDestRepo(cwd);
   const baseCommit = destBefore.head;
   const coderTask = composeCoderPrompt(task);
@@ -478,7 +534,14 @@ async function dispatchChainEntry(entry, agentId, task, cwd, sessionId, timerOpt
   }
 
   if (vendor === 'codex') {
-    const tierObj = { id: tierId, vendor, model: model || 'gpt-5.5', effort: effort || null };
+    const tierObj = {
+      id: tierId,
+      vendor,
+      model: model || 'gpt-5.5',
+      effort: effort || null,
+      account_id: entry.account_id || null,
+      codex_home: entry.codex_home || null,
+    };
     return finalize(await dispatchCodex(tierObj, coderTask, cwd, sessionId, computeDiff, timerOpts));
   }
 
@@ -497,8 +560,12 @@ async function dispatchChainEntry(entry, agentId, task, cwd, sessionId, timerOpt
 }
 
 // ─── shouldFailover ───────────────────────────────────────────────────────────
-function shouldFailover(verdict) {
-  return ['QUOTA_EXHAUSTED', 'TIMEOUT', 'DEAD', 'SILENT_BAIL'].includes(verdict);
+export function shouldFailover(verdict) {
+  return ['QUOTA_EXHAUSTED', 'TIMEOUT', 'DEAD', 'SILENT_BAIL', 'TRANSIENT'].includes(verdict);
+}
+
+export function shouldSkipKnownState(state) {
+  return state === 'COOLDOWN' || state === 'DEAD';
 }
 
 function verdictToStatus(verdict) {
@@ -509,19 +576,23 @@ function verdictToStatus(verdict) {
   return 'FAILED';
 }
 
-function updateAgentState(agentId, verdict, resetHint, state = STATE) {
-  const be = state.agents[agentId];
-  if (!be) return;
+function updateAgentState(agentId, entry, verdict, resetHint, state = STATE) {
+  const key = accountStateKey(agentId, entry);
+  const be = state.agents[key] || (state.agents[key] = newAvailabilityState(agentId, entry));
   if (verdict === 'OK') {
     be.state = 'AVAILABLE'; be.last_ok_ts = new Date().toISOString(); be.consecutive_fails = 0; be.reset_eta = null;
   } else if (verdict === 'QUOTA_EXHAUSTED' || verdict === 'TIMEOUT') {
     be.state = 'COOLDOWN'; be.consecutive_fails += 1; be.reset_eta = resetHint;
-    state.quota_events.push({ ts: new Date().toISOString(), agent: agentId, verdict, raw: resetHint });
+    state.quota_events.push({ ts: new Date().toISOString(), agent: agentId, account_id: entry.account_id || null, verdict, raw: resetHint });
   } else if (verdict === 'DEAD') {
     be.state = 'DEAD'; be.consecutive_fails += 1;
   } else {
     be.consecutive_fails += 1;
   }
+}
+
+function publicChain(chain = []) {
+  return chain.map(({ codex_home: _codexHome, ...entry }) => entry);
 }
 
 // ─── aa_hierarchy ─────────────────────────────────────────────────────────────
@@ -533,9 +604,10 @@ function getHierarchy() {
       id,
       vendor: def.vendor || def.chain?.[0]?.vendor,
       model: def.model || def.chain?.[0]?.model,
+      account_id: def.chain?.[0]?.account_id || null,
       role: def.role,
       review_only: def.review_only || false,
-      chain: def.chain || [],
+      chain: publicChain(def.chain),
       delegates_to: def.delegates_to || [],
     });
     if (def.delegates_to) {
@@ -552,9 +624,10 @@ function getAgents() {
     id,
     vendor: def.vendor || def.chain?.[0]?.vendor,
     model: def.model || def.chain?.[0]?.model,
+    account_id: def.chain?.[0]?.account_id || null,
     role: def.role,
     review_only: def.review_only || false,
-    chain: def.chain || [],
+    chain: publicChain(def.chain),
   }));
   return { agents };
 }
@@ -562,13 +635,18 @@ function getAgents() {
 // ─── aa_quota ────────────────────────────────────────────────────────────────
 function getQuotaStatus(args) {
   if (CONFIG_ERROR) return { error: CONFIG_ERROR };
-  STATE = loadState();
+  STATE = ensureConfiguredAgentStates(loadState());
   const targetAgent = args?.agent;
-  if (targetAgent) {
-    if (!STATE.agents[targetAgent]) return { error: `Agent ${targetAgent} not found in state` };
-    return { agents: [STATE.agents[targetAgent]] };
+  const live = [];
+  for (const [agentId, def] of Object.entries(CONFIG.agents)) {
+    if (def.role === 'orchestrator' || def.role === 'pm') continue;
+    if (targetAgent && agentId !== targetAgent) continue;
+    const first = def.chain?.[0] || {};
+    const key = accountStateKey(agentId, first);
+    live.push(STATE.agents[key] || newAvailabilityState(agentId, first, def.chain?.length || 1));
   }
-  return { agents: Object.values(STATE.agents) };
+  if (targetAgent && live.length === 0) return { error: `Agent ${targetAgent} not found in config` };
+  return { agents: live };
 }
 
 // ─── buildOverriddenChain ─────────────────────────────────────────────────────
@@ -599,6 +677,8 @@ function buildOverriddenChain(baseChain, { tier = 0, vendor, model, effort } = {
       merged.vendor = normVendor;
       if (model)  merged.model  = model;  else delete merged.model;
       if (effort) merged.effort = effort; else delete merged.effort;
+      delete merged.account_id;
+      delete merged.codex_home;
     } else {
       // Same vendor (or no vendor override) — merge fields
       if (model)  merged.model  = model;
@@ -653,7 +733,7 @@ async function delegateTask(args) {
   const cfgTimeouts = CONFIG.timeouts || {};
   const timerOpts = {
     idleMs: Number(cfgTimeouts.idle_ms || IDLE_MS),
-    wallMs: Number(cfgTimeouts.hard_ms || MAX_WALL_MS),
+    wallMs: Number(cfgTimeouts.attempt_ms || cfgTimeouts.hard_ms || MAX_WALL_MS),
   };
 
   const taskId = args.__task_id || newTaskId();
@@ -679,12 +759,48 @@ async function delegateTask(args) {
     const entry = effectiveChain[i];
     const globalTierIdx = Number(args.tier ?? 0) + i;
     log(`chain[${globalTierIdx}] ${agent} vendor=${entry.vendor} model=${entry.model || '(default)'}`);
+    const knownState = STATE.agents?.[accountStateKey(agent, entry)];
+    if (shouldSkipKnownState(knownState?.state)) {
+      const verdict = knownState.state === 'DEAD' ? 'DEAD' : 'QUOTA_EXHAUSTED';
+      const status = verdictToStatus(verdict);
+      const out = {
+        result: { code: -1, stdout: '', stderr: `Skipped known ${knownState.state} tier`, timedOut: false, idleTimedOut: false, ms: 0 },
+        worktree: null,
+        branch: null,
+        verdict: { verdict, reason: `known ${knownState.state} state; tier not launched`, reset_hint: knownState.reset_eta || null },
+        diffInfo: { diff: '', files: [] },
+        rawTail: '',
+        baseCommit: null,
+        escaped: false,
+        escapeDetail: null,
+      };
+      chainAttempts.push({
+        tier_index: globalTierIdx,
+        vendor: entry.vendor,
+        account_id: entry.account_id || null,
+        model: entry.model || null,
+        effort: entry.effort || null,
+        status,
+        verdict,
+        exit_reason: out.verdict.reason,
+        reset_hint: out.verdict.reset_hint,
+        worktree: null,
+        branch: null,
+        escaped: false,
+        escape_detail: null,
+        skipped: true,
+      });
+      last = { taskId, status, verdict, entry, out, agent };
+      log(`skip unavailable chain[${globalTierIdx}], trying next tier`);
+      continue;
+    }
     const providerState = updateTaskState(taskId, current => isKillProtected(current)
       ? current
       : {
         ...current,
         phase: 'RUNNING_PROVIDER',
         active_vendor: entry.vendor,
+        active_account_id: entry.account_id || null,
         active_model: entry.model || null,
         active_effort: entry.effort || null,
         heartbeat_ts: new Date().toISOString(),
@@ -699,6 +815,7 @@ async function delegateTask(args) {
     chainAttempts.push({
       tier_index: globalTierIdx,
       vendor: entry.vendor,
+      account_id: entry.account_id || null,
       model: entry.model || null,
       effort: entry.effort || null,
       status,
@@ -713,7 +830,7 @@ async function delegateTask(args) {
 
     const willFailover = status !== 'SUCCESS' && shouldFailover(verdict) && i < effectiveChain.length - 1;
     updateState(state => {
-      updateAgentState(agent, verdict, out.verdict.reset_hint, state);
+      updateAgentState(agent, entry, verdict, out.verdict.reset_hint, state);
       const current = state.tasks[taskId] || {};
       const terminal = isKillProtected(current);
       if (terminal) return;
@@ -765,10 +882,11 @@ async function delegateTask(args) {
     task_id: taskId,
     agent,
     vendor_used: entry.vendor,
+    account_id_used: entry.account_id || null,
     model_used: entry.model || null,
     effort_used: entry.effort || null,
     override_applied: overrideApplied,
-    effective_chain: effectiveChain.map((e, i) => ({ tier_index: Number(args.tier ?? 0) + i, ...e })),
+    effective_chain: publicChain(effectiveChain).map((e, i) => ({ tier_index: Number(args.tier ?? 0) + i, ...e })),
     review_only_warning: def.review_only
       ? `WARNING: agent '${agent}' is marked review_only. Source-modification tasks should not be delegated here.`
       : undefined,
@@ -959,6 +1077,11 @@ async function startSteerableTask(task) {
   const tierIdx = Number(task.tier ?? 0);
   const startEntry = (def.chain || [])[tierIdx] || {};
 
+  if (typeof adapter.startDaemon !== 'function') {
+    throw new Error('Adapter missing startDaemon export');
+  }
+  await adapter.startDaemon({ codexHome: startEntry.codex_home || null });
+
   const threadRes = await adapter.startThread({
     cwd: task.cwd,
     model: task.model || startEntry.model,
@@ -978,6 +1101,7 @@ async function startSteerableTask(task) {
     phase: 'QUEUED',
     heartbeat_ts: createdTs,
     active_vendor: startEntry.vendor || 'codex',
+    active_account_id: startEntry.account_id || null,
     active_model: task.model || startEntry.model || null,
     active_effort: task.effort || startEntry.effort || null,
     cwd: task.cwd,
@@ -1554,7 +1678,8 @@ export function selectReviewRoute({
   }
 
   const availableCandidates = candidates.filter(c => {
-    const agentState = state?.agents?.[c.agent]?.state || 'AVAILABLE';
+    const key = accountStateKey(c.agent, c.rawEntry);
+    const agentState = state?.agents?.[key]?.state || state?.agents?.[c.agent]?.state || 'AVAILABLE';
     return agentState === 'AVAILABLE';
   });
 
@@ -2026,7 +2151,14 @@ async function fastReviewTask(args) {
       };
       out = await dispatchAgy(tierObj, task, reviewClone, sessionId, computeDiff, { ...timerOpts, inPlace: true, reviewMode: true });
     } else if (entry.vendor === 'codex') {
-      const tierObj = { id: `${agentId}-review`, vendor: entry.vendor, model: entry.model || null, effort: entry.effort || null };
+      const tierObj = {
+        id: `${agentId}-review`,
+        vendor: entry.vendor,
+        model: entry.model || null,
+        effort: entry.effort || null,
+        account_id: entry.account_id || null,
+        codex_home: entry.codex_home || null,
+      };
       out = await dispatchCodex(tierObj, task, reviewClone, sessionId, computeDiff, {
         ...timerOpts, inPlace: true, reviewMode: true, baseSha, candidateSha,
         reviewContract: 'Return structured findings in JSON block {"findings":[{"severity":"CRITICAL|HIGH|MEDIUM|LOW","category":"...","file":"...","line":1,"title":"...","failure_scenario":"...","evidence":"..."}]} or REVIEW_FINDINGS_JSON marker. End output with a single standalone PASS, WARNING, or FAIL verdict line.',
@@ -2137,7 +2269,7 @@ async function fastReviewTask(args) {
     status = 'FAIL';
   }
   updateState(state => {
-    updateAgentState(agentId, executionStatus === 'OK' ? 'OK' : out.verdict.verdict, out.verdict.reset_hint, state);
+    updateAgentState(agentId, entry, executionStatus === 'OK' ? 'OK' : out.verdict.verdict, out.verdict.reset_hint, state);
     state.tasks[taskId] = {
       ...(state.tasks[taskId] || {}),
       status, worktree: target, branch: out.branch,

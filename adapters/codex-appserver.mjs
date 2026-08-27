@@ -40,7 +40,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 import { existsSync, mkdtempSync, readFileSync, readdirSync, statSync } from 'node:fs';
-import { join, delimiter } from 'node:path';
+import { join, delimiter, isAbsolute } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
 import { spawn } from 'node:child_process';
 
@@ -99,6 +99,7 @@ function resolveCodexBin(codexDir) {
 // startDaemon() で起動し、返り値の stop() で終了する。
 
 let _client = null;   // { proc, request, notify, waitFor, stop }
+let _clientCodexHome = null;
 const _approvals = [];
 const _turns = new Map();
 
@@ -108,11 +109,16 @@ const _turns = new Map();
  * @param {string} codexDir  PATH に追加するディレクトリ
  * @returns {{ send, waitFor, stop, proc }}
  */
-function createClient(codexBin, codexDir) {
-  const env = {
-    ...process.env,
-    PATH: [codexDir, process.env.PATH || ''].filter(Boolean).join(delimiter),
+export function buildCodexAppServerEnv(codexDir, codexHome, baseEnv = process.env) {
+  return {
+    ...baseEnv,
+    PATH: [codexDir, baseEnv.PATH || ''].filter(Boolean).join(delimiter),
+    ...(codexHome ? { CODEX_HOME: codexHome } : {}),
   };
+}
+
+function createClient(codexBin, codexDir, codexHome) {
+  const env = buildCodexAppServerEnv(codexDir, codexHome);
 
   const proc = spawn(codexBin, ['app-server', '--listen', 'stdio://'], {
     stdio: ['pipe', 'pipe', 'pipe'],
@@ -365,7 +371,16 @@ function handleNotification(msg) {
  * @returns {Promise<() => void>}  stop 関数を返す
  */
 export async function startDaemon(opts = {}) {
-  if (_client) return _client.stop.bind(_client);
+  const codexHome = opts.codexHome || null;
+  if (codexHome && !isAbsolute(codexHome)) {
+    throw new Error('[codex-appserver] codexHome must be an absolute path');
+  }
+  if (_client) {
+    if (_clientCodexHome !== codexHome) {
+      throw new Error('[codex-appserver] running daemon uses a different CODEX_HOME');
+    }
+    return _client.stop.bind(_client);
+  }
 
   _approvals.length = 0;
   _turns.clear();
@@ -378,7 +393,7 @@ export async function startDaemon(opts = {}) {
     throw new Error(`[codex-appserver] codex binary not found: ${codexBin}`);
   }
 
-  const client = createClient(codexBin, codexDir);
+  const client = createClient(codexBin, codexDir, codexHome);
   client.onServerRequest(handleServerRequest);
   client.onNotification(handleNotification);
 
@@ -413,8 +428,10 @@ export async function startDaemon(opts = {}) {
   }
 
   _client = client;
+  _clientCodexHome = codexHome;
   return () => {
     _client = null;
+    _clientCodexHome = null;
     client.stop();
   };
 }

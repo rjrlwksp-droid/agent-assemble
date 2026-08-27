@@ -3,7 +3,7 @@
 // Verified: `echo "<task>" | codex.exe exec --skip-git-repo-check -s read-only --color never -m <model> -` works headlessly.
 
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
-import { delimiter, join } from 'node:path';
+import { delimiter, isAbsolute, join } from 'node:path';
 import { homedir } from 'node:os';
 
 import {
@@ -156,11 +156,28 @@ export function classifyCodexDirect(res, diffInfo) {
   return { verdict: 'FAILED', reason: `codex exit ${res.code}`, reset_hint: null };
 }
 
+export function buildCodexEnv(codexDir, codexHome, baseEnv = process.env) {
+  return {
+    ...baseEnv,
+    PATH: [codexDir, baseEnv.PATH || ''].filter(Boolean).join(delimiter),
+    ...(codexHome ? { CODEX_HOME: codexHome } : {}),
+  };
+}
+
 // ─── dispatchCodex ───────────────────────────────────────────────────────────
 // Dispatches via `codex exec` with stdin prompt (headless, verified on Windows).
 // tier = { id, vendor, model, effort }
 // computeDiff = async fn(worktree) => { diff, files }
 export async function dispatchCodex(tier, task, cwd, sessionId, computeDiff, options = {}) {
+  if (tier.codex_home && !isAbsolute(tier.codex_home)) {
+    return {
+      result: { code: -1, stdout: '', stderr: '[config error] codex_home must be an absolute path', timedOut: false, idleTimedOut: false, ms: 0 },
+      worktree: null, branch: null,
+      verdict: { verdict: 'DEAD', reason: 'codex_home must be an absolute path', reset_hint: null },
+      diffInfo: { diff: '', files: [] },
+      rawTail: '',
+    };
+  }
   const codexDir = resolveCodexDir();
   const codexBin = resolveCodexBin(codexDir);
   // Run a Node shebang shim explicitly; this also makes the fake CLI portable
@@ -212,10 +229,7 @@ export async function dispatchCodex(tier, task, cwd, sessionId, computeDiff, opt
   const targetDir = options.reviewMode ? cwd : worktree;
 
   // PATH: prepend codexDir so the binary is always found by child processes.
-  const env = {
-    ...process.env,
-    PATH: [codexDir, process.env.PATH || ''].filter(Boolean).join(delimiter),
-  };
+  const env = buildCodexEnv(codexDir, tier.codex_home || null);
 
   let args;
   let reviewAdapter = null;

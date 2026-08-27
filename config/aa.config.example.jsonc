@@ -24,6 +24,12 @@
   },
 
   "agents": {
+    // Optional Codex multi-account profiles. Each account owns a distinct,
+    // absolute CODEX_HOME; AA never reads or returns auth.json.
+    // "coder-cx-1": { "role": "worker", "chain": [{ "vendor": "codex", "account_id": "codex-1", "codex_home": "C:\\Users\\you\\.codex-1", "model": "gpt-5.6-terra", "effort": "high" }] },
+    // "coder-cx-2": { "role": "worker", "chain": [{ "vendor": "codex", "account_id": "codex-2", "codex_home": "C:\\Users\\you\\.codex-2", "model": "gpt-5.6-terra", "effort": "high" }] },
+    // "coder-cx-3": { "role": "worker", "chain": [{ "vendor": "codex", "account_id": "codex-3", "codex_home": "C:\\Users\\you\\.codex-3", "model": "gpt-5.6-terra", "effort": "high" }] },
+
     // ── Orchestrator ──────────────────────────────────────────────────────────────────
     // Claude PM. Orchestrator-only — drives via MCP, not aa_delegate.
     "pm": {
