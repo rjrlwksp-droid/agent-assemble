@@ -1606,7 +1606,7 @@ export function selectReviewRoute({
     const tierEffort = tierEntry.effort || null;
 
     const autoRiskEffort = risk === 'HIGH' ? 'high' : risk === 'MEDIUM' ? 'medium' : 'low';
-    const effectiveEffort = effort || tierEffort || autoRiskEffort;
+    const effectiveEffort = candidateVendor === 'codex' ? (effort || tierEffort || autoRiskEffort) : null;
 
     const fallbackSameFamily = authorIdentity ? (tierId.family === authorIdentity.family) : false;
     const unknownAuthor = authorIdentity === null;
@@ -1728,7 +1728,7 @@ export function selectReviewRoute({
   }
 
   const autoRiskEffort = risk === 'HIGH' ? 'high' : risk === 'MEDIUM' ? 'medium' : 'low';
-  const effectiveEffort = effort || selected.effort || autoRiskEffort;
+  const effectiveEffort = selected.vendor === 'codex' ? (effort || selected.effort || autoRiskEffort) : null;
 
   const routeInfo = {
     author_backend: authorIdentity?.backend || null,

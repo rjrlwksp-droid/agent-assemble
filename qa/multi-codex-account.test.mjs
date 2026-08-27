@@ -81,11 +81,20 @@ test('legacy single-account state remains one live quota entry', async () => {
 });
 
 test('known unavailable tiers and transient capacity failures are failover eligible', async () => {
-  const { shouldFailover, shouldSkipKnownState } = await import(`${implementationUrl.href}?policy=${Date.now()}`);
+  const { shouldFailover, shouldSkipKnownState, selectReviewRoute } = await import(`${implementationUrl.href}?policy=${Date.now()}`);
   assert.equal(shouldSkipKnownState('COOLDOWN'), true);
   assert.equal(shouldSkipKnownState('DEAD'), true);
   assert.equal(shouldSkipKnownState('AVAILABLE'), false);
   assert.equal(shouldFailover('TRANSIENT'), true);
+  const route = selectReviewRoute({
+    config: { entry: 'pm', agents: { pm: { role: 'orchestrator', chain: [{ vendor: 'claude' }] }, gem: { role: 'worker', chain: [{ vendor: 'antigravity', model: 'Gemini 3.6 Flash (High)' }] } } },
+    state: { agents: {} },
+    authorIdentity: { backend: 'codex', family: 'codex', model: null },
+    agent: 'gem',
+    risk: 'HIGH',
+  });
+  assert.equal(route.ok, true);
+  assert.equal(route.effort, null);
 });
 
 test('Codex adapters inject the selected account home without changing the base environment', async () => {
