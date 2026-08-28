@@ -253,6 +253,7 @@ export async function dispatchCodex(tier, task, cwd, sessionId, computeDiff, opt
   // Build stdin prompt.
   const prompt = [
     task,
+    ...(options.reviewMode && options.reviewContract ? ['', options.reviewContract] : []),
     '',
     `Work only inside this workspace: ${worktree}`,
     ...(options.reviewMode ? [] : [`When finished, include RESULT_OK::${sessionId} in your final response.`]),
@@ -287,8 +288,17 @@ export async function dispatchCodex(tier, task, cwd, sessionId, computeDiff, opt
       cwd: targetDir, env, wallMs: 30_000, idleMs: 30_000,
     });
     const helpText = stripAnsi(`${capability.stdout}\n${capability.stderr}`);
-    requestedCapabilities = { base: Boolean(options.baseSha), model: Boolean(tier.model), effort: Boolean(tier.effort) };
-    if (capability.code === 0 && supportsCodexReviewBase(helpText) && options.baseSha) {
+    requestedCapabilities = {
+      base: Boolean(options.baseSha),
+      model: Boolean(tier.model),
+      effort: Boolean(tier.effort),
+      prompt: Boolean(options.reviewContract),
+    };
+    // `review --help` can advertise both --base and [PROMPT], but Codex rejects
+    // that combination. Keep native review range-only; structured contracts use
+    // the existing prompt adapter instead of silently dropping the contract.
+    const nativeBaseAvailable = capability.code === 0 && supportsCodexReviewBase(helpText) && options.baseSha;
+    if (nativeBaseAvailable && !options.reviewContract) {
       reviewAdapter = 'native';
       // `codex review` is inherently read-only and REJECTS -s/--color on the real
       // CLI (only --base/--commit/-c/-m/--title are valid); the fake CLI masked this.
@@ -300,20 +310,21 @@ export async function dispatchCodex(tier, task, cwd, sessionId, computeDiff, opt
       if (tier.effort && (supportsCodexReviewFlag(helpText, '-c') || supportsCodexReviewFlag(helpText, '--config'))) {
         args.push(supportsCodexReviewFlag(helpText, '-c') ? '-c' : '--config', `model_reasoning_effort="${tier.effort}"`);
       }
-      // Native review sometimes supports a positional prompt; it is optional.
-      // Never pass the diff here: native review already reads the fixed range.
-      if (options.reviewContract && supportsCodexReviewPrompt(helpText)) args.push(options.reviewContract);
       effectiveCapabilities = {
         base: true,
         model: args.includes('-m') || args.includes('--model'),
         effort: args.includes('-c') || args.includes('--config'),
-        prompt: Boolean(options.reviewContract && supportsCodexReviewPrompt(helpText)),
+        prompt: false,
       };
     } else {
       reviewAdapter = 'prompt';
       downgradeReason = capability.code !== 0
         ? 'codex review --help failed'
-        : (!options.baseSha ? 'base_sha is unavailable' : 'codex review --base is unavailable');
+        : (!options.baseSha
+          ? 'base_sha is unavailable'
+          : (nativeBaseAvailable
+            ? 'custom review contract requires prompt adapter'
+            : 'codex review --base is unavailable'));
       args = ['exec', '-C', targetDir, '-s', sandbox, '--color', 'never', '--skip-git-repo-check'];
       if (tier.model) args.push('-m', tier.model);
       if (tier.effort) args.push('-c', `model_reasoning_effort="${tier.effort}"`);

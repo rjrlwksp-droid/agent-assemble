@@ -62,7 +62,7 @@ try {
   process.env.FAKE_TIMING_LOG = fakeTimingLog;
   const { handleToolCall } = await import('../aa-impl.mjs');
   const { recover } = await import('../bridge/tools/aa-recover.mjs');
-  const { supportsCodexReviewBase } = await import('../adapters/codex.mjs');
+  const { dispatchCodex, supportsCodexReviewBase } = await import('../adapters/codex.mjs');
   const review = () => handleToolCall('aa_review', {
     agent: 'qa_codex', cwd: repo, base_sha: base, candidate_sha: candidate, ts: '2026-08-24T00:00:00.000Z',
   });
@@ -75,7 +75,13 @@ try {
     let state = { agents: {}, tasks: {}, quota_events: [] };
     try { state = JSON.parse(readFileSync(process.env.AA_STATE, 'utf8')); } catch { /* initialize controller state */ }
     state.agents ||= {};
-    for (const agent of ['qa', 'qa_codex', 'qa_codex_2', 'qa_codex_3', 'qa_claude', 'qa_bound', 'qa_same']) {
+    const reviewers = ['qa', 'qa_codex', 'qa_codex_2', 'qa_codex_3', 'qa_claude', 'qa_bound', 'qa_same'];
+    // Dispatch persists per-tier availability keys. Reset them so this fixture
+    // controls routing by the agent states it writes below.
+    for (const key of Object.keys(state.agents)) {
+      if (reviewers.some((agent) => key.startsWith(`${agent}::`))) delete state.agents[key];
+    }
+    for (const agent of reviewers) {
       state.agents[agent] = { ...(state.agents[agent] || {}), state: available.includes(agent) ? 'AVAILABLE' : 'COOLDOWN' };
     }
     writeFileSync(process.env.AA_STATE, JSON.stringify(state, null, 2));
@@ -151,15 +157,41 @@ try {
     assert.equal(supportsCodexReviewBase('--baseurl'), false);
   });
   let result = await review();
-  check('native adapter selected', () => {
-    assert.equal(result.review_adapter, 'native');
-    assert.equal(result.downgrade_reason, null);
+  check('custom review contract selects the prompt adapter', () => {
+    assert.equal(result.review_adapter, 'prompt');
+    assert.equal(result.downgrade_reason, 'custom review contract requires prompt adapter');
   });
-  const nativeArgs = JSON.parse(readFileSync(fakeLog, 'utf8').trim().split(/\r?\n/).at(-1));
-  check('native argv has no prompt or stdin marker', () => {
-    assert.deepEqual(nativeArgs.slice(0, 3), ['review', '--base', base]);
-    assert.equal(nativeArgs.includes('-'), false);
+  const promptArgs = JSON.parse(readFileSync(fakeLog, 'utf8').trim().split(/\r?\n/).at(-1));
+  check('custom review argv omits --base and uses stdin', () => {
+    assert.equal(promptArgs[0], 'exec');
+    assert.equal(promptArgs.includes('--base'), false);
+    assert.equal(promptArgs.includes('-'), true);
   });
+
+  process.env.FAKE_ADVERTISE_PROMPT = '1';
+  const nativeWithoutContract = await dispatchCodex(
+    { id: 'native-without-contract', vendor: 'codex', model: 'fake-model' },
+    'Review this range.', repo, 'native-without-contract', async () => ({ diff: '', files: [] }),
+    { inPlace: true, reviewMode: true, baseSha: base, candidateSha: candidate },
+  );
+  check('native base ignores independently advertised positional prompt', () => {
+    assert.equal(nativeWithoutContract.review_adapter, 'native');
+    assert.equal(nativeWithoutContract.effective_capabilities.prompt, false);
+    const argv = JSON.parse(readFileSync(fakeLog, 'utf8').trim().split(/\r?\n/).at(-1));
+    assert.deepEqual(argv.slice(0, 3), ['review', '--base', base]);
+    assert.equal(argv.some((arg) => arg.includes('Return structured findings')), false);
+  });
+
+  result = await review();
+  check('custom contract explicitly downgrades when base and prompt are both advertised', () => {
+    assert.equal(result.review_adapter, 'prompt');
+    assert.equal(result.downgrade_reason, 'custom review contract requires prompt adapter');
+    assert.equal(result.effective_capabilities.prompt, true);
+    const argv = JSON.parse(readFileSync(fakeLog, 'utf8').trim().split(/\r?\n/).at(-1));
+    assert.equal(argv[0], 'exec');
+    assert.equal(argv.includes('--base'), false);
+  });
+  delete process.env.FAKE_ADVERTISE_PROMPT;
 
   process.env.FAKE_NO_BASE = '1';
   result = await review();
