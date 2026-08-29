@@ -2063,6 +2063,12 @@ async function writeReviewReceipt(cwd, receipt) {
 async function fastReviewTask(args) {
   if (CONFIG_ERROR) return { error: CONFIG_ERROR };
 
+  const isRecursion = Boolean(args._is_recursion);
+  const internalTaskId = isRecursion && typeof args._review_task_id === 'string' ? args._review_task_id : null;
+  const internalStarted = isRecursion && typeof args._review_started === 'number' ? args._review_started : Date.now();
+  const internalChainAttempts = isRecursion && Array.isArray(args._chain_attempts) ? args._chain_attempts : [];
+  const initialOverrideApplied = isRecursion ? (args._initial_override_applied || null) : undefined;
+
   const minSeverity = String(args.min_severity || 'LOW').toUpperCase();
   if (!Object.hasOwn(SEVERITY_RANK, minSeverity)) {
     return {
@@ -2177,12 +2183,14 @@ async function fastReviewTask(args) {
 
   const overrideResult = buildOverriddenChain(baseChain, {
     tier:   route.tier,
-    vendor: args.vendor  || null,
-    model:  args.model   || null,
-    effort: args.effort  || route.effort || null,
+    vendor: !isRecursion ? (args.vendor  || null) : null,
+    model:  !isRecursion ? (args.model   || null) : null,
+    effort: !isRecursion ? (args.effort  || route.effort || null) : null,
   });
   if (overrideResult.error) return { error: overrideResult.error };
-  const { effectiveChain, overrideApplied } = overrideResult;
+  const { effectiveChain } = overrideResult;
+  const effectiveOverrideApplied = !isRecursion ? overrideResult.overrideApplied : initialOverrideApplied;
+
   const entry = overrideResult.effectiveChain[0];
   if (!entry) return { error: `Agent '${agentId}' has no chain entries.` };
   const dispatchedIdentity = reviewIdentity(entry);
@@ -2205,7 +2213,7 @@ async function fastReviewTask(args) {
     },
   };
 
-  const taskId = args._review_task_id || newTaskId();
+  const taskId = internalTaskId || newTaskId();
   const receiptTaskId = args.task_id || taskId;
   const sessionId = taskId.replace(/[^a-zA-Z0-9_-]/g, '');
 
@@ -2215,7 +2223,7 @@ async function fastReviewTask(args) {
     created_ts: new Date().toISOString(), attempts: 0,
   });
 
-  const started = args._review_started || Date.now();
+  const started = internalStarted;
   let out;
   let readOnlyViolation = null;
   let reviewRoot = null;
@@ -2328,7 +2336,7 @@ async function fastReviewTask(args) {
             ? 'REVIEW_CONTRACT_MISSING'
             : 'REVIEW_VERDICT';
   const chainAttempts = [
-    ...(Array.isArray(args._chain_attempts) ? args._chain_attempts : []),
+    ...internalChainAttempts,
     {
       tier: route.tier,
       vendor: entry.vendor,
@@ -2346,6 +2354,9 @@ async function fastReviewTask(args) {
     && effectiveChain.length > 1;
   if (shouldTryNextTier) {
     updateState(state => {
+      const providerStateVerdict = executionStatus === 'OK' ? 'OK' : (out?.verdict?.verdict || 'FAILED');
+      const providerResetHint = executionStatus === 'OK' ? null : (out?.verdict?.reset_hint || null);
+      updateAgentState(agentId, entry, providerStateVerdict, providerResetHint, state);
       state.tasks[taskId] = {
         ...(state.tasks[taskId] || {}), status: 'RUNNING', attempts: chainAttempts.length,
         chain_attempts: chainAttempts, updated_ts: new Date().toISOString(),
@@ -2354,9 +2365,11 @@ async function fastReviewTask(args) {
     return fastReviewTask({
       ...args,
       tier: route.tier + 1,
+      _is_recursion: true,
       _review_task_id: taskId,
       _review_started: started,
       _chain_attempts: chainAttempts,
+      _initial_override_applied: effectiveOverrideApplied,
     });
   }
   let detHash = null;
@@ -2412,7 +2425,9 @@ async function fastReviewTask(args) {
     status = 'FAIL';
   }
   updateState(state => {
-    updateAgentState(agentId, entry, executionStatus === 'OK' ? 'OK' : out.verdict.verdict, out.verdict.reset_hint, state);
+    const providerStateVerdict = executionStatus === 'OK' ? 'OK' : (out?.verdict?.verdict || 'FAILED');
+    const providerResetHint = executionStatus === 'OK' ? null : (out?.verdict?.reset_hint || null);
+    updateAgentState(agentId, entry, providerStateVerdict, providerResetHint, state);
     state.tasks[taskId] = {
       ...(state.tasks[taskId] || {}),
       status, worktree: target, branch: out.branch,
@@ -2430,7 +2445,7 @@ async function fastReviewTask(args) {
     vendor_used: entry.vendor,
     model_used: entry.model || null,
     effort_used: entry.effort || route.effort || null,
-    override_applied: overrideApplied,
+    override_applied: effectiveOverrideApplied,
     review_target: target,
     base_sha: baseSha,
     candidate_sha: candidateSha,

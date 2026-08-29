@@ -272,12 +272,23 @@ try {
 
   writeFileSync(fakeLog, '');
   process.env.FAKE_FAIL_ALL_MODEL = 'fake-chain-tier0';
-  result = await chainReview();
+  result = await handleToolCall('aa_review', {
+    agent: 'qa_chain', cwd: repo, base_sha: base, candidate_sha: candidate,
+    vendor: 'codex', model: 'fake-chain-tier0', ts: '2026-08-24T00:00:00.050Z',
+  });
   check('tier0 CLI failure falls through to tier1 with two provider attempts', () => {
     assert.equal(result.status, 'SUCCESS');
     assert.equal(result.review_tier, 1);
     assert.equal(result.chain_attempts.length, 2);
     assert.equal(result.chain_attempts[0].execution_status, 'FAILED');
+    assert.deepEqual(result.override_applied, { tier: 0, vendor: 'codex', model: 'fake-chain-tier0', effort: 'medium' });
+    const calls = loggedReviewArgs();
+    const tier1Call = calls.find(argv => argv.includes('fake-chain-tier1'));
+    assert.ok(tier1Call, 'tier1 should be dispatched with configured model');
+    assert.equal(tier1Call.includes('fake-chain-tier0'), false, 'override model should not be repeated on tier1');
+    const state = JSON.parse(readFileSync(process.env.AA_STATE, 'utf8'));
+    const tier0State = state.agents['qa_chain::codex::fake-chain-tier0'];
+    assert.ok(tier0State && tier0State.consecutive_fails >= 1, 'tier0 execution failure state key updated');
   });
   delete process.env.FAKE_FAIL_ALL_MODEL;
 
@@ -323,6 +334,9 @@ try {
     assert.equal(result.review_tier, 1);
     assert.equal(result.review_verdict, 'PASS');
     assert.equal(result.chain_attempts.length, 2);
+    const state = JSON.parse(readFileSync(process.env.AA_STATE, 'utf8'));
+    const tier0State = state.agents['qa_chain::codex::fake-chain-tier0'];
+    assert.ok(tier0State && tier0State.state === 'AVAILABLE', 'missing JSON tier0 maintains provider state AVAILABLE');
   });
   delete process.env.FAKE_NO_BASE;
   delete process.env.FAKE_PLAIN_PASS_MODEL;
