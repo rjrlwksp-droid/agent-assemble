@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -205,6 +205,53 @@ try {
   check('prompt EPIPE is structured failure', () => assert.equal(result.execution_status, 'FAILED'));
   delete process.env.FAKE_QUICK_EXIT;
   delete process.env.FAKE_NO_BASE;
+
+  process.env.FAKE_FAIL_NATIVE_BASE = '1';
+  const retryResult = await dispatchCodex(
+    { id: 'native-retry-fallback', vendor: 'codex', model: 'fake-model' },
+    'Review this range.', repo, 'native-retry-fallback', async () => ({ diff: '', files: [] }),
+    { inPlace: true, reviewMode: true, baseSha: base, candidateSha: candidate },
+  );
+  check('help advertises base->native command exit2->prompt retry success', () => {
+    assert.equal(retryResult.review_adapter, 'prompt');
+    assert.match(retryResult.downgrade_reason, /exited with code 2|failed/);
+    assert.equal(retryResult.effective_capabilities.prompt, true);
+    assert.equal(retryResult.result.code, 0);
+    assert.ok(Array.isArray(retryResult.attempt_evidence));
+    assert.equal(retryResult.attempt_evidence.length, 2);
+    assert.equal(retryResult.attempt_evidence[0].adapter, 'native');
+    assert.equal(retryResult.attempt_evidence[0].exit_code, 2);
+    assert.equal(retryResult.attempt_evidence[1].adapter, 'prompt');
+    assert.equal(retryResult.attempt_evidence[1].exit_code, 0);
+    const logLines = readFileSync(fakeLog, 'utf8').trim().split(/\r?\n/);
+    const lastTwo = logLines.slice(-2).map(l => JSON.parse(l));
+    assert.equal(lastTwo[0][0], 'review');
+    assert.ok(lastTwo[0].includes('--base'));
+    assert.equal(lastTwo[1][0], 'exec');
+    assert.ok(lastTwo[1].includes('-'));
+    const combinedArgv = logLines.filter(line => {
+      const arr = JSON.parse(line);
+      return arr[0] === 'review' && arr.includes('--base') && arr.some(a => String(a).includes('Return structured findings'));
+    });
+    assert.equal(combinedArgv.length, 0);
+  });
+  delete process.env.FAKE_FAIL_NATIVE_BASE;
+
+  process.env.FAKE_PLAIN_PASS = '1';
+  const plainPassResult = await handleToolCall('aa_review', {
+    agent: 'qa_codex', cwd: repo, base_sha: base, candidate_sha: candidate, ts: '2026-08-24T00:00:00.100Z',
+  });
+  check('prompt contract+plain PASS/no JSON->INDETERMINATE이며 PASS receipt 없음', () => {
+    assert.equal(plainPassResult.execution_status, 'OK');
+    assert.equal(plainPassResult.review_verdict, 'INDETERMINATE');
+    assert.equal(plainPassResult.status, 'FAIL');
+    const receiptPath = join(repo, '.git', 'aa-reviews', `${plainPassResult.diff_sha256}.json`);
+    if (existsSync(receiptPath)) {
+      const receipt = JSON.parse(readFileSync(receiptPath, 'utf8'));
+      assert.notEqual(receipt.review_verdict, 'PASS');
+    }
+  });
+  delete process.env.FAKE_PLAIN_PASS;
 
   setTask('bound-review', {
     status: 'SUCCESS', cwd: repo, worktree: repo, base_sha: base, candidate_sha: candidate,

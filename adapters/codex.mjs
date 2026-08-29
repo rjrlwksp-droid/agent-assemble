@@ -337,12 +337,22 @@ export async function dispatchCodex(tier, task, cwd, sessionId, computeDiff, opt
     args.push('-');
   }
 
+  async function applyTeamCodex(currentArgs, currentEnv) {
+    if (tier.account_pool === 'teamcodex') {
+      const helper = await import('./teamcodex-helper.mjs');
+      const proxyResult = await helper.getTeamCodexProxyArgs(tier.teamcodex, currentArgs);
+      return { args: proxyResult.args, env: { ...currentEnv, ...(proxyResult.env || {}) } };
+    }
+    return { args: currentArgs, env: currentEnv };
+  }
+
+  let activeArgs = args;
+  let activeEnv = env;
   if (tier.account_pool === 'teamcodex') {
     try {
-      const helper = await import('./teamcodex-helper.mjs');
-      const proxyResult = await helper.getTeamCodexProxyArgs(tier.teamcodex, args);
-      args = proxyResult.args;
-      env = { ...env, ...(proxyResult.env || {}) };
+      const tc = await applyTeamCodex(args, activeEnv);
+      activeArgs = tc.args;
+      activeEnv = tc.env;
     } catch (e) {
       return {
         result: { code: -1, stdout: '', stderr: `[teamcodex error] ${e.message}`, timedOut: false, idleTimedOut: false, ms: 0 },
@@ -356,14 +366,63 @@ export async function dispatchCodex(tier, task, cwd, sessionId, computeDiff, opt
 
   log(`dispatch ${tier.id} (${tier.vendor}) via codex ${options.reviewMode ? `review (${reviewAdapter})` : 'exec'} -C ${targetDir} -s ${sandbox}${tier.model ? ` -m ${tier.model}` : ''}${tier.effort ? ` -c model_reasoning_effort="${tier.effort}"` : ''}`);
 
-  const res = await runProc(codexInvocation.bin, [...codexInvocation.prefix, ...args], {
+  let res = await runProc(codexInvocation.bin, [...codexInvocation.prefix, ...activeArgs], {
     cwd: targetDir,
-    env,
+    env: activeEnv,
     wallMs: options.wallMs || 1_800_000,
     idleMs: options.idleMs || 240_000,
     stdin: reviewAdapter === 'native' ? undefined : prompt,
     stdinDelayMs: reviewAdapter === 'prompt' ? 100 : 0,
   });
+
+  let attemptEvidence = null;
+  if (options.reviewMode && reviewAdapter === 'native' && res.code !== 0) {
+    const nativeExitCode = res.code;
+    const nativeErr = stripAnsi(`${res.stdout}\n${res.stderr}`).trim();
+    downgradeReason = `native review command exited with code ${nativeExitCode}${nativeErr ? `: ${nativeErr.slice(0, 100)}` : ''}`;
+    attemptEvidence = [{
+      adapter: 'native',
+      args: activeArgs,
+      exit_code: nativeExitCode,
+      timed_out: Boolean(res.timedOut || res.idleTimedOut),
+      stderr_tail: nativeErr.split('\n').slice(-4).join('\n'),
+    }];
+
+    log(`native review failed (exit ${nativeExitCode}), retrying via codex exec prompt adapter`);
+
+    reviewAdapter = 'prompt';
+    effectiveCapabilities = { base: false, model: Boolean(tier.model), effort: Boolean(tier.effort), prompt: true };
+
+    let promptArgs = ['exec', '-C', targetDir, '-s', sandbox, '--color', 'never', '--skip-git-repo-check'];
+    if (tier.model) promptArgs.push('-m', tier.model);
+    if (tier.effort) promptArgs.push('-c', `model_reasoning_effort="${tier.effort}"`);
+    promptArgs.push('-');
+
+    let promptEnv = env;
+    if (tier.account_pool === 'teamcodex') {
+      try {
+        const tc = await applyTeamCodex(promptArgs, promptEnv);
+        promptArgs = tc.args;
+        promptEnv = tc.env;
+      } catch { /* proceed with promptArgs */ }
+    }
+
+    res = await runProc(codexInvocation.bin, [...codexInvocation.prefix, ...promptArgs], {
+      cwd: targetDir,
+      env: promptEnv,
+      wallMs: options.wallMs || 1_800_000,
+      idleMs: options.idleMs || 240_000,
+      stdin: prompt,
+      stdinDelayMs: 100,
+    });
+
+    attemptEvidence.push({
+      adapter: 'prompt',
+      args: promptArgs,
+      exit_code: res.code,
+      timed_out: Boolean(res.timedOut || res.idleTimedOut),
+    });
+  }
 
   let diffInfo = { diff: '', files: [] };
   if (!options.reviewMode) {
@@ -381,6 +440,7 @@ export async function dispatchCodex(tier, task, cwd, sessionId, computeDiff, opt
     diffInfo,
     review_adapter: reviewAdapter,
     downgrade_reason: downgradeReason,
+    attempt_evidence: attemptEvidence,
     rawTail: clean.split('\n').slice(-8).join('\n'),
     requested_capabilities: requestedCapabilities,
     effective_capabilities: effectiveCapabilities,

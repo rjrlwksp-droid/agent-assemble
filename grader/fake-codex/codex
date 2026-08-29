@@ -25,11 +25,15 @@ if (args[0] === 'exec' && process.env.FAKE_QUICK_EXIT === '1') {
   process.stdin.on('end', () => {
     const emit = () => {
       if (input.includes('Return structured findings')) {
-        if (process.env.FAKE_STRUCTURED === '1') {
+        if (process.env.FAKE_PLAIN_PASS === '1') {
+          process.stdout.write('fake review\nPASS: fake\n');
+        } else if (process.env.FAKE_STRUCTURED === '1' || process.env.FAKE_VERDICT === 'FAIL') {
           process.stdout.write('```json\n{"findings":[{"id":"fake-1","severity":"HIGH","category":"correctness","file":"sample.txt","line":1,"title":"Fake failure","failure_scenario":"fake input","evidence":"fake evidence","status":"confirmed"}]}\n```\nFAIL\n');
         } else if (process.env.FAKE_STRUCTURED_PASS === '1') {
           process.stdout.write('```json\n{"findings":[]}\n```\nPASS\n');
-        } else process.stdout.write(`fake review\n${process.env.FAKE_VERDICT || 'PASS'}: fake\n`);
+        } else {
+          process.stdout.write('```json\n{"findings":[]}\n```\nPASS\n');
+        }
       } else process.stdout.write('RESULT_OK\n');
       process.exit(0);
     };
@@ -41,12 +45,20 @@ if (args[0] === 'exec' && process.env.FAKE_QUICK_EXIT === '1') {
     process.stderr.write("error: the argument '--base <BRANCH>' cannot be used with '[PROMPT]'\n");
     process.exit(2);
   }
+  if (process.env.FAKE_FAIL_NATIVE_BASE === '1') {
+    process.stderr.write("error: native review startup failed\n");
+    process.exit(2);
+  }
   const emit = () => {
-    if (process.env.FAKE_STRUCTURED === '1') {
+    if (process.env.FAKE_PLAIN_PASS === '1') {
+      process.stdout.write('fake review\nPASS: fake\n');
+    } else if (process.env.FAKE_STRUCTURED === '1') {
       process.stdout.write('```json\n{"findings":[{"id":"fake-1","severity":"HIGH","category":"correctness","file":"sample.txt","line":1,"title":"Fake failure","failure_scenario":"fake input","evidence":"fake evidence","status":"confirmed"}]}\n```\nFAIL\n');
     } else if (process.env.FAKE_STRUCTURED_PASS === '1') {
       process.stdout.write('```json\n{"findings":[]}\n```\nPASS\n');
-    } else process.stdout.write(`fake review\n${process.env.FAKE_VERDICT || 'PASS'}: fake\n`);
+    } else {
+      process.stdout.write(`fake review\n${process.env.FAKE_VERDICT || 'PASS'}: fake\n`);
+    }
     process.exit(0);
   };
   const delay = Number(process.env.FAKE_REVIEW_DELAY_MS || 0);

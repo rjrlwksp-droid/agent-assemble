@@ -2294,11 +2294,14 @@ async function fastReviewTask(args) {
     : (readOnlyViolation || reviewExecutionStatus(out));
   const parsedFindings = parseReviewFindings(out.result?.stdout, { requireStatuses: args.phase === 'verify' });
   const parseFailure = parsedFindings.error;
+  const isContractReview = out.review_adapter !== 'native';
   let reviewVerdict;
   if (executionStatus !== 'OK' || parseFailure) {
     reviewVerdict = 'INDETERMINATE';
   } else if (parsedFindings.present) {
     reviewVerdict = computeStructuredVerdict(parsedFindings.findings, minSeverity);
+  } else if (isContractReview) {
+    reviewVerdict = 'INDETERMINATE';
   } else {
     reviewVerdict = parseReviewVerdict(out.result?.stdout, executionStatus);
   }
@@ -2340,7 +2343,7 @@ async function fastReviewTask(args) {
     mode: 'fast',
     policy: { min_severity: args.min_severity || 'LOW', lenses: args.lenses || null },
     required_pass_success: !parseFailure && executionStatus === 'OK',
-    passes: [{ role: args.phase || 'fast', agent: agentId, provider: entry.vendor, backend: reviewerIdentity.backend, family: reviewerIdentity.family, model: entry.model || null, execution_status: executionStatus, adapter: out.review_adapter || null, requested_capabilities: out.requested_capabilities || null, effective_capabilities: out.effective_capabilities || null, raw_sha256: createHash('sha256').update(rawReview).digest('hex') }],
+    passes: [{ role: args.phase || 'fast', agent: agentId, provider: entry.vendor, backend: reviewerIdentity.backend, family: reviewerIdentity.family, model: entry.model || null, execution_status: executionStatus, adapter: out.review_adapter || null, requested_capabilities: out.requested_capabilities || null, effective_capabilities: out.effective_capabilities || null, attempt_evidence: out.attempt_evidence || null, raw_sha256: createHash('sha256').update(rawReview).digest('hex') }],
     raw_finding_count: parsedFindings.findings.length,
     deduped_finding_count: parsedFindings.findings.length,
     confirmed_finding_count: 0,
@@ -2395,6 +2398,7 @@ async function fastReviewTask(args) {
     downgrade_reason: out.downgrade_reason || null,
     requested_capabilities: out.requested_capabilities || null,
     effective_capabilities: out.effective_capabilities || null,
+    attempt_evidence: out.attempt_evidence || null,
     read_only_violation: readOnlyViolation,
     diversity_ok: diversityOk,
     review_risk: risk,
