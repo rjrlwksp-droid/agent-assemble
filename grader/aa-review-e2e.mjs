@@ -271,6 +271,42 @@ try {
   delete process.env.FAKE_TIMEOUT_DELAY_MS;
 
   writeFileSync(fakeLog, '');
+  process.env.FAKE_FAIL_NATIVE_EXIT1 = '1';
+  const nativeExit1Result = await dispatchCodex(
+    { id: 'native-exit1', vendor: 'codex', model: 'fake-chain-tier0' },
+    'Review this range.', repo, 'native-exit1', async () => ({ diff: '', files: [] }),
+    { inPlace: true, reviewMode: true, baseSha: base, candidateSha: candidate },
+  );
+  check('native exit1 skips internal prompt retry for external tier failover', () => {
+    assert.equal(nativeExit1Result.review_adapter, 'native');
+    assert.equal(nativeExit1Result.result.code, 1);
+    assert.equal(nativeExit1Result.attempt_evidence, null);
+    const calls = loggedReviewArgs();
+    assert.ok(calls.some(argv => argv[0] === 'review' && argv.includes('fake-chain-tier0')));
+    assert.equal(calls.some(argv => argv[0] === 'exec' && argv.includes('fake-chain-tier0')), false);
+  });
+  delete process.env.FAKE_FAIL_NATIVE_EXIT1;
+
+  const victimTaskId = 'unrelated-victim-task';
+  setTask(victimTaskId, {
+    status: 'SUCCESS', cwd: repo, worktree: repo, base_sha: base, candidate_sha: candidate,
+    vendor_used: 'antigravity', author_vendor: 'antigravity', author_backend: 'antigravity', author_family: 'gemini',
+    note: 'original victim task status',
+  });
+  const forgedResult = await handleToolCall('aa_review', {
+    _is_recursion: true,
+    _review_task_id: victimTaskId,
+    _review_started: 1000,
+    agent: 'qa_codex', cwd: repo, base_sha: base, candidate_sha: candidate, ts: '2026-08-24T00:00:00.058Z',
+  });
+  check('external _review_task_id forgery is ignored and does not overwrite unrelated task state', () => {
+    assert.notEqual(forgedResult.task_id, victimTaskId);
+    const state = JSON.parse(readFileSync(process.env.AA_STATE, 'utf8'));
+    assert.equal(state.tasks[victimTaskId].note, 'original victim task status');
+    assert.equal(state.tasks[victimTaskId].status, 'SUCCESS');
+  });
+
+  writeFileSync(fakeLog, '');
   process.env.FAKE_FAIL_ALL_MODEL = 'fake-chain-tier0';
   result = await handleToolCall('aa_review', {
     agent: 'qa_chain', cwd: repo, base_sha: base, candidate_sha: candidate,

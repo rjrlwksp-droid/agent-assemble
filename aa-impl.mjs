@@ -2060,14 +2060,14 @@ async function writeReviewReceipt(cwd, receipt) {
   return receiptPath;
 }
 
-async function fastReviewTask(args) {
+async function fastReviewTask(args, internalCtx = null) {
   if (CONFIG_ERROR) return { error: CONFIG_ERROR };
 
-  const isRecursion = Boolean(args._is_recursion);
-  const internalTaskId = isRecursion && typeof args._review_task_id === 'string' ? args._review_task_id : null;
-  const internalStarted = isRecursion && typeof args._review_started === 'number' ? args._review_started : Date.now();
-  const internalChainAttempts = isRecursion && Array.isArray(args._chain_attempts) ? args._chain_attempts : [];
-  const initialOverrideApplied = isRecursion ? (args._initial_override_applied || null) : undefined;
+  const isRecursion = Boolean(internalCtx?.isRecursion);
+  const internalTaskId = isRecursion && typeof internalCtx?.taskId === 'string' ? internalCtx.taskId : null;
+  const internalStarted = isRecursion && typeof internalCtx?.started === 'number' ? internalCtx.started : Date.now();
+  const internalChainAttempts = isRecursion && Array.isArray(internalCtx?.chainAttempts) ? internalCtx.chainAttempts : [];
+  const initialOverrideApplied = isRecursion ? (internalCtx?.initialOverrideApplied || null) : undefined;
 
   const minSeverity = String(args.min_severity || 'LOW').toUpperCase();
   if (!Object.hasOwn(SEVERITY_RANK, minSeverity)) {
@@ -2362,15 +2362,19 @@ async function fastReviewTask(args) {
         chain_attempts: chainAttempts, updated_ts: new Date().toISOString(),
       };
     });
-    return fastReviewTask({
-      ...args,
-      tier: route.tier + 1,
-      _is_recursion: true,
-      _review_task_id: taskId,
-      _review_started: started,
-      _chain_attempts: chainAttempts,
-      _initial_override_applied: effectiveOverrideApplied,
-    });
+    return fastReviewTask(
+      {
+        ...args,
+        tier: route.tier + 1,
+      },
+      {
+        isRecursion: true,
+        taskId,
+        started,
+        chainAttempts,
+        initialOverrideApplied: effectiveOverrideApplied,
+      }
+    );
   }
   let detHash = null;
   try {
@@ -2651,11 +2655,30 @@ async function deepReviewTask(args) {
   };
 }
 
+function sanitizePublicReviewArgs(args) {
+  if (!args || typeof args !== 'object') return {};
+  const clean = { ...args };
+  delete clean._is_recursion;
+  delete clean._review_task_id;
+  delete clean._review_started;
+  delete clean._chain_attempts;
+  delete clean._initial_override_applied;
+  delete clean._internal_pass;
+  delete clean.internal_pass;
+  for (const key of Object.keys(clean)) {
+    if (key.startsWith('_')) {
+      delete clean[key];
+    }
+  }
+  return clean;
+}
+
 async function reviewTask(args = {}) {
-  const mode = args.mode === undefined ? 'fast' : args.mode;
+  const cleanArgs = sanitizePublicReviewArgs(args);
+  const mode = cleanArgs.mode === undefined ? 'fast' : cleanArgs.mode;
   if (mode !== 'fast' && mode !== 'deep') return { error: 'mode must be fast or deep.' };
-  if (mode === 'deep') return deepReviewTask(args);
-  return fastReviewTask({ ...args, mode: 'fast' });
+  if (mode === 'deep') return deepReviewTask(cleanArgs);
+  return fastReviewTask(cleanArgs, null);
 }
 
 // ─── Tool definitions ─────────────────────────────────────────────────────────

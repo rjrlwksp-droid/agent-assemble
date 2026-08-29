@@ -60,6 +60,10 @@ if (args[0] === 'exec' && process.env.FAKE_QUICK_EXIT === '1') {
     process.stderr.write("error: native review startup failed\n");
     process.exit(2);
   }
+  if (process.env.FAKE_FAIL_NATIVE_EXIT1 === '1') {
+    process.stderr.write("error: native review fatal exit 1\n");
+    process.exit(1);
+  }
   const emit = () => {
     if (plainPass) {
       process.stdout.write('fake review\nPASS: fake\n');

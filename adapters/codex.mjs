@@ -376,7 +376,13 @@ export async function dispatchCodex(tier, task, cwd, sessionId, computeDiff, opt
   });
 
   let attemptEvidence = null;
-  if (options.reviewMode && reviewAdapter === 'native' && res.code !== 0 && !res.timedOut && !res.idleTimedOut) {
+  const initialVerdict = classifyCodexDirect(res, { diff: '', files: [] }, options);
+  const isAbnormalExit = res.timedOut || res.idleTimedOut
+    || initialVerdict.verdict === 'DEAD'
+    || initialVerdict.verdict === 'QUOTA_EXHAUSTED'
+    || initialVerdict.verdict === 'TRANSIENT';
+
+  if (options.reviewMode && reviewAdapter === 'native' && res.code === 2 && !isAbnormalExit) {
     const nativeExitCode = res.code;
     downgradeReason = `NATIVE_REVIEW_EXIT_${nativeExitCode}`;
     attemptEvidence = [{
