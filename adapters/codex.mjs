@@ -376,16 +376,15 @@ export async function dispatchCodex(tier, task, cwd, sessionId, computeDiff, opt
   });
 
   let attemptEvidence = null;
-  if (options.reviewMode && reviewAdapter === 'native' && res.code !== 0) {
+  if (options.reviewMode && reviewAdapter === 'native' && res.code !== 0 && !res.timedOut && !res.idleTimedOut) {
     const nativeExitCode = res.code;
-    const nativeErr = stripAnsi(`${res.stdout}\n${res.stderr}`).trim();
-    downgradeReason = `native review command exited with code ${nativeExitCode}${nativeErr ? `: ${nativeErr.slice(0, 100)}` : ''}`;
+    downgradeReason = `NATIVE_REVIEW_EXIT_${nativeExitCode}`;
     attemptEvidence = [{
       adapter: 'native',
-      args: activeArgs,
       exit_code: nativeExitCode,
-      timed_out: Boolean(res.timedOut || res.idleTimedOut),
-      stderr_tail: nativeErr.split('\n').slice(-4).join('\n'),
+      timed_out: false,
+      idle_timed_out: false,
+      reason_code: 'NATIVE_REVIEW_NONZERO',
     }];
 
     log(`native review failed (exit ${nativeExitCode}), retrying via codex exec prompt adapter`);
@@ -404,24 +403,37 @@ export async function dispatchCodex(tier, task, cwd, sessionId, computeDiff, opt
         const tc = await applyTeamCodex(promptArgs, promptEnv);
         promptArgs = tc.args;
         promptEnv = tc.env;
-      } catch { /* proceed with promptArgs */ }
+      } catch {
+        res = {
+          code: -1, stdout: '', stderr: '[teamcodex error] proxy retry unavailable',
+          timedOut: false, idleTimedOut: false, ms: 0,
+        };
+        attemptEvidence.push({
+          adapter: 'prompt', exit_code: -1, timed_out: false, idle_timed_out: false,
+          reason_code: 'TEAMCODEX_PROXY_RETRY_FAILED',
+        });
+        promptArgs = null;
+      }
     }
 
-    res = await runProc(codexInvocation.bin, [...codexInvocation.prefix, ...promptArgs], {
-      cwd: targetDir,
-      env: promptEnv,
-      wallMs: options.wallMs || 1_800_000,
-      idleMs: options.idleMs || 240_000,
-      stdin: prompt,
-      stdinDelayMs: 100,
-    });
+    if (promptArgs) {
+      res = await runProc(codexInvocation.bin, [...codexInvocation.prefix, ...promptArgs], {
+        cwd: targetDir,
+        env: promptEnv,
+        wallMs: options.wallMs || 1_800_000,
+        idleMs: options.idleMs || 240_000,
+        stdin: prompt,
+        stdinDelayMs: 100,
+      });
 
-    attemptEvidence.push({
-      adapter: 'prompt',
-      args: promptArgs,
-      exit_code: res.code,
-      timed_out: Boolean(res.timedOut || res.idleTimedOut),
-    });
+      attemptEvidence.push({
+        adapter: 'prompt',
+        exit_code: res.code,
+        timed_out: Boolean(res.timedOut),
+        idle_timed_out: Boolean(res.idleTimedOut),
+        reason_code: res.code === 0 ? 'OK' : 'PROMPT_REVIEW_NONZERO',
+      });
+    }
   }
 
   let diffInfo = { diff: '', files: [] };

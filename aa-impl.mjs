@@ -2182,7 +2182,7 @@ async function fastReviewTask(args) {
     effort: args.effort  || route.effort || null,
   });
   if (overrideResult.error) return { error: overrideResult.error };
-  const { overrideApplied } = overrideResult;
+  const { effectiveChain, overrideApplied } = overrideResult;
   const entry = overrideResult.effectiveChain[0];
   if (!entry) return { error: `Agent '${agentId}' has no chain entries.` };
   const dispatchedIdentity = reviewIdentity(entry);
@@ -2205,7 +2205,7 @@ async function fastReviewTask(args) {
     },
   };
 
-  const taskId = newTaskId();
+  const taskId = args._review_task_id || newTaskId();
   const receiptTaskId = args.task_id || taskId;
   const sessionId = taskId.replace(/[^a-zA-Z0-9_-]/g, '');
 
@@ -2215,7 +2215,7 @@ async function fastReviewTask(args) {
     created_ts: new Date().toISOString(), attempts: 0,
   });
 
-  const started = Date.now();
+  const started = args._review_started || Date.now();
   let out;
   let readOnlyViolation = null;
   let reviewRoot = null;
@@ -2316,6 +2316,49 @@ async function fastReviewTask(args) {
 
   let status = reviewStatus(reviewVerdict);
   const rawReview = out.result?.stdout || '';
+  const safeExitReason = taskBindingMismatch
+    ? 'TASK_BINDING_HEAD_MISMATCH'
+    : readOnlyViolation
+      ? 'READ_ONLY_VIOLATION'
+      : executionStatus !== 'OK'
+        ? executionStatus
+        : parseFailure
+          ? 'REVIEW_CONTRACT_MALFORMED'
+          : reviewVerdict === 'INDETERMINATE'
+            ? 'REVIEW_CONTRACT_MISSING'
+            : 'REVIEW_VERDICT';
+  const chainAttempts = [
+    ...(Array.isArray(args._chain_attempts) ? args._chain_attempts : []),
+    {
+      tier: route.tier,
+      vendor: entry.vendor,
+      family: reviewerIdentity.family,
+      model: entry.model || null,
+      execution_status: executionStatus,
+      review_verdict: reviewVerdict,
+      exit_reason: safeExitReason,
+      skipped: false,
+    },
+  ];
+  const safetyViolation = taskBindingMismatch || readOnlyViolation === 'READ_ONLY_VIOLATION';
+  const shouldTryNextTier = !safetyViolation
+    && (executionStatus !== 'OK' || reviewVerdict === 'INDETERMINATE')
+    && effectiveChain.length > 1;
+  if (shouldTryNextTier) {
+    updateState(state => {
+      state.tasks[taskId] = {
+        ...(state.tasks[taskId] || {}), status: 'RUNNING', attempts: chainAttempts.length,
+        chain_attempts: chainAttempts, updated_ts: new Date().toISOString(),
+      };
+    });
+    return fastReviewTask({
+      ...args,
+      tier: route.tier + 1,
+      _review_task_id: taskId,
+      _review_started: started,
+      _chain_attempts: chainAttempts,
+    });
+  }
   let detHash = null;
   try {
     const gd = await runGit(cwd, ['rev-parse', '--git-dir']);
@@ -2342,7 +2385,7 @@ async function fastReviewTask(args) {
     review_verdict: reviewVerdict,
     mode: 'fast',
     policy: { min_severity: args.min_severity || 'LOW', lenses: args.lenses || null },
-    required_pass_success: !parseFailure && executionStatus === 'OK',
+    required_pass_success: (reviewVerdict === 'PASS' || reviewVerdict === 'WARNING') && executionStatus === 'OK',
     passes: [{ role: args.phase || 'fast', agent: agentId, provider: entry.vendor, backend: reviewerIdentity.backend, family: reviewerIdentity.family, model: entry.model || null, execution_status: executionStatus, adapter: out.review_adapter || null, requested_capabilities: out.requested_capabilities || null, effective_capabilities: out.effective_capabilities || null, attempt_evidence: out.attempt_evidence || null, raw_sha256: createHash('sha256').update(rawReview).digest('hex') }],
     raw_finding_count: parsedFindings.findings.length,
     deduped_finding_count: parsedFindings.findings.length,
@@ -2353,6 +2396,7 @@ async function fastReviewTask(args) {
     created_at: args.ts || null,
     review_route: dispatchedRoute,
     review_warning_reason: reviewWarningReason,
+    chain_attempts: chainAttempts,
   };
   receipt.deterministic_receipt_sha256 = createHash('sha256').update(JSON.stringify(receipt)).digest('hex');
   let receiptPath = null;
@@ -2372,7 +2416,8 @@ async function fastReviewTask(args) {
     state.tasks[taskId] = {
       ...(state.tasks[taskId] || {}),
       status, worktree: target, branch: out.branch,
-      ended_ts: new Date().toISOString(), attempts: 1,
+      ended_ts: new Date().toISOString(), attempts: chainAttempts.length,
+      chain_attempts: chainAttempts,
     };
   });
 
@@ -2399,6 +2444,7 @@ async function fastReviewTask(args) {
     requested_capabilities: out.requested_capabilities || null,
     effective_capabilities: out.effective_capabilities || null,
     attempt_evidence: out.attempt_evidence || null,
+    chain_attempts: chainAttempts,
     read_only_violation: readOnlyViolation,
     diversity_ok: diversityOk,
     review_risk: risk,
@@ -2411,7 +2457,7 @@ async function fastReviewTask(args) {
     pass: receipt.passes[0],
     receipt_path: receiptPath,
     receipt_error: receiptError,
-    exit_reason: readOnlyViolation || out.verdict.reason,
+    exit_reason: safeExitReason,
     duration_ms: Date.now() - started,
     raw_tail: out.rawTail,
     note: status === 'SUCCESS'

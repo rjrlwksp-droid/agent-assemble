@@ -40,9 +40,15 @@ try {
   writeFileSync(join(repo, 'sample.txt'), `candidate\n${'x'.repeat(1024 * 1024)}\n`);
   git(['commit', '-am', 'candidate']);
   const candidate = git(['rev-parse', 'HEAD']);
+  const teamcodexModule = join(temp, 'teamcodex-test.mjs');
+  const teamcodexHome = join(temp, 'teamcodex-home');
+  mkdirSync(teamcodexHome);
+  writeFileSync(teamcodexModule, `let calls = 0; export function buildCodexProxyArgs(_port, args) { if (++calls > 1) throw new Error('retry proxy failure'); return args; }\n`);
 
   writeFileSync(config, JSON.stringify({
     version: 2, entry: 'pm',
+    timeouts: { hard_ms: 500, idle_ms: 500 },
+    teamcodex: { enabled: true, module_path: teamcodexModule, base_url: 'http://127.0.0.1:32123' },
     agents: {
       pm: { role: 'orchestrator', chain: [{ vendor: 'codex' }] },
       qa: { role: 'worker', review_only: true, chain: [{ vendor: 'antigravity', family: 'gemini' }] },
@@ -52,6 +58,8 @@ try {
       qa_claude: { role: 'worker', review_only: true, chain: [{ vendor: 'codex', family: 'claude', model: 'fake-model-4' }] },
       qa_bound: { role: 'worker', review_only: true, chain: [{ vendor: 'codex', family: 'gemini', model: 'Gemini mock tier0' }, { vendor: 'codex', family: 'codex', model: 'fake-bound-tier1' }] },
       qa_same: { role: 'worker', review_only: true, chain: [{ vendor: 'codex', family: 'codex', model: 'fake-same-family' }] },
+      qa_chain: { role: 'worker', review_only: true, chain: [{ vendor: 'codex', family: 'codex', model: 'fake-chain-tier0' }, { vendor: 'codex', family: 'claude', model: 'fake-chain-tier1' }] },
+      qa_team: { role: 'worker', review_only: true, chain: [{ vendor: 'codex', family: 'codex', model: 'fake-team', account_pool: 'teamcodex', account_id: 'teamcodex-pool', codex_home: teamcodexHome }] },
     },
   }));
   process.env.AA_CONFIG = config;
@@ -66,6 +74,9 @@ try {
   const review = () => handleToolCall('aa_review', {
     agent: 'qa_codex', cwd: repo, base_sha: base, candidate_sha: candidate, ts: '2026-08-24T00:00:00.000Z',
   });
+  const chainReview = () => handleToolCall('aa_review', {
+    agent: 'qa_chain', cwd: repo, base_sha: base, candidate_sha: candidate, ts: '2026-08-24T00:00:00.050Z',
+  });
   const setTask = (taskId, task) => {
     const state = JSON.parse(readFileSync(process.env.AA_STATE, 'utf8'));
     state.tasks[taskId] = task;
@@ -75,7 +86,7 @@ try {
     let state = { agents: {}, tasks: {}, quota_events: [] };
     try { state = JSON.parse(readFileSync(process.env.AA_STATE, 'utf8')); } catch { /* initialize controller state */ }
     state.agents ||= {};
-    const reviewers = ['qa', 'qa_codex', 'qa_codex_2', 'qa_codex_3', 'qa_claude', 'qa_bound', 'qa_same'];
+    const reviewers = ['qa', 'qa_codex', 'qa_codex_2', 'qa_codex_3', 'qa_claude', 'qa_bound', 'qa_same', 'qa_chain', 'qa_team'];
     // Dispatch persists per-tier availability keys. Reset them so this fixture
     // controls routing by the agent states it writes below.
     for (const key of Object.keys(state.agents)) {
@@ -214,7 +225,7 @@ try {
   );
   check('help advertises base->native command exit2->prompt retry success', () => {
     assert.equal(retryResult.review_adapter, 'prompt');
-    assert.match(retryResult.downgrade_reason, /exited with code 2|failed/);
+    assert.equal(retryResult.downgrade_reason, 'NATIVE_REVIEW_EXIT_2');
     assert.equal(retryResult.effective_capabilities.prompt, true);
     assert.equal(retryResult.result.code, 0);
     assert.ok(Array.isArray(retryResult.attempt_evidence));
@@ -223,6 +234,8 @@ try {
     assert.equal(retryResult.attempt_evidence[0].exit_code, 2);
     assert.equal(retryResult.attempt_evidence[1].adapter, 'prompt');
     assert.equal(retryResult.attempt_evidence[1].exit_code, 0);
+    assert.equal(Object.hasOwn(retryResult.attempt_evidence[0], 'args'), false);
+    assert.equal(Object.hasOwn(retryResult.attempt_evidence[0], 'stderr_tail'), false);
     const logLines = readFileSync(fakeLog, 'utf8').trim().split(/\r?\n/);
     const lastTwo = logLines.slice(-2).map(l => JSON.parse(l));
     assert.equal(lastTwo[0][0], 'review');
@@ -236,6 +249,101 @@ try {
     assert.equal(combinedArgv.length, 0);
   });
   delete process.env.FAKE_FAIL_NATIVE_BASE;
+
+  const loggedReviewArgs = () => readFileSync(fakeLog, 'utf8').trim().split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line));
+  writeFileSync(fakeLog, '');
+  process.env.FAKE_TIMEOUT_NATIVE_MODEL = 'fake-chain-tier0';
+  process.env.FAKE_TIMEOUT_DELAY_MS = '800';
+  const nativeTimeoutResult = await dispatchCodex(
+    { id: 'native-timeout', vendor: 'codex', model: 'fake-chain-tier0' },
+    'Review this range.', repo, 'native-timeout', async () => ({ diff: '', files: [] }),
+    { inPlace: true, reviewMode: true, baseSha: base, candidateSha: candidate, wallMs: 500, idleMs: 500 },
+  );
+  check('native timeout skips the internal prompt retry for external tier failover', () => {
+    assert.equal(nativeTimeoutResult.review_adapter, 'native');
+    assert.equal(nativeTimeoutResult.result.timedOut, true);
+    assert.equal(nativeTimeoutResult.attempt_evidence, null);
+    const calls = loggedReviewArgs();
+    assert.ok(calls.some(argv => argv[0] === 'review' && argv.includes('fake-chain-tier0')));
+    assert.equal(calls.some(argv => argv[0] === 'exec' && argv.includes('fake-chain-tier0')), false);
+  });
+  delete process.env.FAKE_TIMEOUT_NATIVE_MODEL;
+  delete process.env.FAKE_TIMEOUT_DELAY_MS;
+
+  writeFileSync(fakeLog, '');
+  process.env.FAKE_FAIL_ALL_MODEL = 'fake-chain-tier0';
+  result = await chainReview();
+  check('tier0 CLI failure falls through to tier1 with two provider attempts', () => {
+    assert.equal(result.status, 'SUCCESS');
+    assert.equal(result.review_tier, 1);
+    assert.equal(result.chain_attempts.length, 2);
+    assert.equal(result.chain_attempts[0].execution_status, 'FAILED');
+  });
+  delete process.env.FAKE_FAIL_ALL_MODEL;
+
+  writeFileSync(fakeLog, '');
+  process.env.FAKE_NO_BASE = '1';
+  process.env.FAKE_VERDICT = 'FAIL';
+  result = await chainReview();
+  check('structured FAIL is terminal and does not shop for a PASS on the next tier', () => {
+    assert.equal(result.status, 'FAIL');
+    assert.equal(result.review_verdict, 'FAIL');
+    assert.equal(result.chain_attempts.length, 1);
+    assert.equal(loggedReviewArgs().some(argv => argv.includes('fake-chain-tier1')), false);
+  });
+  delete process.env.FAKE_NO_BASE;
+  delete process.env.FAKE_VERDICT;
+
+  process.env.FAKE_FAIL_ALL_MODEL = 'fake-chain-tier0,fake-chain-tier1';
+  result = await chainReview();
+  check('all review tiers failing returns INDETERMINATE for PM escalation', () => {
+    assert.equal(result.status, 'FAIL');
+    assert.equal(result.review_verdict, 'INDETERMINATE');
+    assert.equal(result.chain_attempts.length, 2);
+  });
+  delete process.env.FAKE_FAIL_ALL_MODEL;
+
+  writeFileSync(fakeLog, '');
+  process.env.FAKE_MUTATE = '1';
+  result = await chainReview();
+  check('READ_ONLY_VIOLATION is terminal and does not invoke a later tier', () => {
+    assert.equal(result.execution_status, 'READ_ONLY_VIOLATION');
+    assert.equal(result.review_verdict, 'INDETERMINATE');
+    assert.equal(result.chain_attempts.length, 1);
+    assert.equal(loggedReviewArgs().some(argv => argv.includes('fake-chain-tier1')), false);
+  });
+  delete process.env.FAKE_MUTATE;
+
+  writeFileSync(fakeLog, '');
+  process.env.FAKE_NO_BASE = '1';
+  process.env.FAKE_PLAIN_PASS_MODEL = 'fake-chain-tier0';
+  result = await chainReview();
+  check('missing JSON on tier0 falls through to structured tier1 success', () => {
+    assert.equal(result.status, 'SUCCESS');
+    assert.equal(result.review_tier, 1);
+    assert.equal(result.review_verdict, 'PASS');
+    assert.equal(result.chain_attempts.length, 2);
+  });
+  delete process.env.FAKE_NO_BASE;
+  delete process.env.FAKE_PLAIN_PASS_MODEL;
+
+  writeFileSync(fakeLog, '');
+  process.env.FAKE_FAIL_ALL_MODEL = 'fake-team';
+  const teamRetryResult = await dispatchCodex(
+    {
+      id: 'team-retry', vendor: 'codex', model: 'fake-team', account_pool: 'teamcodex',
+      codex_home: teamcodexHome,
+      teamcodex: { enabled: true, module_path: teamcodexModule, base_url: 'http://127.0.0.1:32123' },
+    },
+    'Review this range.', repo, 'team-retry', async () => ({ diff: '', files: [] }),
+    { inPlace: true, reviewMode: true, baseSha: base, candidateSha: candidate },
+  );
+  check('TeamCodex proxy retry failure never executes unproxied prompt arguments', () => {
+    assert.equal(teamRetryResult.result.code, -1);
+    assert.deepEqual(teamRetryResult.attempt_evidence.map(item => item.reason_code), ['NATIVE_REVIEW_NONZERO', 'TEAMCODEX_PROXY_RETRY_FAILED']);
+    assert.equal(loggedReviewArgs().filter(argv => argv[0] === 'exec').length, 0);
+  });
+  delete process.env.FAKE_FAIL_ALL_MODEL;
 
   process.env.FAKE_PLAIN_PASS = '1';
   const plainPassResult = await handleToolCall('aa_review', {
