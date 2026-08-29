@@ -102,7 +102,7 @@ chk "malformed" "0" "$(node bridge/incidents/cli.mjs status | node -e 'let s="";
 chk "원장 JSONL 파싱" "0" "$(node -e "const l=require('fs').readFileSync('C:/Users/허동호/.claude/incidents.jsonl','utf8').split(/\r?\n/).filter(Boolean);let b=0;for(const x of l){try{JSON.parse(x)}catch{b++}}console.log(b)")"
 
 echo "── N. 자동커밋 무조건화(목표1) ──"
-chk "add exclude pathspec 제거" "0" "$(sed -n '/async function autoCommitIfNeeded/,/^}/p' aa-impl.mjs | grep -c ':!.serena')"
+chk "add exclude pathspec 추가" "1" "$(sed -n '/async function autoCommitIfNeeded/,/^}/p' aa-impl.mjs | grep -c ':!.serena')"
 chk "no-verify 배선" "1" "$(grep -c 'no-verify' aa-impl.mjs)"
 chk "fileDiff fallback 존재" "1" "$(grep -c 'fileDiff:' aa-impl.mjs)"
 

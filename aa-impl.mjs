@@ -519,44 +519,78 @@ function changedFileSummary(worktree, porcelain) {
   return { files: files.size, bytes };
 }
 
-async function autoCommitIfNeeded(worktree, baseCommit, taskStatus) {
-  if (!worktree) return { committedBy: 'none', warning: null };
-
-  const status = await runGit(worktree, ['status', '--porcelain=v1', '-z', '--untracked-files=all']);
-  if (status.code !== 0) {
-    log(`autocommit status failed: ${status.stderr || status.stdout}`);
-    return { committedBy: 'none', warning: 'Auto-commit could not inspect worktree changes.' };
+async function unstageProtectedPaths(worktree) {
+  try {
+    const head = await runGit(worktree, ['rev-parse', '--verify', '-q', 'HEAD']);
+    const res = head.code === 0
+      ? await runGit(worktree, ['reset', 'HEAD', '--', '.serena', '.agents'])
+      : await runGit(worktree, ['rm', '--cached', '-r', '--quiet', '--ignore-unmatch', '--', '.serena', '.agents']);
+    return res.code === 0
+      ? { ok: true }
+      : { ok: false, detail: res.stderr || res.stdout };
+  } catch (e) {
+    return { ok: false, detail: e?.message || String(e) };
   }
-  const resolvedBase = await resolveBaseCommit(worktree, baseCommit);
-  if (!status.stdout.trim()) {
-    const head = await runGit(worktree, ['rev-parse', 'HEAD']);
+}
+
+export async function autoCommitIfNeeded(worktree, baseCommit, taskStatus) {
+  if (!worktree) return { committedBy: 'none', warning: null };
+  try {
+    const status = await runGit(worktree, ['status', '--porcelain=v1', '-z', '--untracked-files=all']);
+    if (status.code !== 0) {
+      log(`autocommit status failed: ${status.stderr || status.stdout}`);
+      return { committedBy: 'none', warning: 'Auto-commit could not inspect worktree changes.' };
+    }
+    const unstage = await unstageProtectedPaths(worktree);
+    if (!unstage.ok) {
+      log(`autocommit protected-path unstage failed: ${unstage.detail}`);
+      return { committedBy: 'none', warning: 'Auto-commit could not unstage protected-path changes.' };
+    }
+    const resolvedBase = await resolveBaseCommit(worktree, baseCommit);
+    if (!status.stdout.trim()) {
+      const head = await runGit(worktree, ['rev-parse', 'HEAD']);
+      return {
+        committedBy: head.code === 0 && resolvedBase.baseCommit && head.stdout.trim() !== resolvedBase.baseCommit ? 'coder' : 'none',
+        warning: resolvedBase.warning,
+      };
+    }
+
+    const summary = changedFileSummary(worktree, status.stdout);
+    if (summary.files === 0) {
+      const head = await runGit(worktree, ['rev-parse', 'HEAD']);
+      return {
+        committedBy: head.code === 0 && resolvedBase.baseCommit && head.stdout.trim() !== resolvedBase.baseCommit ? 'coder' : 'none',
+        warning: resolvedBase.warning,
+      };
+    }
+
+    const warning = summary.files > AUTO_COMMIT_MAX_FILES || summary.bytes > AUTO_COMMIT_MAX_BYTES
+      ? `Auto-commit includes ${summary.files} files / ${summary.bytes} bytes, exceeding AUTO_COMMIT_MAX_FILES=${AUTO_COMMIT_MAX_FILES} or AUTO_COMMIT_MAX_BYTES=${AUTO_COMMIT_MAX_BYTES}.`
+      : resolvedBase.warning;
+    let commit;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const add = await runGit(worktree, ['add', '-A', '--', '.', ':!.serena', ':!.agents']);
+      commit = add.code === 0
+        ? await runGit(worktree, ['-c', 'user.name=AA AutoCommit', '-c', 'user.email=aa@local', 'commit', '--no-verify', '-m', `chore(aa): auto-commit coder changes [${taskStatus}]`])
+        : add;
+      if (commit.code === 0) return { committedBy: 'aa-autocommit', warning };
+    }
+
+    log(`autocommit failed: ${commit.stderr || commit.stdout}`);
+    const ref = resolvedBase.baseCommit || 'HEAD';
+    const diff = await runGit(worktree, ['--no-pager', 'diff', ref]);
     return {
-      committedBy: head.code === 0 && resolvedBase.baseCommit && head.stdout.trim() !== resolvedBase.baseCommit ? 'coder' : 'none',
-      warning: resolvedBase.warning,
+      committedBy: 'none',
+      fileDiff: diff.code === 0 ? diff.stdout : '',
+      warning: warning || 'Auto-commit failed; changes remain in the worktree.',
+    };
+  } catch (e) {
+    log(`autocommit uncaught exception: ${e?.message || String(e)}`);
+    return {
+      committedBy: 'none',
+      warning: `Auto-commit error: ${e?.message || String(e)}`,
     };
   }
-
-  const summary = changedFileSummary(worktree, status.stdout);
-  const warning = summary.files > AUTO_COMMIT_MAX_FILES || summary.bytes > AUTO_COMMIT_MAX_BYTES
-    ? `Auto-commit includes ${summary.files} files / ${summary.bytes} bytes, exceeding AUTO_COMMIT_MAX_FILES=${AUTO_COMMIT_MAX_FILES} or AUTO_COMMIT_MAX_BYTES=${AUTO_COMMIT_MAX_BYTES}.`
-    : resolvedBase.warning;
-  let commit;
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    const add = await runGit(worktree, ['add', '-A']);
-    commit = add.code === 0
-      ? await runGit(worktree, ['-c', 'user.name=AA AutoCommit', '-c', 'user.email=aa@local', 'commit', '--no-verify', '-m', `chore(aa): auto-commit coder changes [${taskStatus}]`])
-      : add;
-    if (commit.code === 0) return { committedBy: 'aa-autocommit', warning };
-  }
-
-  log(`autocommit failed: ${commit.stderr || commit.stdout}`);
-  const ref = resolvedBase.baseCommit || 'HEAD';
-  const diff = await runGit(worktree, ['--no-pager', 'diff', ref]);
-  return {
-    committedBy: 'none',
-    fileDiff: diff.code === 0 ? diff.stdout : '',
-    warning: warning || 'Auto-commit failed; changes remain in the worktree.',
-  };
 }
 
 async function summarizeDiff(worktree, baseCommit) {
