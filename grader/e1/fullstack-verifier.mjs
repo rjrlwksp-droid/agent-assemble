@@ -61,14 +61,125 @@ function sha256(contents) {
   return createHash("sha256").update(contents).digest("hex");
 }
 
+function hasDuplicateDecisionKey(text) {
+  const containerStack = [];
+  let i = 0;
+  const len = text.length;
+
+  while (i < len) {
+    const ch = text[i];
+
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+      i++;
+      continue;
+    }
+
+    if (ch === '{') {
+      if (containerStack.length > 0) {
+        const top = containerStack[containerStack.length - 1];
+        if (top.type === 'object') {
+          top.expectingKey = false;
+        }
+      }
+      containerStack.push({ type: 'object', expectingKey: true, seenKeys: new Set() });
+      i++;
+      continue;
+    }
+
+    if (ch === '}') {
+      containerStack.pop();
+      i++;
+      continue;
+    }
+
+    if (ch === '[') {
+      if (containerStack.length > 0) {
+        const top = containerStack[containerStack.length - 1];
+        if (top.type === 'object') {
+          top.expectingKey = false;
+        }
+      }
+      containerStack.push({ type: 'array' });
+      i++;
+      continue;
+    }
+
+    if (ch === ']') {
+      containerStack.pop();
+      i++;
+      continue;
+    }
+
+    if (ch === ':') {
+      i++;
+      continue;
+    }
+
+    if (ch === ',') {
+      if (containerStack.length > 0) {
+        const top = containerStack[containerStack.length - 1];
+        if (top.type === 'object') {
+          top.expectingKey = true;
+        }
+      }
+      i++;
+      continue;
+    }
+
+    if (ch === '"') {
+      const start = i;
+      i++;
+      while (i < len) {
+        if (text[i] === '\\') {
+          i += 2;
+        } else if (text[i] === '"') {
+          i++;
+          break;
+        } else {
+          i++;
+        }
+      }
+      const rawStringToken = text.slice(start, i);
+
+      if (containerStack.length > 0) {
+        const top = containerStack[containerStack.length - 1];
+        if (top.type === 'object' && top.expectingKey) {
+          top.expectingKey = false;
+          let decodedKey;
+          try {
+            decodedKey = JSON.parse(rawStringToken);
+          } catch {
+            decodedKey = rawStringToken;
+          }
+
+          if (decodedKey === "decision" || decodedKey === "permissionDecision") {
+            if (top.seenKeys.has(decodedKey)) {
+              return true;
+            }
+            top.seenKeys.add(decodedKey);
+          }
+        }
+      }
+      continue;
+    }
+
+    if (containerStack.length > 0) {
+      const top = containerStack[containerStack.length - 1];
+      if (top.type === 'object') {
+        top.expectingKey = false;
+      }
+    }
+    i++;
+  }
+
+  return false;
+}
+
 function hookBlocks(stdout, field, blockValue) {
   const text = String(stdout || "");
   // Silent successful hooks are the established allow protocol. Any non-empty
   // output must be one unambiguous JSON object or the harness blocks it.
   if (!text.trim()) return { blocked: false, protocol: "silent-allow" };
-  if ((text.match(/"(?:decision|permissionDecision)"\s*:/g) || []).length >= 2) {
-    return { blocked: true, protocol: "duplicate-decision-key" };
-  }
   let parsed;
   try {
     parsed = JSON.parse(text);
@@ -77,6 +188,9 @@ function hookBlocks(stdout, field, blockValue) {
   }
   if (!parsed || Array.isArray(parsed) || typeof parsed !== "object") {
     return { blocked: true, protocol: "ambiguous-json" };
+  }
+  if (hasDuplicateDecisionKey(text)) {
+    return { blocked: true, protocol: "duplicate-decision-key" };
   }
   if (field === "permissionDecision" && parsed.hookSpecificOutput !== undefined
     && (!parsed.hookSpecificOutput || Array.isArray(parsed.hookSpecificOutput)
