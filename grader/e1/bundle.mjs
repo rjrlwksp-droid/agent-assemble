@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
@@ -20,6 +20,18 @@ function argument(name) {
 function inside(root, candidate) {
   const pathFromRoot = relative(root, candidate);
   return pathFromRoot === "" || (!pathFromRoot.startsWith("..") && !isAbsolute(pathFromRoot));
+}
+
+function canonicalPath(path) {
+  const missing = [];
+  let current = resolve(path);
+  while (!existsSync(current)) {
+    const parent = dirname(current);
+    if (parent === current) throw new Error(`unable to canonicalize path: ${path}`);
+    missing.unshift(current.slice(parent.length + 1));
+    current = parent;
+  }
+  return resolve(realpathSync.native(current), ...missing);
 }
 
 function sha256(path) {
@@ -86,8 +98,9 @@ function main() {
     return;
   }
 
-  const outDir = resolve(out);
-  if (inside(ROOT, outDir)) {
+  const outDir = canonicalPath(out);
+  const realRoot = canonicalPath(ROOT);
+  if (inside(realRoot, outDir)) {
     process.stderr.write(`refusing --out inside repository root: ${outDir}\n`);
     process.exitCode = 1;
     return;
@@ -115,7 +128,12 @@ function main() {
   }
 
   const after = snapshot();
-  const restoration_ok = before.ok && after.ok && before.head === after.head && before.status === after.status;
+  let hashesAfter = null;
+  try { hashesAfter = sourceHashes(); } catch { /* restoration check below fails closed */ }
+  const source_hashes_match = hashes !== null && hashesAfter !== null
+    && JSON.stringify(hashes) === JSON.stringify(hashesAfter);
+  const restoration_ok = before.ok && after.ok && before.head === after.head
+    && before.status === after.status && source_hashes_match;
   const summary = verifierReport?.summary ?? null;
   const mutants_killed = Number.isInteger(summary?.killed) ? summary.killed : null;
   const controls_pass = Array.isArray(verifierReport?.controls)
@@ -126,6 +144,7 @@ function main() {
   const passed = verifierRun.exit === 0
     && fullstackRun.exit === 0
     && mutants_killed === 8
+    && controls_pass === 10
     && critical_survivors === 0
     && fullstackGate?.passed === true
     && restoration_ok;
@@ -148,6 +167,8 @@ function main() {
       head_after: after.head,
       status_before: before.status,
       status_after: after.status,
+      source_hashes_after: hashesAfter,
+      source_hashes_match,
       restoration_ok,
     },
     passed,
