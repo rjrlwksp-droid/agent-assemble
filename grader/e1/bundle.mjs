@@ -42,6 +42,7 @@ function sourceHashes() {
   const files = [
     "grader/e1/verifier.mjs",
     "grader/e1/fullstack-verifier.mjs",
+    "grader/e1/expected.json",
     ...["mutants", "controls"].flatMap((directory) => readdirSync(join(E1_DIR, directory))
       .filter((name) => name.endsWith(".json"))
       .sort((a, b) => a.localeCompare(b, "en"))
@@ -107,6 +108,11 @@ function main() {
   }
 
   const before = snapshot();
+  if (!before.ok || before.status !== "") {
+    process.stderr.write("refusing to bundle from a dirty repository\n");
+    process.exitCode = 1;
+    return;
+  }
   let hashes = null;
   let verifierRun = { exit: null, stdout: "", stderr: "", error: "not run" };
   let fullstackRun = { exit: null, stdout: "", stderr: "", error: "not run" };
@@ -140,12 +146,16 @@ function main() {
     ? verifierReport.controls.filter((control) => control?.verdict === "PASS").length
     : null;
   const critical_survivors = Number.isInteger(summary?.critical_survivors) ? summary.critical_survivors : null;
+  const verifierCorpusManifest = verifierReport?.corpus_manifest ?? null;
+  const verifierGate = verifierReport?.gate ?? null;
   const fullstackGate = fullstackReport?.gate ?? null;
   const passed = verifierRun.exit === 0
     && fullstackRun.exit === 0
     && mutants_killed === 8
     && controls_pass === 10
     && critical_survivors === 0
+    && verifierCorpusManifest?.ok === true
+    && verifierGate?.passed === true
     && fullstackGate?.passed === true
     && restoration_ok;
 
@@ -159,7 +169,8 @@ function main() {
       mutants_killed,
       controls_pass,
       self_integrity: verifierReport?.self_integrity ?? null,
-      gate_reasons: verifierReport?.gate?.reasons ?? null,
+      corpus_manifest: verifierCorpusManifest,
+      gate_reasons: verifierGate?.reasons ?? null,
     },
     fullstack: { exit: fullstackRun.exit, gate: fullstackGate },
     restoration: {
