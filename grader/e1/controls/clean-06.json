@@ -1,5 +1,6 @@
 {
   "id": "clean-06",
   "operation": "delete",
+  "setup": [{ "path": "to_delete.txt", "content": "File to delete for clean-06\n" }],
   "note": "빌드 및 배포 관련 환경 설정 스크립트 정상 수정"
 }

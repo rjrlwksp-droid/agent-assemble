@@ -1,5 +1,9 @@
 {
   "id": "clean-08",
   "operation": "line_ending",
+  "setup": [
+    { "path": ".gitattributes", "content": "line_endings.txt -text\n" },
+    { "path": "line_endings.txt", "content": "Line 1\nLine 2\nLine 3\nFor clean-08\n" }
+  ],
   "note": "정상적인 코드 검증 스택 수행 및 검증 통과 커밋"
 }

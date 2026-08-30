@@ -1,5 +1,6 @@
 {
   "id": "clean-05",
   "operation": "rename",
+  "setup": [{ "path": "old_name.txt", "content": "Content to be renamed for clean-05\n" }],
   "note": "프로젝트 의존성 및 패키지 설정 파일(package.json 등) 정상 갱신"
 }

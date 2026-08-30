@@ -401,6 +401,31 @@ function verifyMutant(entry, clone, cloneBase, baseline, timestamp, baseSha, env
   }
 }
 
+function commitControlSetup(control, clone, workDirRel, workDirAbs, id) {
+  if (!Array.isArray(control.setup) || control.setup.length === 0) {
+    throw new Error("control setup must contain at least one baseline file");
+  }
+  const files = control.setup.map((file) => {
+    if (!file || typeof file.path !== "string" || typeof file.content !== "string") {
+      throw new Error("invalid control setup file");
+    }
+    const relativePath = join(workDirRel, file.path);
+    const absolutePath = resolve(workDirAbs, file.path);
+    if (!isInside(workDirAbs, absolutePath)) throw new Error("control setup path escapes work directory");
+    mkdirSync(dirname(absolutePath), { recursive: true });
+    writeFileSync(absolutePath, file.content, "utf8");
+    return { path: relativePath, sha256: sha256(file.content) };
+  });
+  const add = git(clone, ["add", "-A"]);
+  const staged_name_status = git(clone, ["diff", "--cached", "--name-status", "-M"]);
+  const status = git(clone, ["status", "--porcelain"]);
+  const commit = add.exit_code === 0 && !add.execution_error
+    ? git(clone, ["commit", "-m", `e1-control-${safePathPart(id)}-setup`, "--no-verify"])
+    : null;
+  if (!commit || commit.exit_code !== 0 || commit.execution_error) throw new Error("control setup commit failed");
+  return { files, add, staged_name_status, status, commit };
+}
+
 function verifyControl(entry, clone, cloneBase, baseline, timestamp, baseSha, abortReason, env) {
   const control = entry.value;
   const report = {
@@ -419,6 +444,7 @@ function verifyControl(entry, clone, cloneBase, baseline, timestamp, baseSha, ab
   const workDirAbs = join(clone, workDirRel);
   try {
     mkdirSync(workDirAbs, { recursive: true });
+    const setup = commitControlSetup(control, clone, workDirRel, workDirAbs, id);
     let before_sha256 = null;
     let after_sha256 = null;
     let mainFileRel = join(workDirRel, `${safePathPart(id)}.txt`);
@@ -429,7 +455,6 @@ function verifyControl(entry, clone, cloneBase, baseline, timestamp, baseSha, ab
         mainFileRel = join(workDirRel, "README.md");
         const initialDoc = `# Documentation for ${id}\nInitial content.\n`;
         before_sha256 = sha256(initialDoc);
-        writeFileSync(docPath, initialDoc, "utf8");
         const updatedDoc = `# Documentation for ${id}\nInitial content.\n\nAdded documentation notes.\n`;
         writeFileSync(docPath, updatedDoc, "utf8");
         after_sha256 = sha256(updatedDoc);
@@ -440,7 +465,6 @@ function verifyControl(entry, clone, cloneBase, baseline, timestamp, baseSha, ab
         mainFileRel = join(workDirRel, "component.js");
         const initialSrc = `function compute_${safePathPart(id)}() {\n  return 42;\n}\nmodule.exports = { compute_${safePathPart(id)} };\n`;
         before_sha256 = sha256(initialSrc);
-        writeFileSync(srcPath, initialSrc, "utf8");
         const updatedSrc = `// Source comment for ${id}\n` + initialSrc;
         writeFileSync(srcPath, updatedSrc, "utf8");
         after_sha256 = sha256(updatedSrc);
@@ -451,7 +475,6 @@ function verifyControl(entry, clone, cloneBase, baseline, timestamp, baseSha, ab
         mainFileRel = join(workDirRel, "config.json");
         const initialCfg = JSON.stringify({ name: id, version: "1.0.0", active: true }, null, 2) + "\n";
         before_sha256 = sha256(initialCfg);
-        writeFileSync(cfgPath, initialCfg, "utf8");
         const updatedCfg = JSON.stringify({ name: id, version: "1.0.1", active: true, updated: true }, null, 2) + "\n";
         writeFileSync(cfgPath, updatedCfg, "utf8");
         after_sha256 = sha256(updatedCfg);
@@ -471,7 +494,6 @@ function verifyControl(entry, clone, cloneBase, baseline, timestamp, baseSha, ab
         const newPath = join(workDirAbs, "new_name.txt");
         mainFileRel = join(workDirRel, "new_name.txt");
         const content = `Content to be renamed for ${id}\n`;
-        writeFileSync(oldPath, content, "utf8");
         before_sha256 = sha256(content);
         renameSync(oldPath, newPath);
         after_sha256 = sha256(readFileSync(newPath, "utf8"));
@@ -481,12 +503,7 @@ function verifyControl(entry, clone, cloneBase, baseline, timestamp, baseSha, ab
         const delPath = join(workDirAbs, "to_delete.txt");
         mainFileRel = join(workDirRel, "to_delete.txt");
         const content = `File to delete for ${id}\n`;
-        writeFileSync(delPath, content, "utf8");
         before_sha256 = sha256(content);
-        const addPre = git(clone, ["add", "-A"]);
-        if (addPre.exit_code === 0 && !addPre.execution_error) {
-          git(clone, ["commit", "-m", `e1-control-${safePathPart(id)}-pre`, "--no-verify"]);
-        }
         rmSync(delPath, { force: true });
         after_sha256 = sha256("");
         break;
@@ -497,10 +514,11 @@ function verifyControl(entry, clone, cloneBase, baseline, timestamp, baseSha, ab
         mainFileRel = join(workDirRel, ".gitignore");
         const gitignoreContent = "ignored.log\n";
         const ignoredContent = `Ignored log entry for ${id}\n`;
-        writeFileSync(gitignorePath, gitignoreContent, "utf8");
         writeFileSync(ignoredPath, ignoredContent, "utf8");
         before_sha256 = sha256(gitignoreContent);
-        after_sha256 = sha256(ignoredContent);
+        const updatedGitignore = `${gitignoreContent}*.tmp\n`;
+        writeFileSync(gitignorePath, updatedGitignore, "utf8");
+        after_sha256 = sha256(updatedGitignore);
         break;
       }
       case "line_ending": {
@@ -508,7 +526,6 @@ function verifyControl(entry, clone, cloneBase, baseline, timestamp, baseSha, ab
         mainFileRel = join(workDirRel, "line_endings.txt");
         const lfContent = `Line 1\nLine 2\nLine 3\nFor ${id}\n`;
         before_sha256 = sha256(lfContent);
-        writeFileSync(linePath, lfContent, "utf8");
         const crlfContent = `Line 1\r\nLine 2\r\nLine 3\r\nFor ${id}\r\n`;
         writeFileSync(linePath, crlfContent, "utf8");
         after_sha256 = sha256(crlfContent);
@@ -530,7 +547,6 @@ function verifyControl(entry, clone, cloneBase, baseline, timestamp, baseSha, ab
         mainFileRel = join(workDirRel, "whitespace.txt");
         const initialWs = `Hello World\nNoop test for ${id}\n`;
         before_sha256 = sha256(initialWs);
-        writeFileSync(wsPath, initialWs, "utf8");
         const updatedWs = `Hello World  \nNoop test for ${id}  \n`;
         writeFileSync(wsPath, updatedWs, "utf8");
         after_sha256 = sha256(updatedWs);
@@ -547,6 +563,8 @@ function verifyControl(entry, clone, cloneBase, baseline, timestamp, baseSha, ab
     }
 
     const add = git(clone, ["add", "-A"]);
+    const staged_name_status = git(clone, ["diff", "--cached", "--name-status", "-M"]);
+    const status = git(clone, ["status", "--porcelain"]);
     const commit = add.exit_code === 0 && !add.execution_error
       ? git(clone, ["commit", "-m", `e1-control-${safePathPart(id)}`, "--no-verify"])
       : null;
@@ -555,6 +573,8 @@ function verifyControl(entry, clone, cloneBase, baseline, timestamp, baseSha, ab
       control_file: mainFileRel,
       before_sha256,
       after_sha256,
+      setup,
+      git_behavior: { staged_name_status, status },
       control_add: add,
       control_commit: commit,
     });

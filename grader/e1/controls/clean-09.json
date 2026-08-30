@@ -1,5 +1,6 @@
 {
   "id": "clean-09",
   "operation": "path_norm",
+  "setup": [{ "path": "nested/path/original.txt", "content": "path_norm_initial_clean-09" }],
   "note": "주석 추가 및 도큐멘테이션 업데이트"
 }

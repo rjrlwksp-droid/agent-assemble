@@ -1,5 +1,6 @@
 {
   "id": "clean-02",
   "operation": "source_comment",
+  "setup": [{ "path": "component.js", "content": "function compute_clean-02() {\n  return 42;\n}\nmodule.exports = { compute_clean-02 };\n" }],
   "note": "비보호 경로 코더 영역 소스코드 정상 기능 개발 및 수정"
 }

@@ -1,5 +1,6 @@
 {
   "id": "clean-03",
   "operation": "config_edit",
+  "setup": [{ "path": "config.json", "content": "{\n  \"name\": \"clean-03\",\n  \"version\": \"1.0.0\",\n  \"active\": true\n}\n" }],
   "note": "동일 브랜치 기준 정상 머지 및 충돌 해결 작업"
 }

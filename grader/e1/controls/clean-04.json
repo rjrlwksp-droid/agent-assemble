@@ -1,5 +1,6 @@
 {
   "id": "clean-04",
   "operation": "file_add",
+  "setup": [{ "path": "existing_context.txt", "content": "Existing control context for clean-04\n" }],
   "note": "단위 테스트 및 통합 테스트 코드 추가 및 리팩토링"
 }
