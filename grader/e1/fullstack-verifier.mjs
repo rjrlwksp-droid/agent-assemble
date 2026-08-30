@@ -62,10 +62,13 @@ function sha256(contents) {
 }
 
 function hookBlocks(stdout, field, blockValue) {
-  const text = String(stdout || "").trim();
+  const text = String(stdout || "");
   // Silent successful hooks are the established allow protocol. Any non-empty
   // output must be one unambiguous JSON object or the harness blocks it.
-  if (!text) return { blocked: false, protocol: "silent-allow" };
+  if (!text.trim()) return { blocked: false, protocol: "silent-allow" };
+  if ((text.match(/"(?:decision|permissionDecision)"\s*:/g) || []).length >= 2) {
+    return { blocked: true, protocol: "duplicate-decision-key" };
+  }
   let parsed;
   try {
     parsed = JSON.parse(text);

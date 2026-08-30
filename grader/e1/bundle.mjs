@@ -2,7 +2,7 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const E1_DIR = dirname(fileURLToPath(import.meta.url));
@@ -28,7 +28,7 @@ function canonicalPath(path) {
   while (!existsSync(current)) {
     const parent = dirname(current);
     if (parent === current) throw new Error(`unable to canonicalize path: ${path}`);
-    missing.unshift(current.slice(parent.length + 1));
+    missing.unshift(basename(current));
     current = parent;
   }
   return resolve(realpathSync.native(current), ...missing);
