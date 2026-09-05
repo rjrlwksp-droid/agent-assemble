@@ -66,7 +66,8 @@ test('operational policy fixture has exactly the six operational agents and sing
       model: 'gpt-5.6-sol', effort: 'xhigh', min_effort: 'xhigh', max_effort: 'xhigh',
     }]);
     assert.deepEqual(agents['coder-cx-3'].chain, [{
-      vendor: 'codex', account_pool: 'teamcodex', account_id: 'codex-3', model: 'gpt-5.3-codex-spark',
+      vendor: 'codex', account_pool: 'teamcodex', account_id: 'codex-3',
+      model: 'gpt-5.6-luna', effort: 'xhigh', min_effort: 'xhigh', max_effort: 'xhigh',
     }]);
     assert.deepEqual(agents['coder-gem'].chain, [{ vendor: 'antigravity', model: 'Gemini 3.6 Flash (High)' }]);
     assert.deepEqual(agents['coder-cla'].chain, [{ vendor: 'antigravity', model: 'Claude Sonnet 4.6 (Thinking)' }]);
@@ -76,7 +77,7 @@ test('operational policy fixture has exactly the six operational agents and sing
   });
 });
 
-test('operational policy fixture rejects high/max/ultra overrides for cx-2 and ultra for every slot', async () => {
+test('operational policy fixture pins both Codex slots to xhigh and rejects ultra for every slot', async () => {
   await withConfig(operationalConfigText, { agents: {}, tasks: {}, quota_events: [] }, async ({ handleToolCall }) => {
     for (const [effort, expected] of [
       ['high', /below min_effort 'xhigh'/],
@@ -85,10 +86,12 @@ test('operational policy fixture rejects high/max/ultra overrides for cx-2 and u
       ['MAX', /above max_effort 'xhigh'/],
       ['unknown', /Unsupported effort/],
     ]) {
-      for (const tool of ['aa_delegate', 'aa_dispatch']) {
-        const call = () => handleToolCall(tool, { agent: 'coder-cx-2', task: 'policy rejection', cwd: process.cwd(), effort });
-        if (tool === 'aa_dispatch') await assert.rejects(call, expected, `${tool}: ${effort}`);
-        else assert.match((await call()).error, expected, `${tool}: ${effort}`);
+      for (const agent of ['coder-cx-2', 'coder-cx-3']) {
+        for (const tool of ['aa_delegate', 'aa_dispatch']) {
+          const call = () => handleToolCall(tool, { agent, task: 'policy rejection', cwd: process.cwd(), effort });
+          if (tool === 'aa_dispatch') await assert.rejects(call, expected, `${agent} ${tool}: ${effort}`);
+          else assert.match((await call()).error, expected, `${agent} ${tool}: ${effort}`);
+        }
       }
     }
     const { agents } = await handleToolCall('aa_agents');

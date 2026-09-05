@@ -28,7 +28,7 @@
     "coder-cx-3": {
       "role": "worker",
       "chain": [
-        { "vendor": "codex", "account_pool": "teamcodex", "account_id": "codex-3", "model": "gpt-5.3-codex-spark" }
+        { "vendor": "codex", "account_pool": "teamcodex", "account_id": "codex-3", "model": "gpt-5.6-luna", "effort": "xhigh", "min_effort": "xhigh", "max_effort": "xhigh" }
       ]
     },
     "coder-gem": {
