@@ -132,6 +132,42 @@ function normalizeAgentNode(def) {
   return def;
 }
 
+export const EFFORT_RANKS = {
+  low: 1,
+  medium: 2,
+  med: 2,
+  high: 3,
+  xhigh: 4,
+  max: 5,
+};
+
+function checkEffortAgainstBounds(entry, effort) {
+  if (!effort) return null;
+  const normalized = String(effort).toLowerCase();
+  if (normalized === 'ultra') return "effort 'ultra' is forbidden";
+  if (!Object.hasOwn(EFFORT_RANKS, normalized)) {
+    return `Unsupported effort '${effort}'`;
+  }
+  for (const bound of ['min_effort', 'max_effort']) {
+    if (entry?.[bound] === undefined) continue;
+    const boundRank = EFFORT_RANKS[String(entry[bound]).toLowerCase()];
+    const reqRank = EFFORT_RANKS[normalized];
+    if (bound === 'min_effort' ? reqRank < boundRank : reqRank > boundRank) {
+      return `Requested effort '${effort}' is ${bound === 'min_effort' ? 'below' : 'above'} ${bound} '${entry[bound]}'`;
+    }
+  }
+  return null;
+}
+export function isSunset(entry, now = new Date()) {
+  if (!entry?.sunset_after) return false;
+  const sunsetTime = Date.parse(entry.sunset_after);
+  if (isNaN(sunsetTime)) return false;
+  const currentTime = typeof now === 'number'
+    ? now
+    : (now instanceof Date ? now.getTime() : Date.parse(now));
+  return currentTime >= sunsetTime;
+}
+
 function validateChainEntry(agentId, entry, tierIndex) {
   const vendor = normalizeVendor(entry?.vendor);
   if (!SUPPORTED_VENDORS.has(vendor)) {
@@ -148,8 +184,8 @@ function validateChainEntry(agentId, entry, tierIndex) {
     if (vendor !== 'codex') {
       throw new Error(`Agent '${agentId}' tier ${tierIndex} account_pool is only valid for vendor 'codex'`);
     }
-    if (entry.account_id !== 'teamcodex-pool') {
-      throw new Error(`Agent '${agentId}' tier ${tierIndex} account_pool 'teamcodex' requires account_id 'teamcodex-pool'`);
+    if (typeof entry.account_id !== 'string' || !entry.account_id.trim()) {
+      throw new Error(`Agent '${agentId}' tier ${tierIndex} account_pool 'teamcodex' requires account_id`);
     }
   }
 
@@ -159,11 +195,43 @@ function validateChainEntry(agentId, entry, tierIndex) {
   if (hasCodexHome && (typeof entry.codex_home !== 'string' || !isAbsolute(entry.codex_home))) {
     throw new Error(`Agent '${agentId}' tier ${tierIndex} codex_home must be an absolute path`);
   }
-  if (hasAccountId !== hasCodexHome) {
+  if (!hasAccountPool && (hasAccountId !== hasCodexHome)) {
     throw new Error(`Agent '${agentId}' tier ${tierIndex} must set account_id and codex_home together`);
   }
   if ((hasAccountId || hasCodexHome) && vendor !== 'codex') {
     throw new Error(`Agent '${agentId}' tier ${tierIndex} account_id/codex_home are only valid for vendor 'codex'`);
+  }
+
+  if (entry.effort && String(entry.effort).toLowerCase() === 'ultra') {
+    throw new Error(`Agent '${agentId}' tier ${tierIndex} effort 'ultra' is forbidden`);
+  }
+  for (const bound of ['min_effort', 'max_effort']) {
+    if (entry[bound] === undefined) continue;
+    if (String(entry[bound]).toLowerCase() === 'ultra') {
+      throw new Error(`Agent '${agentId}' tier ${tierIndex} ${bound} 'ultra' is forbidden`);
+    }
+    if (typeof entry[bound] !== 'string' || !Object.hasOwn(EFFORT_RANKS, entry[bound].toLowerCase())) {
+      throw new Error(`Agent '${agentId}' tier ${tierIndex} has unsupported ${bound} '${entry[bound]}'`);
+    }
+    if (entry.effort !== undefined) {
+      const effortRank = EFFORT_RANKS[String(entry.effort).toLowerCase()];
+      const boundRank = EFFORT_RANKS[entry[bound].toLowerCase()];
+      if (!Object.hasOwn(EFFORT_RANKS, String(entry.effort).toLowerCase())) {
+        throw new Error(`Agent '${agentId}' tier ${tierIndex} has unsupported effort '${entry.effort}'`);
+      }
+      if (bound === 'min_effort' ? effortRank < boundRank : effortRank > boundRank) {
+        throw new Error(`Agent '${agentId}' tier ${tierIndex} effort '${entry.effort}' is ${bound === 'min_effort' ? 'below' : 'above'} ${bound} '${entry[bound]}'`);
+      }
+    }
+  }
+  if (entry.min_effort !== undefined && entry.max_effort !== undefined
+      && EFFORT_RANKS[entry.min_effort.toLowerCase()] > EFFORT_RANKS[entry.max_effort.toLowerCase()]) {
+    throw new Error(`Agent '${agentId}' tier ${tierIndex} min_effort '${entry.min_effort}' exceeds max_effort '${entry.max_effort}'`);
+  }
+  if (entry.sunset_after !== undefined) {
+    if (typeof entry.sunset_after !== 'string' || isNaN(Date.parse(entry.sunset_after))) {
+      throw new Error(`Agent '${agentId}' tier ${tierIndex} sunset_after must be a valid ISO date string`);
+    }
   }
 }
 
@@ -684,7 +752,7 @@ export function shouldFailover(verdict) {
 }
 
 export function shouldSkipKnownState(state) {
-  return state === 'COOLDOWN' || state === 'DEAD';
+  return state === 'COOLDOWN' || state === 'DEAD' || state === 'SUNSET';
 }
 
 function verdictToStatus(verdict) {
@@ -692,6 +760,7 @@ function verdictToStatus(verdict) {
   if (verdict === 'QUOTA_EXHAUSTED') return 'QUOTA_EXHAUSTED';
   if (verdict === 'TIMEOUT') return 'TIMEOUT';
   if (verdict === 'DEAD') return 'BACKEND_AUTH_FAILED';
+  if (verdict === 'SUNSET') return 'SUNSET';
   return 'FAILED';
 }
 
@@ -700,6 +769,8 @@ function updateAgentState(agentId, entry, verdict, resetHint, state = STATE) {
   const be = state.agents[key] || (state.agents[key] = newAvailabilityState(agentId, entry));
   if (verdict === 'OK') {
     be.state = 'AVAILABLE'; be.last_ok_ts = new Date().toISOString(); be.consecutive_fails = 0; be.reset_eta = null;
+  } else if (verdict === 'SUNSET') {
+    be.state = 'SUNSET';
   } else if (verdict === 'QUOTA_EXHAUSTED' || verdict === 'TIMEOUT') {
     be.state = 'COOLDOWN'; be.consecutive_fails += 1; be.reset_eta = resetHint;
     state.quota_events.push({ ts: new Date().toISOString(), agent: agentId, account_id: entry.account_id || null, verdict, raw: resetHint });
@@ -791,6 +862,31 @@ function buildOverriddenChain(baseChain, { tier = 0, vendor, model, effort } = {
   const startEntry = chain[tier];
   let overrideApplied = null;
 
+  if (effort && String(effort).toLowerCase() === 'ultra') {
+    return { error: "effort 'ultra' is forbidden" };
+  }
+
+  const startEntryEffort = startEntry.effort || null;
+  const effectiveCheckEffort = effort || startEntryEffort || null;
+  if (effectiveCheckEffort && String(effectiveCheckEffort).toLowerCase() === 'ultra') {
+    return { error: "effort 'ultra' is forbidden" };
+  }
+
+  for (const bound of ['min_effort', 'max_effort']) {
+    if (!startEntry[bound]) continue;
+    const reqEffort = effort || startEntryEffort || startEntry.min_effort;
+    if (!reqEffort) continue;
+    const normalizedEffort = String(reqEffort).toLowerCase();
+    if (!Object.hasOwn(EFFORT_RANKS, normalizedEffort)) {
+      return { error: `Unsupported effort '${reqEffort}'` };
+    }
+    const boundRank = EFFORT_RANKS[startEntry[bound].toLowerCase()];
+    const reqRank = EFFORT_RANKS[normalizedEffort];
+    if (bound === 'min_effort' ? reqRank < boundRank : reqRank > boundRank) {
+      return { error: `Requested effort '${reqEffort}' is ${bound === 'min_effort' ? 'below' : 'above'} ${bound} '${startEntry[bound]}'` };
+    }
+  }
+
   if (normVendor || model || effort) {
     const merged = { ...startEntry };
     if (normVendor && normVendor !== startEntry.vendor) {
@@ -815,7 +911,7 @@ function buildOverriddenChain(baseChain, { tier = 0, vendor, model, effort } = {
 }
 
 // ─── aa_delegate (chain fallback loop) ───────────────────────────────────────
-async function delegateTask(args) {
+export async function delegateTask(args) {
   if (CONFIG_ERROR) return { error: CONFIG_ERROR };
 
   const { agent, task, cwd } = args;
@@ -880,6 +976,46 @@ async function delegateTask(args) {
     const entry = effectiveChain[i];
     const globalTierIdx = Number(args.tier ?? 0) + i;
     log(`chain[${globalTierIdx}] ${agent} vendor=${entry.vendor} model=${entry.model || '(default)'}`);
+    const now = args.now ? new Date(args.now) : (process.env.AA_NOW ? new Date(process.env.AA_NOW) : new Date());
+    if (isSunset(entry, now)) {
+      const verdict = 'SUNSET';
+      const status = 'SUNSET';
+      const exitReason = `Tier sunset_after '${entry.sunset_after}' reached at ${now.toISOString()}`;
+      const out = {
+        result: { code: -1, stdout: '', stderr: exitReason, timedOut: false, idleTimedOut: false, ms: 0 },
+        worktree: null,
+        branch: null,
+        verdict: { verdict, reason: exitReason, reset_hint: null },
+        diffInfo: { diff: '', files: [] },
+        rawTail: exitReason,
+        baseCommit: null,
+        escaped: false,
+        escapeDetail: null,
+      };
+      chainAttempts.push({
+        tier_index: globalTierIdx,
+        vendor: entry.vendor,
+        account_id: entry.account_id || null,
+        account_pool: entry.account_pool || null,
+        model: entry.model || null,
+        effort: entry.effort || null,
+        status,
+        verdict,
+        exit_reason: exitReason,
+        reset_hint: null,
+        worktree: null,
+        branch: null,
+        escaped: false,
+        escape_detail: null,
+      });
+      last = { taskId, status, verdict, entry, out, agent };
+      updateState(state => {
+        updateAgentState(agent, entry, verdict, null, state);
+      });
+      log(`chain[${globalTierIdx}] ${agent} sunset_after reached, stopping chain without fallback`);
+      break;
+    }
+
     const knownState = STATE.agents?.[accountStateKey(agent, entry)];
     if (shouldSkipKnownState(knownState?.state)) {
       const verdict = knownState.state === 'DEAD' ? 'DEAD' : 'QUOTA_EXHAUSTED';
@@ -1207,6 +1343,7 @@ async function startSteerableTask(task) {
   await adapter.startDaemon({
     codexHome: startEntry.codex_home || null,
     accountPool: startEntry.account_pool || null,
+    accountId: startEntry.account_id || null,
     teamcodex: CONFIG?.teamcodex || null,
   });
 
@@ -1728,6 +1865,9 @@ export function selectReviewRoute({
       return { ok: false, reason: `tier ${targetTier} is invalid or out of range for agent '${agent}' (${chain.length} tier(s)).` };
     }
     const tierEntry = chain[targetTier];
+    if (isSunset(tierEntry)) {
+      return { ok: false, reason: `Agent '${agent}' tier ${targetTier} is sunset.` };
+    }
     const tierId = reviewIdentity(tierEntry);
     const candidateVendor = normalizeVendor(tierEntry.vendor);
     const candidateModel = tierEntry.model || null;
@@ -1735,6 +1875,10 @@ export function selectReviewRoute({
 
     const autoRiskEffort = risk === 'HIGH' ? 'high' : risk === 'MEDIUM' ? 'medium' : 'low';
     const effectiveEffort = candidateVendor === 'codex' ? (effort || tierEffort || autoRiskEffort) : null;
+    const effortBoundError = checkEffortAgainstBounds(tierEntry, effectiveEffort);
+    if (effortBoundError) {
+      return { ok: false, reason: effortBoundError };
+    }
 
     const fallbackSameFamily = authorIdentity ? (tierId.family === authorIdentity.family) : false;
     const unknownAuthor = authorIdentity === null;
@@ -1791,6 +1935,7 @@ export function selectReviewRoute({
     const chain = def.chain || [];
     for (let tIdx = 0; tIdx < chain.length; tIdx++) {
       const tierEntry = chain[tIdx];
+      if (isSunset(tierEntry)) continue;
       const tierId = reviewIdentity(tierEntry);
       candidates.push({
         agent: agentId,
@@ -1820,18 +1965,33 @@ export function selectReviewRoute({
     };
   }
 
+  const autoRiskEffort = risk === 'HIGH' ? 'high' : risk === 'MEDIUM' ? 'medium' : 'low';
+  let firstEffortBoundError = null;
+  const compatibleCandidates = availableCandidates.filter(candidate => {
+    const effectiveEffort = candidate.vendor === 'codex' ? (effort || candidate.effort || autoRiskEffort) : null;
+    const effortBoundError = checkEffortAgainstBounds(candidate.rawEntry, effectiveEffort);
+    if (effortBoundError) {
+      firstEffortBoundError ??= effortBoundError;
+      return false;
+    }
+    return true;
+  });
+  if (compatibleCandidates.length === 0) {
+    return { ok: false, reason: firstEffortBoundError };
+  }
+
   const unknownAuthor = authorIdentity === null;
   let selected = null;
   let fallbackSameFamily = false;
   let selectionReason = '';
 
   if (unknownAuthor) {
-    availableCandidates.sort((a, b) => a.tier - b.tier);
-    selected = availableCandidates[0];
+    compatibleCandidates.sort((a, b) => a.tier - b.tier);
+    selected = compatibleCandidates[0];
     fallbackSameFamily = false;
     selectionReason = 'unknown_author';
   } else {
-    const diffFamilyCandidates = availableCandidates.filter(c => c.family !== authorIdentity.family);
+    const diffFamilyCandidates = compatibleCandidates.filter(c => c.family !== authorIdentity.family);
     if (diffFamilyCandidates.length > 0) {
       diffFamilyCandidates.sort((a, b) => {
         const diffBackendA = a.backend !== authorIdentity.backend ? 1 : 0;
@@ -1843,19 +2003,18 @@ export function selectReviewRoute({
       fallbackSameFamily = false;
       selectionReason = 'cross_family_diversity';
     } else {
-      availableCandidates.sort((a, b) => {
+      compatibleCandidates.sort((a, b) => {
         const diffBackendA = a.backend !== authorIdentity.backend ? 1 : 0;
         const diffBackendB = b.backend !== authorIdentity.backend ? 1 : 0;
         if (diffBackendA !== diffBackendB) return diffBackendB - diffBackendA;
         return a.tier - b.tier;
       });
-      selected = availableCandidates[0];
+      selected = compatibleCandidates[0];
       fallbackSameFamily = true;
       selectionReason = 'fallback_same_family';
     }
   }
 
-  const autoRiskEffort = risk === 'HIGH' ? 'high' : risk === 'MEDIUM' ? 'medium' : 'low';
   const effectiveEffort = selected.vendor === 'codex' ? (effort || selected.effort || autoRiskEffort) : null;
 
   const routeInfo = {

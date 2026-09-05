@@ -1,0 +1,47 @@
+// Test fixture only — mirrors the shape of the real (gitignored) aa.config.jsonc
+// six-agent operational policy so qa/sunset-effort-policy.test.mjs can run in a
+// clean clone without an operator-provided config file. The real aa.config.jsonc
+// is verified separately by a PM-run probe, not by this automated suite.
+{
+  "version": 2,
+  "entry": "pm",
+  "agents": {
+    "pm": {
+      "role": "orchestrator",
+      "delegates_to": ["coder-cx-2", "coder-cx-3", "coder-gem", "coder-cla", "coder-sonnet"],
+      "chain": [{ "vendor": "claude" }]
+    },
+    "coder-cx-2": {
+      "role": "worker",
+      "chain": [
+        {
+          "vendor": "codex",
+          "account_pool": "teamcodex",
+          "account_id": "codex-2",
+          "model": "gpt-5.6-sol",
+          "effort": "xhigh",
+          "min_effort": "xhigh",
+          "max_effort": "xhigh"
+        }
+      ]
+    },
+    "coder-cx-3": {
+      "role": "worker",
+      "chain": [
+        { "vendor": "codex", "account_pool": "teamcodex", "account_id": "codex-3", "model": "gpt-5.3-codex-spark" }
+      ]
+    },
+    "coder-gem": {
+      "role": "worker",
+      "chain": [{ "vendor": "antigravity", "model": "Gemini 3.6 Flash (High)" }]
+    },
+    "coder-cla": {
+      "role": "worker",
+      "chain": [{ "vendor": "antigravity", "model": "Claude Sonnet 4.6 (Thinking)" }]
+    },
+    "coder-sonnet": {
+      "role": "worker",
+      "chain": [{ "vendor": "claude", "model": "sonnet" }]
+    }
+  }
+}

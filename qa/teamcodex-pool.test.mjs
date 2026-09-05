@@ -156,7 +156,7 @@ test('root teamcodex config validation enforces loopback URL, explicit port, no 
   }
 });
 
-test('chain entry validation enforces account_pool=teamcodex and account_id=teamcodex-pool', async () => {
+test('chain entry validation enforces account_pool=teamcodex and valid account_id', async () => {
   const configInvalidPool = {
     version: 2,
     entry: 'pm',
@@ -173,20 +173,20 @@ test('chain entry validation enforces account_pool=teamcodex and account_id=team
     assert.equal(res.error.includes("account_pool must be 'teamcodex'"), true);
   });
 
-  const configMismatchAccount = {
+  const configEmptyAccount = {
     version: 2,
     entry: 'pm',
     agents: {
       pm: { role: 'orchestrator', delegates_to: ['coder'], chain: [{ vendor: 'claude' }] },
       coder: {
         role: 'worker',
-        chain: [{ vendor: 'codex', account_pool: 'teamcodex', account_id: 'coder-cx-2', codex_home: process.platform === 'win32' ? 'C:\\CodexHome' : '/tmp/codexhome' }],
+        chain: [{ vendor: 'codex', account_pool: 'teamcodex', account_id: '', codex_home: process.platform === 'win32' ? 'C:\\CodexHome' : '/tmp/codexhome' }],
       },
     },
   };
-  await withConfig(configMismatchAccount, { agents: {}, tasks: {}, quota_events: [] }, async ({ handleToolCall }) => {
+  await withConfig(configEmptyAccount, { agents: {}, tasks: {}, quota_events: [] }, async ({ handleToolCall }) => {
     const res = await handleToolCall('aa_agents');
-    assert.equal(res.error.includes("account_id 'teamcodex-pool'"), true);
+    assert.equal(res.error.includes("account_id"), true);
   });
 });
 

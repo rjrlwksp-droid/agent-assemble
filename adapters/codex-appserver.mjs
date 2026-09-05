@@ -101,6 +101,7 @@ function resolveCodexBin(codexDir) {
 let _client = null;   // { proc, request, notify, waitFor, stop, isClosed }
 let _clientCodexHome = null;
 let _clientAccountPool = null;
+let _clientAccountId = null;
 let _clientTeamCodexBaseUrl = null;
 let _clientTeamCodexModulePath = null;
 const _approvals = [];
@@ -377,6 +378,7 @@ function handleNotification(msg) {
 export async function startDaemon(opts = {}) {
   const codexHome = opts.codexHome || null;
   const accountPool = opts.accountPool || null;
+  const accountId = opts.accountName || opts.accountId || opts.account_id || null;
   if (codexHome && !isAbsolute(codexHome)) {
     throw new Error('[codex-appserver] codexHome must be an absolute path');
   }
@@ -387,7 +389,7 @@ export async function startDaemon(opts = {}) {
       throw new Error('[codex-appserver] TeamCodex pool is disabled or not configured');
     }
     const helper = await import('./teamcodex-helper.mjs');
-    const proxyResult = await helper.getTeamCodexProxyArgs(opts.teamcodex, ['app-server', '--listen', 'stdio://']);
+    const proxyResult = await helper.getTeamCodexProxyArgs(opts.teamcodex, ['app-server', '--listen', 'stdio://'], { accountName: accountId });
     spawnArgs = proxyResult.args;
   }
 
@@ -396,6 +398,7 @@ export async function startDaemon(opts = {}) {
       _client = null;
       _clientCodexHome = null;
       _clientAccountPool = null;
+      _clientAccountId = null;
       _clientTeamCodexBaseUrl = null;
       _clientTeamCodexModulePath = null;
     } else {
@@ -404,6 +407,9 @@ export async function startDaemon(opts = {}) {
       }
       if (_clientAccountPool !== accountPool) {
         throw new Error('[codex-appserver] running daemon uses a different account_pool');
+      }
+      if (_clientAccountId !== accountId) {
+        throw new Error('[codex-appserver] running daemon uses a different account_id');
       }
       if (accountPool === 'teamcodex') {
         if (_clientTeamCodexBaseUrl !== (opts.teamcodex?.base_url || null)) {
@@ -465,12 +471,14 @@ export async function startDaemon(opts = {}) {
   _client = client;
   _clientCodexHome = codexHome;
   _clientAccountPool = accountPool;
+  _clientAccountId = accountId;
   _clientTeamCodexBaseUrl = accountPool === 'teamcodex' ? (opts.teamcodex?.base_url || null) : null;
   _clientTeamCodexModulePath = accountPool === 'teamcodex' ? (opts.teamcodex?.module_path || null) : null;
   return () => {
     _client = null;
     _clientCodexHome = null;
     _clientAccountPool = null;
+    _clientAccountId = null;
     _clientTeamCodexBaseUrl = null;
     _clientTeamCodexModulePath = null;
     client.stop();

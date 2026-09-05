@@ -69,13 +69,14 @@ export function validateTeamCodexConfig(teamcodexConfig) {
 
 /**
  * Resolves TeamCodex proxy configuration args for a given teamcodex config by dynamically importing
- * the upstream module specified by module_path and invoking its exported buildCodexProxyArgs(port, userArgs).
+ * the upstream module specified by module_path and invoking its exported buildCodexProxyArgs(port, userArgs, { accountName }).
  *
  * @param {object} teamcodexConfig - Root teamcodex config object
  * @param {string[]} [userArgs=[]] - Arguments to append or pass to builder
+ * @param {object|string} [options={}] - Options object containing accountName/account_id or accountName string
  * @returns {Promise<{ args: string[] }>}
  */
-export async function getTeamCodexProxyArgs(teamcodexConfig, userArgs = []) {
+export async function getTeamCodexProxyArgs(teamcodexConfig, userArgs = [], options = {}) {
   const { port, module_path } = validateTeamCodexConfig(teamcodexConfig);
 
   const fileUrl = pathToFileURL(module_path).href;
@@ -90,10 +91,30 @@ export async function getTeamCodexProxyArgs(teamcodexConfig, userArgs = []) {
     throw new Error(`TeamCodex module at '${module_path}' does not export buildCodexProxyArgs function`);
   }
 
-  const rawResult = await mod.buildCodexProxyArgs(port, userArgs);
+  let accountName = null;
+  if (typeof options === 'string') {
+    accountName = options === 'teamcodex-pool' ? null : options;
+  } else if (options && typeof options === 'object') {
+    accountName = options.accountName !== undefined
+      ? (options.accountName === 'teamcodex-pool' ? null : options.accountName)
+      : (options.account_id !== undefined
+        ? (options.account_id === 'teamcodex-pool' ? null : options.account_id)
+        : null);
+  }
+
+  const rawResult = await mod.buildCodexProxyArgs(port, userArgs, { accountName });
 
   if (!Array.isArray(rawResult) || !rawResult.every(item => typeof item === 'string')) {
     throw new Error(`TeamCodex buildCodexProxyArgs export must return string[], got ${typeof rawResult}`);
+  }
+
+  if (accountName) {
+    const accountValue = JSON.stringify(accountName).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const pinPattern = new RegExp(`"X-TeamCodex-Account"\\s*[:=]\\s*${accountValue}(?=\\s*[,}])`);
+    const hasPin = rawResult.some((arg, index) => rawResult[index - 1] === '-c'
+      && /^model_providers\.teamcodex_proxy(?:\.http_headers)?\s*=/.test(arg)
+      && arg.includes('http_headers') && pinPattern.test(arg));
+    if (!hasPin) throw new Error(`TeamCodex buildCodexProxyArgs did not emit X-TeamCodex-Account for '${accountName}'; refusing unpinned routing`);
   }
 
   return { args: rawResult };

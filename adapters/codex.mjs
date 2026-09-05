@@ -340,7 +340,7 @@ export async function dispatchCodex(tier, task, cwd, sessionId, computeDiff, opt
   async function applyTeamCodex(currentArgs, currentEnv) {
     if (tier.account_pool === 'teamcodex') {
       const helper = await import('./teamcodex-helper.mjs');
-      const proxyResult = await helper.getTeamCodexProxyArgs(tier.teamcodex, currentArgs);
+      const proxyResult = await helper.getTeamCodexProxyArgs(tier.teamcodex, currentArgs, { accountName: tier.account_id });
       return { args: proxyResult.args, env: { ...currentEnv, ...(proxyResult.env || {}) } };
     }
     return { args: currentArgs, env: currentEnv };
