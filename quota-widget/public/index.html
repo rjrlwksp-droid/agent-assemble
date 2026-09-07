@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>TeamCodex Quota Dashboard</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="dashboard-container">
+    <header class="header">
+      <div class="header-title">
+        <h1>TeamCodex 3-Account Quota</h1>
+        <span class="badge badge-subtle" id="connection-status">Connecting...</span>
+      </div>
+      <div class="header-meta">
+        <div class="meta-item">
+          <span class="meta-label">Routing:</span>
+          <span class="meta-value highlight" id="current-routing">--</span>
+        </div>
+        <div class="meta-item">
+          <span class="meta-label">Switch Threshold:</span>
+          <span class="meta-value" id="switch-threshold">--</span>
+        </div>
+        <div class="meta-item">
+          <span class="meta-label">Last Updated:</span>
+          <span class="meta-value" id="last-updated">--:--:--</span>
+        </div>
+        <button id="btn-refresh" class="btn-refresh" title="Refresh Now">
+          <svg class="icon-spin" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M23 4v6h-6M1 20v-6h6"></path>
+            <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path>
+          </svg>
+          Refresh
+        </button>
+      </div>
+    </header>
+
+    <div id="global-error-banner" class="alert alert-error hidden">
+      <span id="global-error-text">Failed to communicate with TeamCodex upstream.</span>
+    </div>
+
+    <main class="account-grid" id="account-cards-container">
+      <!-- Account cards will be dynamically rendered here -->
+      <div class="card-skeleton">Loading account quotas...</div>
+    </main>
+
+    <footer class="footer">
+      <span>Auto-refreshing every 10s</span> &bull;
+      <span>Standalone Local Quota Widget (Port 3470)</span>
+    </footer>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
