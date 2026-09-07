@@ -8,6 +8,7 @@ import {
   startServer,
   validateUpstreamUrl,
   normalizePercentage,
+  normalizeQuotaPercentage,
   normalizeResetTimestamp,
   normalizeAccountName
 } from '../quota-widget/server.mjs';
@@ -89,8 +90,8 @@ describe('quota-widget unit tests', () => {
           enabled: true,
           priority: 2,
           quota: {
-            unified5h: 1, // 1 is 100%
-            unified7d: 100.0, // already 0..100
+            unified5h: 1, // 1 is 100% utilization -> 0% remaining
+            unified7d: 100.0, // 100% utilization -> 0% remaining
             unified5hReset: null,
             unified7dReset: null
           }
@@ -101,8 +102,8 @@ describe('quota-widget unit tests', () => {
           enabled: true,
           priority: 3,
           quota: {
-            unified5h: 0.12,
-            unified7d: 0.45,
+            unified5h: 0.12, // 12% utilization -> 88% remaining
+            unified7d: 0.45, // 45% utilization -> 55% remaining
             unified5hReset: '2026-09-07T13:00:00Z',
             unified7dReset: '2026-09-10T00:00:00Z'
           }
@@ -122,8 +123,8 @@ describe('quota-widget unit tests', () => {
     assert.equal(acc1.name, 'Codex 1');
     assert.equal(acc1.status, 'active');
     assert.equal(acc1.quotaAvailable, true);
-    assert.equal(acc1.quota.unified5h, 85.5);
-    assert.equal(acc1.quota.unified7d, 92.0);
+    assert.equal(acc1.quota.unified5h, 14.5);
+    assert.equal(acc1.quota.unified7d, 8.0);
     assert.equal(acc1.quota.unified5hReset, '2026-09-07T14:30:00.000Z');
     assert.equal(acc1.quota.unified7dReset, '2026-09-12T00:00:00.000Z');
     assert.equal(acc1.internalToken, undefined);
@@ -132,15 +133,15 @@ describe('quota-widget unit tests', () => {
     assert.equal(acc2.name, 'Codex 2');
     assert.equal(acc2.status, 'idle');
     assert.equal(acc2.quotaAvailable, true);
-    assert.equal(acc2.quota.unified5h, 100);
-    assert.equal(acc2.quota.unified7d, 100);
+    assert.equal(acc2.quota.unified5h, 0);
+    assert.equal(acc2.quota.unified7d, 0);
 
     const acc3 = normalized.accounts[2];
     assert.equal(acc3.name, 'Codex 3');
     assert.equal(acc3.status, 'cooling_down');
     assert.equal(acc3.quotaAvailable, true);
-    assert.equal(acc3.quota.unified5h, 12);
-    assert.equal(acc3.quota.unified7d, 45);
+    assert.equal(acc3.quota.unified5h, 88);
+    assert.equal(acc3.quota.unified7d, 55);
   });
 
   it('normalizePercentage converts 0..1 fractions and preserves 0..100 percentages, rejecting invalid values', () => {
@@ -157,6 +158,23 @@ describe('quota-widget unit tests', () => {
     assert.equal(normalizePercentage(Infinity), null);
     assert.equal(normalizePercentage(null), null);
     assert.equal(normalizePercentage("50"), null);
+  });
+
+  it('normalizeQuotaPercentage converts utilization fraction/percentage to remaining percentage (100 - utilization)', () => {
+    assert.equal(normalizeQuotaPercentage(1), 0); // 1.0 utilization -> 0% remaining
+    assert.equal(normalizeQuotaPercentage(0.66), 34); // 0.66 utilization -> 34% remaining
+    assert.equal(normalizeQuotaPercentage(0.27), 73); // 0.27 utilization -> 73% remaining
+    assert.equal(normalizeQuotaPercentage(0), 100); // 0 utilization -> 100% remaining
+    assert.equal(normalizeQuotaPercentage(0.855), 14.5);
+    assert.equal(normalizeQuotaPercentage(100), 0);
+
+    // Invalid / out of range
+    assert.equal(normalizeQuotaPercentage(-0.5), null);
+    assert.equal(normalizeQuotaPercentage(105), null);
+    assert.equal(normalizeQuotaPercentage(NaN), null);
+    assert.equal(normalizeQuotaPercentage(Infinity), null);
+    assert.equal(normalizeQuotaPercentage(null), null);
+    assert.equal(normalizeQuotaPercentage("50"), null);
   });
 
   it('normalizeResetTimestamp parses ISO string, epoch ms number, and epoch ms string correctly', () => {
@@ -192,7 +210,7 @@ describe('quota-widget unit tests', () => {
           status: 'active',
           enabled: true,
           priority: 1,
-          quota: { unified5h: -10, unified7d: 0.8 } // unified5h invalid, unified7d valid fraction 0.8 -> 80
+          quota: { unified5h: -10, unified7d: 0.8 } // unified5h invalid, unified7d valid fraction 0.8 -> remaining 20%
         },
         {
           name: 'codex-2',
@@ -211,10 +229,10 @@ describe('quota-widget unit tests', () => {
     assert.equal(normalized.switchThreshold, 100);
     assert.equal(normalized.accounts.length, 3);
 
-    // Acc 1: unified5h is null, unified7d is 80, quotaAvailable is true
+    // Acc 1: unified5h is null, unified7d is 20, quotaAvailable is true
     assert.equal(normalized.accounts[0].quotaAvailable, true);
     assert.equal(normalized.accounts[0].quota.unified5h, null);
-    assert.equal(normalized.accounts[0].quota.unified7d, 80);
+    assert.equal(normalized.accounts[0].quota.unified7d, 20);
 
     // Acc 2: malformed quota
     assert.equal(normalized.accounts[1].quotaAvailable, false);
@@ -328,7 +346,7 @@ describe('quota-widget server integration tests', () => {
     }
   });
 
-  it('GET /api/status returns purified 3-account JSON when upstream is normal', async () => {
+  it('GET /api/status returns purified 3-account JSON with remaining percentages when upstream is normal', async () => {
     const mockUpstream = await createMockUpstreamServer((req, res) => {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({
@@ -352,11 +370,14 @@ describe('quota-widget server integration tests', () => {
       assert.equal(json.switchThreshold, 80);
       assert.equal(json.accounts.length, 3);
       assert.equal(json.accounts[0].name, 'Codex 1');
-      assert.equal(json.accounts[0].quota.unified5h, 90);
+      assert.equal(json.accounts[0].quota.unified5h, 10);
+      assert.equal(json.accounts[0].quota.unified7d, 5);
       assert.equal(json.accounts[1].name, 'Codex 2');
-      assert.equal(json.accounts[1].quota.unified5h, 100);
+      assert.equal(json.accounts[1].quota.unified5h, 0);
+      assert.equal(json.accounts[1].quota.unified7d, 0);
       assert.equal(json.accounts[2].name, 'Codex 3');
-      assert.equal(json.accounts[2].quota.unified5h, 10);
+      assert.equal(json.accounts[2].quota.unified5h, 90);
+      assert.equal(json.accounts[2].quota.unified7d, 80);
     } finally {
       await app.stop();
       await mockUpstream.stop();

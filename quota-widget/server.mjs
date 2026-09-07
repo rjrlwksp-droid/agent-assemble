@@ -40,6 +40,18 @@ export function normalizePercentage(val) {
 }
 
 /**
+ * Normalizes utilization value into a 0..100 remaining percentage float.
+ * Converts 0..1 or 0..100 utilization (e.g. 1 -> 0, 0.66 -> 34, 0.27 -> 73).
+ * Rejects negative, NaN, Infinity, or values > 100 (returns null).
+ */
+export function normalizeQuotaPercentage(val) {
+  const util = normalizePercentage(val);
+  if (util === null) return null;
+  const remaining = 100 - util;
+  return Math.round(remaining * 1000000) / 1000000;
+}
+
+/**
  * Normalizes reset timestamp into valid ISO string.
  * Converts epoch milliseconds (number or string) or ISO strings.
  * Returns null if invalid or missing.
@@ -212,8 +224,8 @@ export function normalizeStatus(payload) {
     };
 
     if (rawQuota) {
-      const u5h = normalizePercentage(rawQuota.unified5h);
-      const u7d = normalizePercentage(rawQuota.unified7d);
+      const u5h = normalizeQuotaPercentage(rawQuota.unified5h);
+      const u7d = normalizeQuotaPercentage(rawQuota.unified7d);
       const u5hReset = normalizeResetTimestamp(rawQuota.unified5hReset);
       const u7dReset = normalizeResetTimestamp(rawQuota.unified7dReset);
 

@@ -46,7 +46,7 @@ node quota-widget/server.mjs --port 3470 --host 127.0.0.1
 2. **화이트리스트 정제 및 데이터 정규화 (`normalizeStatus`)**:
    - **계정명 표준화**: `codex-1/codex-2/codex-3` 형태의 계정명을 `Codex 1/Codex 2/Codex 3`으로 정규화하여 라우팅 표시와 일치시킵니다.
    - **우선순위 정렬 및 보정**: `priority`가 유효한 finite number가 아니면 `index + 1`로 대체하며, accounts를 priority 오름차순으로 정렬해 카드 순서를 라우팅 우선순위에 맞춥니다.
-   - **분수 -> 퍼센트 정규화**: `unified5h`, `unified7d`, `switchThreshold`의 `0..1` 분수(예: `0.61` -> `61%`, live `1` -> `100%`)는 `0..100%` 잔여 퍼센트로 자동 정규화합니다. 음수, NaN, Infinity, 100 초과 값은 `null` 처리합니다.
+   - **사용률(Utilization) -> 잔여 퍼센트(Remaining Percentage) 정규화**: Upstream TeamCodex의 `quota.unified5h`, `quota.unified7d` 원값은 `0..1` (또는 `0..100`) utilization(사용률)입니다. 위젯 API 및 UI에서는 소비자 호환 필드명(`unified5h`, `unified7d`)을 유지하며 `remaining = 100 - utilization percentage` (예: utilization `1` -> 잔여 `0%`, `0.66` -> 잔여 `34%`, `0.27` -> 잔여 `73%`)로 정규화된 remaining percentage(잔여 퍼센트)로 변환하여 노출합니다. (`switchThreshold`는 전환 임계값 퍼센트를 그대로 유지). 음수, NaN, Infinity, 100 초과 값은 `null` 처리합니다.
    - **Epoch Reset 변환**: `unified5hReset`, `unified7dReset`의 epoch milliseconds (숫자 또는 숫자 문자열)를 ISO 8601 타임스탬프 문자열로 정규화합니다.
    - **부분 손상 격리**: 단일 계정 또는 특정 window 쿼터 데이터 손상 시 다른 계정/window 쿼터 표시에 영향을 주지 않습니다.
    - **민감 정보 차단**: 토큰, 인증 비밀번호, 내장 패스 등 보안 민감 필드는 노출하지 않습니다.
@@ -69,8 +69,8 @@ node quota-widget/server.mjs --port 3470 --host 127.0.0.1
 - **현재 라우팅 계정 (Active Route)**: 현재 우선순위에 따라 요청이 전달되고 있는 Codex 계정 (예: `Codex 1`).
 - **Codex 1 / 2 / 3 개별 카드**:
   - **독립 표시**: 각 계정은 반드시 개별 카드로 표시되며 합산 잔량을 계산하지 않습니다.
-  - **5시간 쿼터 (`unified5h`)**: 최근 5시간 잔여 사용량 퍼센트 및 리셋 카운트다운.
-  - **7일 쿼터 (`unified7d`)**: 최근 7일 잔여 사용량 퍼센트 및 리셋 카운트다운.
+  - **5시간 쿼터 (`unified5h`)**: 최근 5시간 잔여 쿼터 퍼센트 (remaining percentage; 100 - 사용률%) 및 리셋 카운트다운.
+  - **7일 쿼터 (`unified7d`)**: 최근 7일 잔여 쿼터 퍼센트 (remaining percentage; 100 - 사용률%) 및 리셋 카운트다운.
   - **상태 배지**: `active` (현재 사용 중), `idle` (대기 중), `cooling_down` (쿨다운 중), `disabled` (비활성화).
 - **수동 / 자동 새로고침**:
   - `Refresh` 버튼으로 즉시 새로고침 가능.
