@@ -1,5 +1,13 @@
 # TeamCodex 3-Account Quota Standalone Widget
 
+## Windows notification icons
+
+`quota-widget/tray.ps1` runs in Windows PowerShell STA mode and reads the existing local status endpoint. Launch with `powershell.exe -NoProfile -STA -File quota-widget/tray.ps1`, using a hidden window. Run only one instance. Left-click opens the dashboard; right-click shows exact values and an exit action.
+
+The numbered icons have red weekly remaining and translucent yellow five-hour remaining rings. Missing quota data remains unavailable in the tooltip and menu. No startup task is installed.
+
+Live status on 2026-09-07 reported five-hour reset timestamps for both Codex 2 and 3. Business membership alone must not suppress that window. The existing endpoint does not expose plan membership, so that remains unverified. Official reference: https://developers.openai.com/codex/pricing/ .
+
 독립 로컬 위젯은 Paseo 연결 없이 TeamCodex 3개 계정의 잔여 쿼터 및 라우팅 상태를 실시간 모니터링하는 내장 Node HTTP 서버 및 브라우저 UI입니다.
 
 ---
@@ -85,3 +93,41 @@ PM 독립 검증을 위해 아래 단원 테스트 스위트를 실행합니다:
 ```bash
 node --test qa/quota-widget.test.mjs
 ```
+
+---
+
+## 6. 작업표시줄 플로팅 위젯 (`quota-widget/floating.ps1`)
+
+트레이 알림 아이콘이 너무 작아 식별이 어려운 문제를 해결하기 위한, 항상 위에 떠있는(always-on-top) borderless WinForms 위젯입니다. 서버(`node quota-widget/server.mjs`)가 이미 실행 중이어야 합니다.
+
+### 실행
+
+```powershell
+powershell -NoProfile -STA -File quota-widget/floating.ps1
+```
+
+- 숨김 실행: `powershell -WindowStyle Hidden -STA -File quota-widget/floating.ps1`
+- 단일 인스턴스: 이름 있는 뮤텍스(`Local\QuotaWidgetFloating`)로 중복 실행을 방지합니다. 이미 실행 중이면 조용히 종료됩니다.
+- 옵션: `-StatusUrl`, `-DashboardUrl`, `-RefreshSeconds`(기본 10초).
+
+### 구성
+
+- Codex 1/2/3 각각 약 52px 원형 아이콘 3개가 가로로 배치된 테두리 없는 창.
+- 초기 위치: 화면 작업 영역 우측 하단이되, 시스템 트레이/시계와 겹치지 않도록 오른쪽에서 160px 띄운 지점.
+- 좌클릭 드래그로 창을 자유롭게 이동할 수 있습니다(위치는 재시작 시 저장되지 않습니다).
+- `-Left`, `-Top` 옵션으로 시작 위치를 직접 지정할 수 있습니다(둘 다 생략 시 기본값인 화면 우측 하단 사용). 예: `-Left 100 -Top 200`. 이번 변경 범위에서는 위치를 파일 등에 저장하지 않으며, 재시작하면 다시 `-Left`/`-Top` 기본값 또는 지정값으로 돌아갑니다.
+- 창 `Text`는 `Codex Quota Widget`으로 설정되어 있어(작업표시줄에는 노출되지 않지만) 창 핸들 기반 자동화 검증 시 식별할 수 있습니다.
+- 각 원형 아이콘: 외곽 2중 링(주간 잔여 = 빨강, 5시간 잔여 = 반투명 노랑) + 중앙 Codex 로고 + 우상단 번호 배지(1/2/3). 두 윈도우 모두 조회 실패 시 배경이 회색으로 바뀌어 "unknown" 상태를 나타내며, 0%로 오표시하지 않습니다.
+- 마우스를 올리면(hover) 계정별 잔여 %와 리셋 시각(로컬 시간대 ISO 8601, 괄호 안에 Unix seconds 병기) 툴팁이 한국어로 표시됩니다. 예: `주간 잔여 60% (리셋: 2026-09-10T09:00:00+09:00 (unix 1788998400s))`.
+- 우클릭 메뉴: `Open dashboard`(웹 UI 열기), `Exit`(위젯 종료).
+- DPI: 프로세스 시작 시 `SetProcessDPIAware`를 호출해 고해상도 디스플레이에서 흐려짐을 줄입니다.
+
+### 미리보기 렌더링 (`-PreviewPath`)
+
+실제 창을 띄우지 않고, 서버에서 조회한 현재 값으로 렌더링한 원형 컨트롤 3개를 PNG로 저장한 뒤 종료합니다(자동화된 육안 검증용):
+
+```powershell
+powershell -NoProfile -STA -File quota-widget/floating.ps1 -PreviewPath C:\path\to\preview.png
+```
+
+성공 시 `PREVIEW_WRITTEN <절대경로>`를 출력하고 exit code 0으로 종료합니다.
