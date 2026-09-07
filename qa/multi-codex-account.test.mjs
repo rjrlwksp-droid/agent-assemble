@@ -40,7 +40,7 @@ test('Codex 1/2/3 expose independent live quota without codex_home leakage', asy
   }
   const state = {
     agents: {
-      'coder-cx-1::codex-1': { agent: 'coder-cx-1', account_id: 'codex-1', vendor: 'codex', model: 'gpt-5.6-terra', state: 'COOLDOWN', reset_eta: '30m', last_ok_ts: null, consecutive_fails: 1 },
+      'coder-cx-1::codex-1': { agent: 'coder-cx-1', account_id: 'codex-1', vendor: 'codex', model: 'old-spark', chain_length: 99, state: 'COOLDOWN', cooldown_until: '2099-09-07T00:00:00.000Z', reset_eta: '30m', last_ok_ts: null, consecutive_fails: 1 },
       'coder-cx-2::codex-2': { agent: 'coder-cx-2', account_id: 'codex-2', vendor: 'codex', model: 'gpt-5.6-terra', state: 'AVAILABLE', reset_eta: null, last_ok_ts: '2026-08-27T00:00:00.000Z', consecutive_fails: 0 },
       'coder-cx-3::codex-3': { agent: 'coder-cx-3', account_id: 'codex-3', vendor: 'codex', model: 'gpt-5.6-terra', state: 'AVAILABLE', reset_eta: null, last_ok_ts: null, consecutive_fails: 0 },
       'coder-cx-1': { agent: 'coder-cx-1', vendor: 'codex', state: 'DEAD' },
@@ -55,6 +55,10 @@ test('Codex 1/2/3 expose independent live quota without codex_home leakage', asy
     const quota = await handleToolCall('aa_quota');
     assert.deepEqual(quota.agents.map((item) => item.account_id), ['codex-1', 'codex-2', 'codex-3']);
     assert.deepEqual(quota.agents.map((item) => item.state), ['COOLDOWN', 'AVAILABLE', 'AVAILABLE']);
+    assert.equal(quota.agents[0].model, 'gpt-5.6-terra');
+    assert.equal(quota.agents[0].chain_length, 1);
+    assert.equal(quota.agents[0].reset_eta, null, 'relative reset hints are not exposed as a current ETA');
+    assert.equal(quota.agents[0].reset_hint, '30m');
     assert.equal(quota.agents.some((item) => item.agent === 'obsolete'), false);
     const publicJson = JSON.stringify({ listed, hierarchy, quota });
     assert.equal(publicJson.includes('codex_home'), false);
@@ -85,6 +89,9 @@ test('known unavailable tiers and transient capacity failures are failover eligi
   assert.equal(shouldSkipKnownState('COOLDOWN'), true);
   assert.equal(shouldSkipKnownState('DEAD'), true);
   assert.equal(shouldSkipKnownState('AVAILABLE'), false);
+  assert.equal(shouldSkipKnownState({ state: 'COOLDOWN', reset_eta: '30m' }), false, 'null expiry is retryable');
+  assert.equal(shouldSkipKnownState({ state: 'COOLDOWN', cooldown_until: '2026-09-07T01:00:00.000Z' }, new Date('2026-09-07T00:00:00.000Z')), true, 'future absolute expiry is skipped');
+  assert.equal(shouldSkipKnownState({ state: 'COOLDOWN', cooldown_until: '2026-09-06T23:00:00.000Z' }, new Date('2026-09-07T00:00:00.000Z')), false, 'expired absolute expiry is retryable');
   assert.equal(shouldFailover('TRANSIENT'), true);
   const route = selectReviewRoute({
     config: { entry: 'pm', agents: { pm: { role: 'orchestrator', chain: [{ vendor: 'claude' }] }, gem: { role: 'worker', chain: [{ vendor: 'antigravity', model: 'Gemini 3.6 Flash (High)' }] } } },

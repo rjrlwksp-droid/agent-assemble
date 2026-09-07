@@ -52,6 +52,8 @@ const MAX_WALL_MS = Number(process.env.AA_MAX_WALL_MS || 1_800_000);
 const IDLE_MS     = Number(process.env.AA_IDLE_MS     || 240_000);
 const HEARTBEAT_MS = 10_000;
 const COLLECT_TIMEOUT_MAX_MS = 120_000;
+const QUOTA_COOLDOWN_DEFAULT_MS = 5 * 60_000;
+const QUOTA_COOLDOWN_MAX_MS = 7 * 24 * 60 * 60_000;
 export const AUTO_COMMIT_MAX_FILES = Number(process.env.AA_AUTOCOMMIT_MAX_FILES || 100);
 export const AUTO_COMMIT_MAX_BYTES = Number(process.env.AA_AUTOCOMMIT_MAX_BYTES || 10 * 1024 * 1024);
 
@@ -425,6 +427,7 @@ function newAvailabilityState(agentId, entry = {}, chainLength = 1) {
     state: 'AVAILABLE',
     cooldown_until: null,
     reset_eta: null,
+    last_verdict: null,
     last_ok_ts: null,
     consecutive_fails: 0,
   };
@@ -505,13 +508,13 @@ export function composeCoderPrompt(task) {
 }
 
 // ─── computeDiff ─────────────────────────────────────────────────────────────
-async function computeDiff(worktree) {
+async function computeDiff(worktree, base = 'HEAD') {
   const run = args => runProc('git', ['-C', worktree, ...args], {
     cwd: worktree, env: process.env, wallMs: 30_000, idleMs: 30_000,
   });
   await run(['add', '-A', '-N', '--', '.', ':!.serena', ':!.agents']);
-  const diff  = await run(['--no-pager', 'diff', 'HEAD', '--', '.', ':!.serena', ':!.agents']);
-  const names = await run(['--no-pager', 'diff', 'HEAD', '--name-only', '--', '.', ':!.serena', ':!.agents']);
+  const diff  = await run(['--no-pager', 'diff', base, '--', '.', ':!.serena', ':!.agents']);
+  const names = await run(['--no-pager', 'diff', base, '--name-only', '--', '.', ':!.serena', ':!.agents']);
   const files = names.stdout.split('\n').map(s => s.trim()).filter(Boolean);
   return { diff: diff.stdout, files };
 }
@@ -689,13 +692,28 @@ async function inspectDestRepo(cwd) {
   };
 }
 
-async function dispatchChainEntry(entry, agentId, task, cwd, sessionId, timerOpts) {
+function composeQuotaContinuationTask(task, continuation, entry) {
+  const changedFiles = continuation.files?.length ? continuation.files.join(', ') : '(inspect git status/diff)';
+  return [
+    '[AA QUOTA CONTINUATION]',
+    `The previous TeamCodex account '${continuation.accountId}' (${continuation.model || 'default model'}) ended with explicit QUOTA_EXHAUSTED and its process has exited.`,
+    `You now own continuation on account '${entry.account_id}' (${entry.model || 'default model'}) in the SAME isolated worktree.`,
+    'Before editing, inspect the existing git status/diff and CHECKPOINT.md if present.',
+    `Existing changed files reported by the source attempt: ${changedFiles}`,
+    'Preserve all existing changes. Do not restart completed work. Continue only the remaining work, then run the original termination command.',
+    '',
+    '[ORIGINAL TASK]',
+    task,
+  ].join('\n');
+}
+
+async function dispatchChainEntry(entry, agentId, task, cwd, sessionId, timerOpts, continuation = null) {
   const { vendor, model, effort, cliModel } = entry;
   const accountSuffix = entry.account_id ? `-${entry.account_id}` : '';
   const tierId = `${agentId}${accountSuffix}-${vendor}-${(model || '').replace(/[^a-zA-Z0-9]/g, '_').slice(0, 20)}`;
   const destBefore = await inspectDestRepo(cwd);
-  const baseCommit = destBefore.head;
-  const coderTask = composeCoderPrompt(task);
+  const baseCommit = continuation?.baseCommit || destBefore.head;
+  const coderTask = composeCoderPrompt(continuation ? composeQuotaContinuationTask(task, continuation, entry) : task);
   const finalize = async dispatched => {
     const destAfter = await inspectDestRepo(cwd);
     const headChanged = Boolean(destBefore.head && destAfter.head && destBefore.head !== destAfter.head);
@@ -704,7 +722,14 @@ async function dispatchChainEntry(entry, agentId, task, cwd, sessionId, timerOpt
     const escapeDetail = escaped
       ? `Isolation escape detected: dest main changed during coder execution (${headChanged ? 'HEAD changed' : 'worktree became dirty'}).`
       : null;
-    return { ...dispatched, baseCommit, escaped, escapeDetail };
+    return {
+      ...dispatched,
+      worktree: continuation?.worktree || dispatched.worktree,
+      branch: continuation?.branch || dispatched.branch,
+      baseCommit,
+      escaped,
+      escapeDetail,
+    };
   };
 
   if (vendor === 'antigravity') {
@@ -729,7 +754,14 @@ async function dispatchChainEntry(entry, agentId, task, cwd, sessionId, timerOpt
       account_pool: entry.account_pool || null,
       teamcodex: CONFIG?.teamcodex || null,
     };
-    return finalize(await dispatchCodex(tierObj, coderTask, cwd, sessionId, computeDiff, timerOpts));
+    const dispatchCwd = continuation?.worktree || cwd;
+    const diffFromOriginalBase = continuation
+      ? worktree => computeDiff(worktree, baseCommit)
+      : computeDiff;
+    return finalize(await dispatchCodex(tierObj, coderTask, dispatchCwd, sessionId, diffFromOriginalBase, {
+      ...timerOpts,
+      inPlace: Boolean(continuation),
+    }));
   }
 
   if (vendor === 'claude') {
@@ -751,8 +783,14 @@ export function shouldFailover(verdict) {
   return ['QUOTA_EXHAUSTED', 'TIMEOUT', 'DEAD', 'SILENT_BAIL', 'TRANSIENT'].includes(verdict);
 }
 
-export function shouldSkipKnownState(state) {
-  return state === 'COOLDOWN' || state === 'DEAD' || state === 'SUNSET';
+export function shouldSkipKnownState(state, now = new Date()) {
+  if (typeof state === 'string') return state === 'COOLDOWN' || state === 'DEAD' || state === 'SUNSET';
+  if (!state) return false;
+  if (state.state === 'DEAD' || state.state === 'SUNSET') return true;
+  if (state.state !== 'COOLDOWN' || !state.cooldown_until) return false;
+  const cooldownUntil = Date.parse(state.cooldown_until);
+  const nowMs = now instanceof Date ? now.getTime() : Date.parse(now);
+  return Number.isFinite(cooldownUntil) && Number.isFinite(nowMs) && cooldownUntil > nowMs;
 }
 
 function verdictToStatus(verdict) {
@@ -764,16 +802,40 @@ function verdictToStatus(verdict) {
   return 'FAILED';
 }
 
+export function quotaCooldownUntil(resetHint, now = new Date()) {
+  const nowMs = now.getTime();
+  let durationMs = QUOTA_COOLDOWN_DEFAULT_MS;
+  const relativeText = String(resetHint || '').trim().replace(/^(?:in|about|approximately)\s+/i, '');
+  const relativePattern = /^(?:(\d+(?:\.\d+)?)\s*(s(?:ec(?:ond)?s?)?|m(?:in(?:ute)?s?)?|h(?:our)?s?|d(?:ay)?s?)\s*)+$/i;
+  if (relativePattern.test(relativeText)) {
+    const components = /(?:(\d+(?:\.\d+)?)\s*(s(?:ec(?:ond)?s?)?|m(?:in(?:ute)?s?)?|h(?:our)?s?|d(?:ay)?s?))/gi;
+    durationMs = 0;
+    for (const match of relativeText.matchAll(components)) {
+      const unit = match[2][0].toLowerCase();
+      const multiplier = unit === 's' ? 1_000 : unit === 'm' ? 60_000 : unit === 'h' ? 3_600_000 : 86_400_000;
+      durationMs += Number(match[1]) * multiplier;
+    }
+  } else if (resetHint) {
+    const absolute = Date.parse(resetHint);
+    if (Number.isFinite(absolute) && absolute > nowMs) durationMs = absolute - nowMs;
+  }
+  durationMs = Math.max(1_000, Math.min(durationMs, QUOTA_COOLDOWN_MAX_MS));
+  return new Date(nowMs + durationMs).toISOString();
+}
+
 function updateAgentState(agentId, entry, verdict, resetHint, state = STATE) {
   const key = accountStateKey(agentId, entry);
   const be = state.agents[key] || (state.agents[key] = newAvailabilityState(agentId, entry));
+  be.last_verdict = verdict;
   if (verdict === 'OK') {
-    be.state = 'AVAILABLE'; be.last_ok_ts = new Date().toISOString(); be.consecutive_fails = 0; be.reset_eta = null;
+    be.state = 'AVAILABLE'; be.last_ok_ts = new Date().toISOString(); be.consecutive_fails = 0; be.reset_eta = null; be.cooldown_until = null;
   } else if (verdict === 'SUNSET') {
     be.state = 'SUNSET';
-  } else if (verdict === 'QUOTA_EXHAUSTED' || verdict === 'TIMEOUT') {
-    be.state = 'COOLDOWN'; be.consecutive_fails += 1; be.reset_eta = resetHint;
-    state.quota_events.push({ ts: new Date().toISOString(), agent: agentId, account_id: entry.account_id || null, verdict, raw: resetHint });
+  } else if (verdict === 'QUOTA_EXHAUSTED') {
+    be.state = 'COOLDOWN'; be.consecutive_fails += 1; be.reset_eta = resetHint; be.cooldown_until = quotaCooldownUntil(resetHint);
+    state.quota_events.push({ ts: new Date().toISOString(), agent: agentId, account_id: entry.account_id || null, verdict, raw: resetHint, cooldown_until: be.cooldown_until });
+  } else if (verdict === 'TIMEOUT') {
+    be.state = 'AVAILABLE'; be.consecutive_fails += 1; be.reset_eta = null; be.cooldown_until = null;
   } else if (verdict === 'DEAD') {
     be.state = 'DEAD'; be.consecutive_fails += 1;
   } else {
@@ -835,7 +897,39 @@ function getQuotaStatus(args) {
     if (targetAgent && agentId !== targetAgent) continue;
     const first = def.chain?.[0] || {};
     const key = accountStateKey(agentId, first);
-    live.push(STATE.agents[key] || newAvailabilityState(agentId, first, def.chain?.length || 1));
+    const chainLength = def.chain?.length || 1;
+    const known = STATE.agents[key] || {};
+    const current = {
+      ...newAvailabilityState(agentId, first, chainLength),
+      ...known,
+      agent: agentId,
+      account_id: first.account_id || null,
+      account_pool: first.account_pool || null,
+      vendor: first.vendor || null,
+      model: first.model || null,
+      chain_length: chainLength,
+    };
+    if (current.state === 'COOLDOWN' && !shouldSkipKnownState(current)) {
+      live.push({
+        ...current,
+        state: 'AVAILABLE',
+        cooldown_until: null,
+        reset_eta: null,
+        reset_hint: current.reset_eta || null,
+        reset_reason: current.cooldown_until
+          ? 'expired cooldown_until; retry allowed'
+          : 'unknown: no absolute cooldown_until; retry allowed',
+      });
+    } else if (current.state === 'COOLDOWN') {
+      live.push({
+        ...current,
+        reset_eta: null,
+        reset_hint: current.reset_eta || null,
+        reset_reason: 'cooldown_until is the authoritative absolute expiry',
+      });
+    } else {
+      live.push(current);
+    }
   }
   if (targetAgent && live.length === 0) return { error: `Agent ${targetAgent} not found in config` };
   return { agents: live };
@@ -960,6 +1054,7 @@ export async function delegateTask(args) {
     : {
       ...current,
       status: 'RUNNING', cwd, agent,
+      controller_pid: current.controller_pid || process.pid,
       created_ts: current.created_ts || new Date().toISOString(),
       phase: current.phase || 'RUNNING_AGENT',
       heartbeat_ts: current.heartbeat_ts || new Date().toISOString(),
@@ -971,6 +1066,8 @@ export async function delegateTask(args) {
   const started = Date.now();
   const chainAttempts = [];
   let last = null;
+  let continuation = null;
+  let continuationUsed = false;
 
   for (let i = 0; i < effectiveChain.length; i++) {
     const entry = effectiveChain[i];
@@ -1016,18 +1113,41 @@ export async function delegateTask(args) {
       break;
     }
 
-    const knownState = STATE.agents?.[accountStateKey(agent, entry)];
-    if (shouldSkipKnownState(knownState?.state)) {
-      const verdict = knownState.state === 'DEAD' ? 'DEAD' : 'QUOTA_EXHAUSTED';
+    const stateKey = accountStateKey(agent, entry);
+    let knownState = STATE.agents?.[stateKey];
+    if (knownState?.state === 'COOLDOWN' && !shouldSkipKnownState(knownState, now)) {
+      updateState(state => {
+        const expired = state.agents?.[stateKey];
+        if (expired?.state === 'COOLDOWN' && !shouldSkipKnownState(expired, now)) {
+          expired.state = 'AVAILABLE';
+          expired.cooldown_until = null;
+          expired.reset_eta = null;
+        }
+      });
+      knownState = STATE.agents?.[stateKey];
+    }
+    if (shouldSkipKnownState(knownState, now)) {
+      const verdict = knownState.state === 'DEAD' ? 'DEAD' : knownState.state === 'SUNSET' ? 'SUNSET' : 'QUOTA_EXHAUSTED';
       const status = verdictToStatus(verdict);
+      const skippedContinuation = continuation
+        && entry.vendor === 'codex'
+        && entry.account_pool === 'teamcodex'
+        && entry.account_id !== continuation.accountId
+        && resolve(continuation.worktree) !== resolve(cwd)
+        ? continuation
+        : null;
+      continuation = skippedContinuation;
+      const preservedDiff = skippedContinuation
+        ? await computeDiff(skippedContinuation.worktree, skippedContinuation.baseCommit)
+        : { diff: '', files: [] };
       const out = {
         result: { code: -1, stdout: '', stderr: `Skipped known ${knownState.state} tier`, timedOut: false, idleTimedOut: false, ms: 0 },
-        worktree: null,
-        branch: null,
+        worktree: skippedContinuation?.worktree || null,
+        branch: skippedContinuation?.branch || null,
         verdict: { verdict, reason: `known ${knownState.state} state; tier not launched`, reset_hint: knownState.reset_eta || null },
-        diffInfo: { diff: '', files: [] },
+        diffInfo: preservedDiff,
         rawTail: '',
-        baseCommit: null,
+        baseCommit: skippedContinuation?.baseCommit || null,
         escaped: false,
         escapeDetail: null,
       };
@@ -1042,11 +1162,19 @@ export async function delegateTask(args) {
         verdict,
         exit_reason: out.verdict.reason,
         reset_hint: out.verdict.reset_hint,
-        worktree: null,
-        branch: null,
+        worktree: skippedContinuation?.worktree || null,
+        branch: skippedContinuation?.branch || null,
         escaped: false,
         escape_detail: null,
         skipped: true,
+        ...(skippedContinuation ? {
+          continuation_role: 'successor',
+          continuation_from_tier: skippedContinuation.tierIndex,
+          continuation_owner_from: skippedContinuation.accountId,
+          continuation_owner_to: entry.account_id,
+          continuation_same_worktree: true,
+          source_process_terminated: skippedContinuation.sourceProcessTerminated,
+        } : {}),
       });
       last = { taskId, status, verdict, entry, out, agent };
       log(`skip unavailable chain[${globalTierIdx}], trying next tier`);
@@ -1066,11 +1194,19 @@ export async function delegateTask(args) {
       });
     if (isKillProtected(providerState)) return providerState.result || { status: providerState.status, task_id: taskId };
 
-    const out = await dispatchChainEntry(entry, agent, task, cwd, sessionId, timerOpts);
+    const continuingHere = continuation
+      && entry.vendor === 'codex'
+      && entry.account_pool === 'teamcodex'
+      && entry.account_id !== continuation.accountId
+      && resolve(continuation.worktree) !== resolve(cwd)
+      ? continuation
+      : null;
+    continuation = null;
+    const out = await dispatchChainEntry(entry, agent, task, cwd, sessionId, timerOpts, continuingHere);
     const verdict = out.verdict.verdict;
     const status = verdictToStatus(verdict);
 
-    chainAttempts.push({
+    const chainAttempt = {
       tier_index: globalTierIdx,
       vendor: entry.vendor,
       account_id: entry.account_id || null,
@@ -1085,7 +1221,16 @@ export async function delegateTask(args) {
       branch: out.branch,
       escaped: out.escaped,
       escape_detail: out.escapeDetail,
-    });
+      ...(continuingHere ? {
+        continuation_role: 'successor',
+        continuation_from_tier: continuingHere.tierIndex,
+        continuation_owner_from: continuingHere.accountId,
+        continuation_owner_to: entry.account_id,
+        continuation_same_worktree: Boolean(out.worktree) && resolve(out.worktree) === resolve(continuingHere.worktree),
+        source_process_terminated: continuingHere.sourceProcessTerminated,
+      } : {}),
+    };
+    chainAttempts.push(chainAttempt);
 
     const willFailover = status !== 'SUCCESS' && shouldFailover(verdict) && i < effectiveChain.length - 1;
     updateState(state => {
@@ -1106,6 +1251,45 @@ export async function delegateTask(args) {
 
     last = { taskId, status, verdict, entry, out, agent };
 
+    const nextEntry = effectiveChain[i + 1];
+    const sourceProcessTerminated = Number.isInteger(out.result.code)
+      && !out.result.timedOut
+      && !out.result.idleTimedOut;
+    const canContinueQuota = verdict === 'QUOTA_EXHAUSTED'
+      && sourceProcessTerminated
+      && !out.escaped
+      && out.worktree
+      && out.branch
+      && out.baseCommit
+      && resolve(out.worktree) !== resolve(cwd)
+      && entry.vendor === 'codex'
+      && entry.account_pool === 'teamcodex'
+      && nextEntry?.vendor === 'codex'
+      && nextEntry?.account_pool === 'teamcodex'
+      && nextEntry?.account_id
+      && nextEntry.account_id !== entry.account_id
+      && !isSunset(nextEntry, now);
+    if (canContinueQuota) {
+      Object.assign(chainAttempt, {
+        continuation_role: 'source',
+        continuation_to_tier: globalTierIdx + 1,
+        continuation_owner_from: entry.account_id,
+        continuation_owner_to: nextEntry.account_id,
+        source_process_terminated: true,
+      });
+      continuation = {
+        worktree: out.worktree,
+        branch: out.branch,
+        baseCommit: out.baseCommit,
+        files: out.diffInfo.files,
+        tierIndex: globalTierIdx,
+        accountId: entry.account_id,
+        model: entry.model || null,
+        sourceProcessTerminated: true,
+      };
+      continuationUsed = true;
+    }
+
     if (status === 'SUCCESS') break;
     if (!shouldFailover(verdict)) break;
     if (i < effectiveChain.length - 1) {
@@ -1115,7 +1299,10 @@ export async function delegateTask(args) {
 
   if (!last) return { error: 'No chain entries available.' };
 
-  const { out, status, entry } = last;
+  const { out, status: terminalStatus, verdict: terminalVerdict, entry } = last;
+  const status = continuationUsed && terminalVerdict === 'QUOTA_EXHAUSTED' && out.diffInfo.files.length > 0
+    ? 'PARTIAL'
+    : terminalStatus;
   updateTaskState(taskId, current => isKillProtected(current)
     ? current
     : { ...current, phase: 'FINALIZING', heartbeat_ts: new Date().toISOString(), updated_ts: new Date().toISOString() });
@@ -1138,6 +1325,7 @@ export async function delegateTask(args) {
 
   const result = {
     status,
+    verdict: terminalVerdict,
     task_id: taskId,
     agent,
     vendor_used: entry.vendor,
@@ -1169,7 +1357,9 @@ export async function delegateTask(args) {
     raw_tail: out.rawTail,
     note: `${escaped ? 'WARNING: 격리 이탈 감지: 코더 실행 중 dest main 이 변경됨. ' : ''}${status === 'SUCCESS'
       ? 'Task completed. Review file_diff, then run merge_cmd (aa-recover) to keep isolated changes.'
-      : chainAttempts.length > 1
+      : status === 'PARTIAL'
+        ? 'All continuation tiers exhausted quota. Partial changes are preserved in the original isolated worktree.'
+        : chainAttempts.length > 1
         ? `All ${chainAttempts.length} chain tiers failed. See chain_attempts for details.`
         : 'Task failed. Inspect raw_tail and exit_reason for details.'}`,
   };
@@ -1269,6 +1459,7 @@ function startBackgroundTask(args) {
   updateTaskState(taskId, {
     status: 'RUNNING',
     phase: 'QUEUED',
+    controller_pid: process.pid,
     heartbeat_ts: createdTs,
     active_vendor: null,
     active_model: null,
@@ -1364,6 +1555,7 @@ async function startSteerableTask(task) {
   updateTaskState(taskId, {
     status: 'RUNNING',
     phase: 'QUEUED',
+    controller_pid: process.pid,
     heartbeat_ts: createdTs,
     active_vendor: startEntry.vendor || 'codex',
     active_account_id: startEntry.account_id || null,
@@ -1544,12 +1736,21 @@ function elapsedMs(task) {
 
 function taskSummary(taskId, task) {
   const heartbeatAt = Date.parse(task.heartbeat_ts || '');
+  const workerPid = Number.isInteger(Number(task.pid)) && Number(task.pid) > 0 ? Number(task.pid) : null;
+  const controllerPid = Number.isInteger(Number(task.controller_pid)) && Number(task.controller_pid) > 0 ? Number(task.controller_pid) : null;
+  const liveness = workerPid ? (isProcessAlive(workerPid) ? 'alive' : 'dead') : 'unknown';
   return {
     task_id: taskId,
     status: task.status,
     agent: task.agent,
     elapsed_ms: elapsedMs(task),
     pid: task.pid || null,
+    controller_pid: task.controller_pid || null,
+    liveness,
+    liveness_reason: workerPid
+      ? (liveness === 'alive' ? 'worker pid is alive' : 'worker pid is not alive')
+      : 'RUNNING task has no worker pid; age is not evidence of death and status is preserved',
+    controller_liveness: controllerPid ? (isProcessAlive(controllerPid) ? 'alive' : 'dead') : 'unknown',
     phase: task.phase || null,
     heartbeat_ts: task.heartbeat_ts || null,
     heartbeat_age_ms: Number.isFinite(heartbeatAt) ? Math.max(0, Date.now() - heartbeatAt) : null,
@@ -1680,6 +1881,16 @@ function startTaskHeartbeat(taskId) {
   return () => clearInterval(timer);
 }
 
+export function appServerCompletionStatus(waitRes = {}) {
+  if (waitRes.error) return 'FAILED';
+  if (waitRes.timedOut) return 'TIMEOUT';
+  if (!waitRes.completed) return 'FAILED';
+  const providerStatus = String(waitRes.status || '').toLowerCase();
+  if (!providerStatus || providerStatus === 'completed' || providerStatus === 'success' || providerStatus === 'succeeded') return 'SUCCESS';
+  if (providerStatus === 'cancelled' || providerStatus === 'canceled') return 'CANCELLED';
+  return 'FAILED';
+}
+
 async function runBackgroundTask(taskId) {
   const task = loadState().tasks?.[taskId];
   if (!task) throw new Error(`Unknown background task_id: ${taskId}`);
@@ -1728,10 +1939,10 @@ async function runBackgroundTask(taskId) {
 
       updateTaskState(taskId, current => {
         if (isKillProtected(current)) return current;
-        const status = waitRes.completed ? 'SUCCESS' : (waitRes.timedOut ? 'TIMEOUT' : 'FAILED');
+        const status = appServerCompletionStatus(waitRes);
         return {
           ...current,
-          status: waitRes.error ? 'FAILED' : status,
+          status,
           phase: 'COMPLETED',
           ended_ts: new Date().toISOString(),
           updated_ts: new Date().toISOString(),
@@ -2412,7 +2623,7 @@ async function fastReviewTask(args, internalCtx = null) {
 
   updateTaskState(taskId, {
     status: 'RUNNING', cwd, review_target: target,
-    agent: agentId, kind: 'review',
+    agent: agentId, kind: 'review', controller_pid: process.pid,
     created_ts: new Date().toISOString(), attempts: 0,
   });
 
