@@ -8,7 +8,22 @@ document.addEventListener('DOMContentLoaded', () => {
   const globalErrorText = document.getElementById('global-error-text');
   const btnRefresh = document.getElementById('btn-refresh');
 
+  const resetModal = document.getElementById('reset-modal');
+  const modalAccountLabel = document.getElementById('modal-account-label');
+  const modalAccountId = document.getElementById('modal-account-id');
+  const modalAvailableCount = document.getElementById('modal-available-count');
+  const modalLoading = document.getElementById('modal-loading');
+  const modalContent = document.getElementById('modal-content');
+  const modalErrorMessage = document.getElementById('modal-error-message');
+  const modalBtnConfirm = document.getElementById('modal-btn-confirm');
+  const modalBtnCancel = document.getElementById('modal-btn-cancel');
+  const modalBtnClose = document.getElementById('modal-btn-close');
+
   let currentData = null;
+  let currentPrepareState = null;
+  let isSubmitting = false;
+  let lastDeepLinkHash = '';
+  let prepareGeneration = 0;
 
   function escapeHtml(str) {
     if (str === null || str === undefined) return '';
@@ -18,6 +33,22 @@ document.addEventListener('DOMContentLoaded', () => {
       .replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;')
       .replace(/'/g, '&#39;');
+  }
+
+  function getAccountId(acc) {
+    if (typeof acc === 'string') {
+      const str = acc.trim().toLowerCase();
+      if (/^codex[\s-]1$/i.test(str) || str === '1') return 'codex-1';
+      if (/^codex[\s-]2$/i.test(str) || str === '2') return 'codex-2';
+      if (/^codex[\s-]3$/i.test(str) || str === '3') return 'codex-3';
+      return str.replace(/\s+/g, '-');
+    }
+    if (acc && acc.accountId) return String(acc.accountId);
+    const name = ((acc && acc.name) || '').trim().toLowerCase();
+    if (/^codex[\s-]1$/i.test(name) || name === '1') return 'codex-1';
+    if (/^codex[\s-]2$/i.test(name) || name === '2') return 'codex-2';
+    if (/^codex[\s-]3$/i.test(name) || name === '3') return 'codex-3';
+    return name.replace(/\s+/g, '-');
   }
 
   async function fetchStatus() {
@@ -33,6 +64,7 @@ document.addEventListener('DOMContentLoaded', () => {
       const data = await response.json();
       currentData = data;
       render(data);
+      handleDeepLink();
     } catch (err) {
       showError(`Failed to fetch status: ${err.message}`);
     } finally {
@@ -176,21 +208,256 @@ document.addEventListener('DOMContentLoaded', () => {
       const safeName = escapeHtml(acc.name);
       const safeStatus = escapeHtml(acc.status);
       const safePriority = escapeHtml(acc.priority);
+      const accountId = getAccountId(acc);
+      const safeAccountId = escapeHtml(accountId);
 
       return `
-        <div class="account-card ${isRouted ? 'routed' : ''}">
+        <div class="account-card ${isRouted ? 'routed' : ''}" data-account-id="${safeAccountId}">
           <div class="card-header">
             <div class="account-title-group">
               <div class="account-name">${safeName}</div>
               ${isRouted ? '<span class="routing-indicator">● ACTIVE ROUTE</span>' : ''}
             </div>
-            <span class="badge ${escapeHtml(statusBadgeClass)}">${safeStatus} (P${safePriority})</span>
+            <div class="card-header-actions">
+              <span class="badge ${escapeHtml(statusBadgeClass)}">${safeStatus} (P${safePriority})</span>
+              <button class="btn-reset" data-account-id="${safeAccountId}" aria-label="${safeName} 리셋" title="${safeName} 리셋">리셋</button>
+            </div>
           </div>
           ${quotaContent}
         </div>
       `;
     }).join('');
   }
+
+  // --- Modal & Reset Flow Functions ---
+  function showModalLoading() {
+    modalLoading.classList.remove('hidden');
+    modalContent.classList.add('hidden');
+    modalErrorMessage.classList.add('hidden');
+    modalErrorMessage.className = 'alert alert-error hidden';
+    modalBtnConfirm.disabled = true;
+    modalBtnConfirm.textContent = '크레딧 1개 사용';
+    modalBtnCancel.disabled = false;
+    modalBtnCancel.textContent = '취소';
+  }
+
+  function showModalReady() {
+    modalLoading.classList.add('hidden');
+    modalContent.classList.remove('hidden');
+    modalErrorMessage.classList.add('hidden');
+    modalBtnConfirm.disabled = false;
+    modalBtnConfirm.textContent = '크레딧 1개 사용';
+    modalBtnCancel.disabled = false;
+    modalBtnCancel.textContent = '취소';
+  }
+
+  function showModalError(msg) {
+    modalLoading.classList.add('hidden');
+    modalContent.classList.remove('hidden');
+    modalErrorMessage.className = 'alert alert-error';
+    modalErrorMessage.textContent = msg;
+    modalErrorMessage.classList.remove('hidden');
+    modalBtnConfirm.disabled = true;
+    modalBtnCancel.disabled = false;
+  }
+
+  function closeModal() {
+    if (isSubmitting) return;
+    prepareGeneration++;
+    if (resetModal) resetModal.classList.add('hidden');
+    currentPrepareState = null;
+  }
+
+  async function openResetPrepare(accountId) {
+    if (!accountId || isSubmitting) return;
+
+    const currentGen = ++prepareGeneration;
+    currentPrepareState = null;
+
+    if (modalAccountLabel) modalAccountLabel.textContent = accountId.replace('codex-', 'Codex ');
+    if (modalAccountId) modalAccountId.textContent = accountId;
+    if (modalAvailableCount) modalAvailableCount.textContent = '알 수 없음';
+
+    document.querySelectorAll('.account-card').forEach(card => {
+      if (card.getAttribute('data-account-id') === accountId) {
+        card.classList.add('card-reset-highlight');
+      } else {
+        card.classList.remove('card-reset-highlight');
+      }
+    });
+
+    if (resetModal) resetModal.classList.remove('hidden');
+    showModalLoading();
+    if (modalBtnCancel) modalBtnCancel.focus();
+
+    try {
+      const res = await fetch('/api/reset/prepare', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Quota-Reset': '1'
+        },
+        body: JSON.stringify({ accountId })
+      });
+
+      const data = await res.json().catch(() => null);
+
+      if (currentGen !== prepareGeneration) return;
+
+      if (!res.ok || !data || !data.ok) {
+        currentPrepareState = null;
+        if (modalAvailableCount && Number.isInteger(data?.availableCount) && data.availableCount >= 0) modalAvailableCount.textContent = String(data.availableCount);
+        const errorMsg = (data && data.error) ? data.error : `HTTP Error ${res.status}`;
+        showModalError(`리셋 준비 실패: ${errorMsg}`);
+        return;
+      }
+
+      currentPrepareState = {
+        accountId: data.accountId || accountId,
+        confirmationId: data.confirmationId,
+        accountLabel: data.accountLabel || data.title || accountId,
+        availableCount: data.availableCount
+      };
+
+      if (modalAccountLabel) modalAccountLabel.textContent = currentPrepareState.accountLabel;
+      if (modalAccountId) modalAccountId.textContent = currentPrepareState.accountId;
+
+      if (modalAvailableCount) {
+        if (currentPrepareState.availableCount === null || currentPrepareState.availableCount === undefined) {
+          modalAvailableCount.textContent = '알 수 없음';
+        } else {
+          modalAvailableCount.textContent = String(currentPrepareState.availableCount);
+        }
+      }
+
+      showModalReady();
+      if (modalBtnConfirm) modalBtnConfirm.focus();
+    } catch (err) {
+      if (currentGen !== prepareGeneration) return;
+      currentPrepareState = null;
+      showModalError(`네트워크 오류: ${err.message}`);
+    }
+  }
+
+  async function confirmReset() {
+    if (!currentPrepareState || !currentPrepareState.confirmationId || isSubmitting) return;
+
+    const snapshot = {
+      accountId: currentPrepareState.accountId,
+      confirmationId: currentPrepareState.confirmationId
+    };
+
+    isSubmitting = true;
+    modalBtnConfirm.disabled = true;
+    modalBtnCancel.disabled = true;
+    modalBtnConfirm.textContent = '처리 중...';
+
+    try {
+      const res = await fetch('/api/reset/consume', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Quota-Reset': '1'
+        },
+        body: JSON.stringify({
+          accountId: snapshot.accountId,
+          confirmationId: snapshot.confirmationId
+        })
+      });
+
+      let data = null;
+      try {
+        data = await res.json();
+      } catch (_) {
+        data = null;
+      }
+
+      if (!data || !res.ok || !data.ok || data.uncertain) {
+        isSubmitting = false;
+        modalBtnConfirm.textContent = '크레딧 1개 사용';
+        modalBtnConfirm.disabled = true;
+        modalBtnCancel.disabled = false;
+        modalBtnCancel.textContent = '닫기';
+
+        if (data && data.uncertain) {
+          showModalError(`처리 상태 불확실: ${data.error || '결과를 확인할 수 없습니다.'}`);
+        } else if (!data) {
+          showModalError('처리 상태 불확실: 응답 파싱 실패 (결과를 확인할 수 없습니다.)');
+        } else if (res.status >= 500) {
+          showModalError(`처리 상태 불확실: 서버 오류 (HTTP ${res.status})`);
+        } else {
+          const errorMsg = (data && data.error) ? data.error : `HTTP Error ${res.status}`;
+          showModalError(`리셋 실패: ${errorMsg}`);
+        }
+        return;
+      }
+
+      isSubmitting = false;
+      modalLoading.classList.add('hidden');
+      modalContent.classList.remove('hidden');
+      modalErrorMessage.className = 'alert alert-success';
+      modalErrorMessage.textContent = `리셋 성공! (변경 전: ${data.beforeCount ?? '--'}, 변경 후: ${data.afterCount ?? '--'})`;
+      modalBtnConfirm.textContent = '완료';
+      modalErrorMessage.classList.remove('hidden');
+
+      modalBtnConfirm.disabled = true;
+      modalBtnCancel.textContent = '닫기';
+      modalBtnCancel.disabled = false;
+
+      fetchStatus();
+    } catch (err) {
+      isSubmitting = false;
+      modalBtnConfirm.textContent = '크레딧 1개 사용';
+      modalBtnConfirm.disabled = true;
+      modalBtnCancel.disabled = false;
+      modalBtnCancel.textContent = '닫기';
+      showModalError(`처리 상태 불확실: 네트워크 오류 (${err.message})`);
+    }
+  }
+
+  function handleDeepLink() {
+    if (isSubmitting) return;
+    const hash = window.location.hash || '';
+    if (!hash || hash === lastDeepLinkHash) return;
+
+    const match = hash.match(/#reset=(codex-[123])/i);
+    if (match) {
+      lastDeepLinkHash = hash;
+      const targetId = match[1].toLowerCase();
+      openResetPrepare(targetId);
+    }
+  }
+
+  window.addEventListener('hashchange', () => {
+    if (isSubmitting) return;
+    lastDeepLinkHash = '';
+    handleDeepLink();
+  });
+
+  container.addEventListener('click', (e) => {
+    const btn = e.target.closest('.btn-reset');
+    if (btn) {
+      const accountId = btn.getAttribute('data-account-id');
+      if (accountId) {
+        openResetPrepare(accountId);
+      }
+    }
+  });
+
+  if (modalBtnConfirm) modalBtnConfirm.addEventListener('click', confirmReset);
+  if (modalBtnCancel) modalBtnCancel.addEventListener('click', closeModal);
+  if (modalBtnClose) modalBtnClose.addEventListener('click', closeModal);
+  if (resetModal) {
+    resetModal.addEventListener('click', (e) => {
+      if (e.target === resetModal) closeModal();
+    });
+  }
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && resetModal && !resetModal.classList.contains('hidden')) {
+      closeModal();
+    }
+  });
 
   btnRefresh.addEventListener('click', fetchStatus);
 

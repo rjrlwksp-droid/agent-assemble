@@ -219,9 +219,11 @@ function New-QuotaIconBitmap {
         $FiveHourUsed
     )
 
-    $bitmap = New-Object Drawing.Bitmap 64, 64
+    $bitmap = New-Object Drawing.Bitmap 256, 256
     $graphics = [Drawing.Graphics]::FromImage($bitmap)
-    $graphics.SmoothingMode = [Drawing.Drawing2D.SmoothingMode]::AntiAlias
+    $graphics.SmoothingMode = [Drawing.Drawing2D.SmoothingMode]::HighQuality
+    $graphics.PixelOffsetMode = [Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+    $graphics.TextRenderingHint = [Drawing.Text.TextRenderingHint]::AntiAliasGridFit
     $graphics.Clear([Drawing.Color]::Transparent)
 
     $wUsed = ConvertTo-NullablePercentage $WeeklyUsed
@@ -232,53 +234,53 @@ function New-QuotaIconBitmap {
 
     $backgroundColor = if ($isUnknown) { [Drawing.Color]::FromArgb(255, 60, 60, 64) } else { [Drawing.Color]::FromArgb(255, 18, 18, 22) }
     $background = New-Object Drawing.SolidBrush $backgroundColor
-    $graphics.FillEllipse($background, 1, 1, 62, 62)
+    $graphics.FillEllipse($background, 4, 4, 248, 248)
 
-    $outerTrackPen = New-Object Drawing.Pen ([Drawing.Color]::FromArgb(50, 255, 255, 255)), 5.5
-    $innerTrackPen = New-Object Drawing.Pen ([Drawing.Color]::FromArgb(40, 255, 255, 255)), 4.5
-    $graphics.DrawEllipse($outerTrackPen, 3.5, 3.5, 57, 57)
-    $graphics.DrawEllipse($innerTrackPen, 11.5, 11.5, 41, 41)
+    $outerTrackPen = New-Object Drawing.Pen ([Drawing.Color]::FromArgb(50, 255, 255, 255)), 22
+    $innerTrackPen = New-Object Drawing.Pen ([Drawing.Color]::FromArgb(40, 255, 255, 255)), 18
+    $graphics.DrawEllipse($outerTrackPen, 14, 14, 228, 228)
+    $graphics.DrawEllipse($innerTrackPen, 46, 46, 164, 164)
 
     if ($null -ne $wRem) {
-        $weeklyPen = New-Object Drawing.Pen ([Drawing.Color]::FromArgb(255, 239, 68, 68)), 5.5
+        $weeklyPen = New-Object Drawing.Pen ([Drawing.Color]::FromArgb(255, 239, 68, 68)), 22
         $sweepWeekly = [float](360.0 * $wRem / 100.0)
         if ($sweepWeekly -gt 0) {
-            $graphics.DrawArc($weeklyPen, 3.5, 3.5, 57, 57, -90, $sweepWeekly)
+            $graphics.DrawArc($weeklyPen, 14, 14, 228, 228, -90, $sweepWeekly)
         }
         $weeklyPen.Dispose()
     }
 
     if ($null -ne $fRem) {
-        $fiveHourPen = New-Object Drawing.Pen ([Drawing.Color]::FromArgb(180, 250, 204, 21)), 4.5
+        $fiveHourPen = New-Object Drawing.Pen ([Drawing.Color]::FromArgb(180, 250, 204, 21)), 18
         $sweepFiveHour = [float](360.0 * $fRem / 100.0)
         if ($sweepFiveHour -gt 0) {
-            $graphics.DrawArc($fiveHourPen, 11.5, 11.5, 41, 41, -90, $sweepFiveHour)
+            $graphics.DrawArc($fiveHourPen, 46, 46, 164, 164, -90, $sweepFiveHour)
         }
         $fiveHourPen.Dispose()
     }
 
-    $logoPen = New-Object Drawing.Pen ([Drawing.Color]::FromArgb(245, 255, 255, 255)), 3.2
+    $logoPen = New-Object Drawing.Pen ([Drawing.Color]::FromArgb(245, 255, 255, 255)), 12.8
     $logoPen.StartCap = [Drawing.Drawing2D.LineCap]::Round
     $logoPen.EndCap = [Drawing.Drawing2D.LineCap]::Round
     foreach ($angle in 0, 60, 120, 180, 240, 300) {
         $state = $graphics.Save()
-        $graphics.TranslateTransform(32, 32)
+        $graphics.TranslateTransform(128, 128)
         $graphics.RotateTransform($angle)
-        $graphics.DrawArc($logoPen, -4, -11, 8, 17, 205, 230)
+        $graphics.DrawArc($logoPen, -16, -44, 32, 68, 205, 230)
         $graphics.Restore($state)
     }
 
     $badgeBg = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(255, 245, 245, 245))
-    $badgeBorderPen = New-Object Drawing.Pen ([Drawing.Color]::FromArgb(255, 24, 24, 27)), 1.5
-    $graphics.FillEllipse($badgeBg, 42, 2, 20, 20)
-    $graphics.DrawEllipse($badgeBorderPen, 42, 2, 20, 20)
+    $badgeBorderPen = New-Object Drawing.Pen ([Drawing.Color]::FromArgb(255, 24, 24, 27)), 6.0
+    $graphics.FillEllipse($badgeBg, 168, 8, 80, 80)
+    $graphics.DrawEllipse($badgeBorderPen, 168, 8, 80, 80)
 
     $numberBrush = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(255, 24, 24, 27))
-    $numberFont = New-Object Drawing.Font 'Segoe UI', 12, ([Drawing.FontStyle]::Bold), ([Drawing.GraphicsUnit]::Pixel)
+    $numberFont = New-Object Drawing.Font 'Segoe UI', 48, ([Drawing.FontStyle]::Bold), ([Drawing.GraphicsUnit]::Pixel)
     $numberFormat = New-Object Drawing.StringFormat
     $numberFormat.Alignment = [Drawing.StringAlignment]::Center
     $numberFormat.LineAlignment = [Drawing.StringAlignment]::Center
-    $graphics.DrawString([string]$AccountNumber, $numberFont, $numberBrush, (New-Object Drawing.RectangleF 42, 2, 20, 20), $numberFormat)
+    $graphics.DrawString([string]$AccountNumber, $numberFont, $numberBrush, (New-Object Drawing.RectangleF 168, 8, 80, 80), $numberFormat)
 
     foreach ($item in @($background, $outerTrackPen, $innerTrackPen, $logoPen, $badgeBg, $badgeBorderPen, $numberBrush, $numberFont, $numberFormat)) {
         $item.Dispose()
@@ -297,8 +299,10 @@ function New-ScaledQuotaIconBitmap {
     $master = New-QuotaIconBitmap -AccountNumber $AccountNumber -WeeklyUsed $WeeklyUsed -FiveHourUsed $FiveHourUsed
     $scaled = New-Object Drawing.Bitmap $Size, $Size
     $g = [Drawing.Graphics]::FromImage($scaled)
-    $g.SmoothingMode = [Drawing.Drawing2D.SmoothingMode]::AntiAlias
+    $g.SmoothingMode = [Drawing.Drawing2D.SmoothingMode]::HighQuality
     $g.InterpolationMode = [Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+    $g.PixelOffsetMode = [Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+    $g.CompositingQuality = [Drawing.Drawing2D.CompositingQuality]::HighQuality
     $g.Clear([Drawing.Color]::Transparent)
     $g.DrawImage($master, 0, 0, $Size, $Size)
     $g.Dispose()
@@ -315,14 +319,23 @@ if ($PreviewPath) {
     $accounts = @(ConvertTo-WidgetAccounts $status)
 
     $iconSize = 52
+    $btnHeight = 20
     $gap = 12
     $padding = 10
     $canvasWidth = $padding * 2 + $iconSize * 3 + $gap * 2
-    $canvasHeight = $padding * 2 + $iconSize
+    $canvasHeight = $padding * 2 + $iconSize + $btnHeight + 4
     $canvas = New-Object Drawing.Bitmap $canvasWidth, $canvasHeight
     $g = [Drawing.Graphics]::FromImage($canvas)
     $g.SmoothingMode = [Drawing.Drawing2D.SmoothingMode]::AntiAlias
     $g.Clear([Drawing.Color]::FromArgb(255, 32, 32, 36))
+
+    $btnFont = New-Object Drawing.Font 'Segoe UI', 9, ([Drawing.FontStyle]::Bold), ([Drawing.GraphicsUnit]::Pixel)
+    $btnBrush = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(255, 192, 132, 252))
+    $btnBgBrush = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(255, 30, 41, 59))
+    $btnBorderPen = New-Object Drawing.Pen ([Drawing.Color]::FromArgb(255, 120, 80, 180)), 1
+    $sf = New-Object Drawing.StringFormat
+    $sf.Alignment = [Drawing.StringAlignment]::Center
+    $sf.LineAlignment = [Drawing.StringAlignment]::Center
 
     for ($i = 0; $i -lt $accounts.Count; $i++) {
         $account = $accounts[$i]
@@ -330,7 +343,19 @@ if ($PreviewPath) {
         $icon = New-ScaledQuotaIconBitmap -AccountNumber $account.Number -WeeklyUsed (Get-UsedPercent $account.Weekly) -FiveHourUsed (Get-UsedPercent $account.FiveHour) -Size $iconSize
         $g.DrawImage($icon, $x, $padding, $iconSize, $iconSize)
         $icon.Dispose()
+
+        $btnY = $padding + $iconSize + 2
+        $rect = New-Object Drawing.RectangleF $x, $btnY, $iconSize, $btnHeight
+        $g.FillRectangle($btnBgBrush, $rect)
+        $g.DrawRectangle($btnBorderPen, $x, $btnY, $iconSize, $btnHeight)
+        $g.DrawString('리셋', $btnFont, $btnBrush, $rect, $sf)
     }
+
+    $btnFont.Dispose()
+    $btnBrush.Dispose()
+    $btnBgBrush.Dispose()
+    $btnBorderPen.Dispose()
+    $sf.Dispose()
 
     $directory = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($PreviewPath))
     if (-not [IO.Directory]::Exists($directory)) { [void][IO.Directory]::CreateDirectory($directory) }
@@ -359,10 +384,11 @@ if (-not $createdNewMutex) {
 Assert-LocalUrl -Value $DashboardUrl
 
 $iconSize = 52
+$btnHeight = 20
 $gap = 10
 $padding = 8
 $formWidth = $padding * 2 + $iconSize * 3 + $gap * 2
-$formHeight = $padding * 2 + $iconSize
+$formHeight = $padding * 2 + $iconSize + $btnHeight + 4
 
 $form = New-Object Windows.Forms.Form
 $form.FormBorderStyle = [Windows.Forms.FormBorderStyle]::None
@@ -370,8 +396,8 @@ $form.ShowInTaskbar = $false
 $form.TopMost = $true
 $form.StartPosition = [Windows.Forms.FormStartPosition]::Manual
 $form.Size = New-Object Drawing.Size $formWidth, $formHeight
-$form.BackColor = [Drawing.Color]::FromArgb(255, 0, 255, 0)
-$form.TransparencyKey = [Drawing.Color]::FromArgb(255, 0, 255, 0)
+$form.BackColor = [Drawing.Color]::FromArgb(255, 1, 1, 1)
+$form.TransparencyKey = [Drawing.Color]::FromArgb(255, 1, 1, 1)
 
 $form.Text = 'Codex Quota Widget'
 
@@ -382,9 +408,19 @@ $initialLeft = if ($null -ne $Left) { $Left } else { $defaultLeft }
 $initialTop = if ($null -ne $Top) { $Top } else { $defaultTop }
 $form.Location = New-Object Drawing.Point $initialLeft, $initialTop
 
+$baseUrl = $DashboardUrl.TrimEnd('/')
+
 $contextMenu = New-Object Windows.Forms.ContextMenuStrip
+$reset1Item = $contextMenu.Items.Add('Reset Codex 1')
+$reset2Item = $contextMenu.Items.Add('Reset Codex 2')
+$reset3Item = $contextMenu.Items.Add('Reset Codex 3')
+[void]$contextMenu.Items.Add('-')
 $openItem = $contextMenu.Items.Add('Open dashboard')
 $exitItem = $contextMenu.Items.Add('Exit')
+
+$reset1Item.add_Click({ Start-Process -FilePath "$baseUrl/#reset=codex-1" })
+$reset2Item.add_Click({ Start-Process -FilePath "$baseUrl/#reset=codex-2" })
+$reset3Item.add_Click({ Start-Process -FilePath "$baseUrl/#reset=codex-3" })
 $openItem.add_Click({ Start-Process -FilePath $DashboardUrl })
 $exitItem.add_Click({ [Windows.Forms.Application]::ExitThread() })
 $form.ContextMenuStrip = $contextMenu
@@ -436,6 +472,22 @@ for ($i = 0; $i -lt 3; $i++) {
     $pictureBox.add_MouseUp($dragMouseUp)
     $form.Controls.Add($pictureBox)
     $script:pictureBoxes += [pscustomobject]@{ Number = $number; PictureBox = $pictureBox }
+
+    $resetBtn = New-Object Windows.Forms.Button
+    $resetBtn.Text = '리셋'
+    $resetBtn.Size = New-Object Drawing.Size $iconSize, $btnHeight
+    $resetBtn.Location = New-Object Drawing.Point ($padding + $i * ($iconSize + $gap)), ($padding + $iconSize + 2)
+    $resetBtn.FlatStyle = [Windows.Forms.FlatStyle]::Flat
+    $resetBtn.FlatAppearance.BorderSize = 1
+    $resetBtn.FlatAppearance.BorderColor = [Drawing.Color]::FromArgb(255, 120, 80, 180)
+    $resetBtn.BackColor = [Drawing.Color]::FromArgb(255, 30, 41, 59)
+    $resetBtn.ForeColor = [Drawing.Color]::FromArgb(255, 192, 132, 252)
+    $resetBtn.Font = New-Object Drawing.Font 'Segoe UI', 8, ([Drawing.FontStyle]::Bold)
+    $resetBtn.Cursor = [Windows.Forms.Cursors]::Hand
+    $resetBtn.ContextMenuStrip = $contextMenu
+    $resetBtn.Tag = "$baseUrl/#reset=codex-$number"
+    $resetBtn.add_Click({ param($sender, $e) Start-Process -FilePath $sender.Tag })
+    $form.Controls.Add($resetBtn)
 }
 
 function Update-WidgetIcons {

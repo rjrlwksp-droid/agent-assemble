@@ -2,11 +2,14 @@ import http from 'node:http';
 import { readFileSync, existsSync } from 'node:fs';
 import { join, dirname, extname, resolve, relative, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createResetHandlers } from './reset-credits.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 const PUBLIC_DIR = join(__dirname, 'public');
 const MAX_UPSTREAM_BODY_SIZE = 64 * 1024; // 64 KiB
+const MAX_RESET_BODY_SIZE = 4 * 1024; // 4 KiB, generous for {accountId, confirmationId}
+const RESET_HEADER = 'x-quota-reset';
 
 export const DEFAULT_UPSTREAM = 'http://127.0.0.1:3457/teamclaude/status';
 
@@ -364,6 +367,73 @@ function fetchUpstreamStatus(upstreamUrl, timeoutMs = 3000) {
   });
 }
 
+/**
+ * Reads a request body up to a bounded size. Rejects once the limit is
+ * exceeded instead of buffering an unbounded amount of attacker-controlled
+ * data.
+ */
+function readBoundedBody(req, maxSize) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    let body = '';
+    let total = 0;
+    let done = false;
+
+    let oversized = false;
+
+    req.on('data', (chunk) => {
+      if (done) return;
+      total += chunk.length;
+      if (total > maxSize) {
+        // Stop accumulating (bounded memory) but keep draining the socket so
+        // the client's request completes normally and our error response
+        // below can still be flushed instead of racing a destroyed socket.
+        oversized = true;
+        return;
+      }
+      body += chunk;
+    });
+
+    req.on('end', () => {
+      if (done) return;
+      done = true;
+      if (oversized) {
+        rejectPromise(new Error(`Request body exceeded size limit of ${maxSize} bytes`));
+        return;
+      }
+      resolvePromise(body);
+    });
+
+    req.on('error', (err) => {
+      if (done) return;
+      done = true;
+      rejectPromise(err);
+    });
+  });
+}
+
+/**
+ * Strict same-origin + Host loopback guard for the reset-credit endpoints.
+ * The Host header must exactly match this server's own loopback host:port;
+ * an Origin header, if present, must exactly match the corresponding
+ * http:// origin. Requests without an Origin header (e.g. same-process
+ * tooling, curl) are allowed through the Host check alone -- browsers
+ * sending the mandatory X-Quota-Reset header trigger a CORS preflight that
+ * this server does not answer with any Access-Control-Allow-Origin, so
+ * cross-site browser requests are rejected before they ever reach here.
+ * A Sec-Fetch-Site header, if present, must be 'same-origin' or 'none'
+ * (missing entirely for non-browser clients); 'cross-site'/'same-site' are
+ * refused outright as an additional, independent cross-site guard.
+ */
+function isTrustedResetRequest(req, boundHost, actualPort) {
+  const expectedHost = `${boundHost}:${actualPort}`;
+  if (req.headers.host !== expectedHost) return false;
+  const origin = req.headers.origin;
+  if (origin !== undefined && origin !== `http://${expectedHost}`) return false;
+  const sfs = req.headers['sec-fetch-site'];
+  if (sfs !== undefined && sfs !== 'same-origin' && sfs !== 'none') return false;
+  return true;
+}
+
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
@@ -381,7 +451,8 @@ const MIME_TYPES = {
 export function startServer({
   host = '127.0.0.1',
   port = 3470,
-  upstream = DEFAULT_UPSTREAM
+  upstream = DEFAULT_UPSTREAM,
+  resetHandlers = createResetHandlers()
 } = {}) {
   const boundHost = host || '127.0.0.1';
   if (boundHost !== '127.0.0.1') {
@@ -390,7 +461,7 @@ export function startServer({
 
   const targetUpstream = validateUpstreamUrl(upstream || DEFAULT_UPSTREAM);
 
-  const server = http.createServer(async (req, res) => {
+  async function handleRequest(req, res) {
     let reqUrl;
     try {
       reqUrl = new URL(req.url, `http://${req.headers.host || '127.0.0.1'}`);
@@ -400,6 +471,74 @@ export function startServer({
       return;
     }
     const pathname = reqUrl.pathname;
+    const address = server.address();
+    const actualPort = typeof address === 'object' && address ? address.port : port;
+
+    if (pathname === '/api/reset/prepare' || pathname === '/api/reset/consume') {
+      if (req.method !== 'POST') {
+        res.writeHead(405, { ...COMMON_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: 'Method Not Allowed' }));
+        return;
+      }
+
+      if (!isTrustedResetRequest(req, boundHost, actualPort)) {
+        res.writeHead(403, { ...COMMON_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: 'Forbidden: cross-site or invalid host' }));
+        return;
+      }
+
+      if (req.headers[RESET_HEADER] !== '1') {
+        res.writeHead(403, { ...COMMON_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: 'Forbidden: missing required X-Quota-Reset header' }));
+        return;
+      }
+
+      const contentType = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+      if (contentType !== 'application/json') {
+        res.writeHead(415, { ...COMMON_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: 'Unsupported Media Type: application/json required' }));
+        return;
+      }
+
+      let rawBody;
+      try {
+        rawBody = await readBoundedBody(req, MAX_RESET_BODY_SIZE);
+      } catch (_) {
+        res.writeHead(413, { ...COMMON_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: 'Payload Too Large' }));
+        return;
+      }
+
+      let parsedBody;
+      try {
+        parsedBody = rawBody ? JSON.parse(rawBody) : {};
+      } catch (_) {
+        res.writeHead(400, { ...COMMON_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: 'Invalid JSON body' }));
+        return;
+      }
+
+      if (!parsedBody || typeof parsedBody !== 'object') {
+        res.writeHead(400, { ...COMMON_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: 'Invalid JSON body' }));
+        return;
+      }
+
+      const accountId = typeof parsedBody.accountId === 'string' ? parsedBody.accountId : null;
+
+      if (pathname === '/api/reset/prepare') {
+        const result = await resetHandlers.prepare({ accountId });
+        res.writeHead(200, { ...COMMON_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify(result));
+        return;
+      }
+
+      const confirmationId = typeof parsedBody.confirmationId === 'string' ? parsedBody.confirmationId : null;
+      const result = await resetHandlers.consume({ accountId, confirmationId });
+      res.writeHead(200, { ...COMMON_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify(result));
+      return;
+    }
 
     if (req.method !== 'GET' && req.method !== 'HEAD') {
       res.writeHead(405, { ...COMMON_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
@@ -504,8 +643,15 @@ export function startServer({
       res.writeHead(404, { ...COMMON_HEADERS, 'Content-Type': 'text/html; charset=utf-8' });
       res.end('<!DOCTYPE html><html><body><h1>404 Not Found</h1></body></html>');
     }
+  }
+
+  const server = http.createServer((req, res) => {
+    handleRequest(req, res).catch(() => handleRequestError(res));
   });
 
+  function handleRequestError(res) {
+    try { if (!res.headersSent) res.writeHead(500, { ...COMMON_HEADERS, 'Content-Type': 'application/json; charset=utf-8' }); if (!res.writableEnded) res.end(JSON.stringify({ ok: false, error: 'Internal Server Error' })); } catch (_writeErr) {}
+  }
   const serverPromise = new Promise((resolve, reject) => {
     server.listen(port, boundHost, () => {
       const address = server.address();
