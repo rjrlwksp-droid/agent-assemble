@@ -109,7 +109,7 @@
           "additionalProperties": false,
           "description": "슬롯 고정이 필요한 경우. 사용자가 명시 지정했거나 자원 특성상 필요한 경우만.",
           "properties": {
-            "agent": { "type": "string", "enum": ["coder-cx", "coder-gem", "coder-cla"] },
+            "agent": { "type": "string", "enum": ["coder-cx", "coder-gem", "coder-cla", "coder-agy-cla"] },
             "model": { "type": "string" },
             "effort": { "type": "string", "enum": ["low", "medium", "high", "max"], "description": "ultra 금지(CLAUDE.md)." },
             "reason": { "type": "string" }

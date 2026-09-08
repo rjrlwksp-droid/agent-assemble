@@ -1,7 +1,7 @@
 {
   "agents": {
     "worker-a": { "agent": "worker-a", "state": "AVAILABLE" },
-    "worker-b": { "agent": "worker-b", "state": "COOLDOWN" },
+    "worker-b": { "agent": "worker-b", "state": "COOLDOWN", "cooldown_until": "2099-01-01T00:00:00.000Z" },
     "reviewer": { "agent": "reviewer", "state": "DEAD" }
   },
   "tasks": {

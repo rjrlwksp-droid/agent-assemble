@@ -50,124 +50,45 @@ async function withConfig(config, state, run) {
   }
 }
 
-test('operational policy fixture has exactly the six operational agents and single-tier chains', async () => {
-  await withConfig(operationalConfigText, { agents: {}, tasks: {}, quota_events: [] }, async ({ handleToolCall }) => {
+test('operational PM and worker definitions cap at medium and preserve low', async () => {
+  await withConfig(operationalConfigText, { agents: {}, tasks: {}, quota_events: [] }, async ({ handleToolCall, selectReviewRoute }) => {
     const hierarchy = await handleToolCall('aa_hierarchy');
     assert.equal(hierarchy.error, undefined);
-    const workers = ['coder-cx-2', 'coder-cx-3', 'coder-gem', 'coder-cla', 'coder-sonnet'];
-    assert.deepEqual(hierarchy.agents.map(agent => agent.id).sort(), ['pm', ...workers].sort());
-    assert.equal(hierarchy.entry, 'pm');
     const agents = Object.fromEntries(hierarchy.agents.map(agent => [agent.id, agent]));
     assert.equal(agents.pm.role, 'orchestrator');
-    assert.deepEqual(agents.pm.delegates_to, workers);
-    assert.deepEqual(agents.pm.chain, [{ vendor: 'claude' }]);
-    assert.deepEqual(agents['coder-cx-2'].chain, [{
-      vendor: 'codex', account_pool: 'teamcodex', account_id: 'codex-2',
-      model: 'gpt-5.6-sol', effort: 'xhigh', min_effort: 'xhigh', max_effort: 'xhigh',
-    }]);
-    assert.deepEqual(agents['coder-cx-3'].chain, [{
-      vendor: 'codex', account_pool: 'teamcodex', account_id: 'codex-3',
-      model: 'gpt-5.6-luna', effort: 'xhigh', min_effort: 'xhigh', max_effort: 'xhigh',
-    }]);
-    assert.deepEqual(agents['coder-gem'].chain, [{ vendor: 'antigravity', model: 'Gemini 3.6 Flash (High)' }]);
-    assert.deepEqual(agents['coder-cla'].chain, [{ vendor: 'antigravity', model: 'Claude Sonnet 4.6 (Thinking)' }]);
-    assert.deepEqual(agents['coder-sonnet'].chain, [{ vendor: 'claude', model: 'sonnet' }]);
-    for (const worker of workers) assert.equal(agents[worker].role, 'worker');
-    assert.doesNotMatch(operationalConfigText, /"(?:codex_home|sunset_after)"\s*:/);
-  });
-});
-
-test('operational policy fixture pins both Codex slots to xhigh and rejects ultra for every slot', async () => {
-  await withConfig(operationalConfigText, { agents: {}, tasks: {}, quota_events: [] }, async ({ handleToolCall }) => {
-    for (const [effort, expected] of [
-      ['high', /below min_effort 'xhigh'/],
-      ['max', /above max_effort 'xhigh'/],
-      ['ultra', /effort 'ultra' is forbidden/],
-      ['MAX', /above max_effort 'xhigh'/],
-      ['unknown', /Unsupported effort/],
-    ]) {
-      for (const agent of ['coder-cx-2', 'coder-cx-3']) {
-        for (const tool of ['aa_delegate', 'aa_dispatch']) {
-          const call = () => handleToolCall(tool, { agent, task: 'policy rejection', cwd: process.cwd(), effort });
-          if (tool === 'aa_dispatch') await assert.rejects(call, expected, `${agent} ${tool}: ${effort}`);
-          else assert.match((await call()).error, expected, `${agent} ${tool}: ${effort}`);
-        }
-      }
+    assert.equal(agents.pm.chain.length, 3);
+    for (const tier of agents.pm.chain) {
+      assert.equal(tier.model, 'gpt-6-astra'); assert.equal(tier.effort, 'low');
     }
-    const { agents } = await handleToolCall('aa_agents');
-    for (const agent of agents) {
-      const result = await handleToolCall('aa_delegate', { agent: agent.id, task: 'policy rejection', cwd: process.cwd(), effort: 'ULTRA' });
-      assert.match(result.error, /effort 'ultra' is forbidden/, agent.id);
+    assert.equal(agents['coder-cla'].chain[0].vendor, 'claude');
+    assert.equal(agents['coder-cla'].chain[0].model, 'sonnet');
+    assert.equal(agents['coder-agy-cla'].chain[0].vendor, 'antigravity');
+    assert.equal(agents['coder-sonnet'], undefined);
+    for (const agent of Object.values(agents)) for (const tier of agent.chain) {
+      assert.ok(['low', 'medium'].includes(tier.effort));
+      assert.equal(tier.max_effort, 'medium');
     }
+    for (const effort of ['high', 'xhigh', 'max', 'ultra']) {
+      const route = selectReviewRoute({ agent: 'coder-cx-2', effort, state: { agents: {} } });
+      assert.equal(route.ok, true, route.reason); assert.equal(route.effort, 'medium');
+    }
+    const low = selectReviewRoute({ agent: 'coder-cx-2', effort: 'low', state: { agents: {} } });
+    assert.equal(low.effort, 'low');
   });
 });
 
-test('min_effort and effort policies reject ultra and lower effort overrides', async () => {
-  const { EFFORT_RANKS } = await import(`${implementationUrl.href}?v=${Date.now()}`);
-  assert.equal(EFFORT_RANKS.xhigh, 4);
-
-  const config = {
-    version: 2,
-    entry: 'pm',
-    agents: {
-      pm: { role: 'orchestrator', delegates_to: ['coder-cx-2'], chain: [{ vendor: 'claude' }] },
-      'coder-cx-2': {
-        role: 'worker',
-        chain: [{ vendor: 'codex', account_pool: 'teamcodex', account_id: 'codex-2', model: 'gpt-5.6-sol', effort: 'xhigh', min_effort: 'xhigh' }],
-      },
-    },
-  };
-
-  await withConfig(config, { agents: {}, tasks: {}, quota_events: [] }, async ({ handleToolCall }) => {
-    // 1. Valid dispatch with default / xhigh / max effort
-    const agents = await handleToolCall('aa_agents');
-    assert.equal(agents.agents[1].chain[0].min_effort, 'xhigh');
-
-    // 2. Reject ultra override
-    const ultraRes = await handleToolCall('aa_delegate', { agent: 'coder-cx-2', task: 'test', cwd: process.cwd(), effort: 'ultra' });
-    assert.equal(ultraRes.error.includes("effort 'ultra' is forbidden"), true);
-
-    // 3. Reject lower effort override (e.g. high < xhigh)
-    const lowerRes = await handleToolCall('aa_delegate', { agent: 'coder-cx-2', task: 'test', cwd: process.cwd(), effort: 'high' });
-    assert.equal(lowerRes.error.includes("below min_effort 'xhigh'"), true);
-  });
-});
-
-test('config load rejects a configured effort below min_effort', async () => {
-  const config = {
-    version: 2,
-    entry: 'pm',
-    agents: {
-      pm: { role: 'orchestrator', delegates_to: ['coder'], chain: [{ vendor: 'claude' }] },
-      coder: { role: 'worker', chain: [{ vendor: 'codex', model: 'gpt-5.6-sol', effort: 'high', min_effort: 'xhigh' }] },
-    },
-  };
-
-  await withConfig(config, { agents: {}, tasks: {}, quota_events: [] }, async ({ handleToolCall }) => {
-    const res = await handleToolCall('aa_agents');
-    assert.match(res.error, /effort 'high' is below min_effort 'xhigh'/);
-  });
-});
-
-test('config load rejects invalid effort ceilings, defaults above the ceiling, and inverted bounds', async () => {
-  for (const [policy, expected] of [
-    [{ max_effort: 'ultra' }, /max_effort 'ultra' is forbidden/],
-    [{ max_effort: 'unknown' }, /unsupported max_effort/],
-    [{ max_effort: 4 }, /unsupported max_effort/],
-    [{ max_effort: 'constructor' }, /unsupported max_effort/],
-    [{ effort: 'max', max_effort: 'xhigh' }, /above max_effort 'xhigh'/],
-    [{ effort: 'unknown', max_effort: 'xhigh' }, /unsupported effort/],
-    [{ min_effort: 'max', max_effort: 'xhigh' }, /exceeds max_effort/],
-  ]) {
-    const config = {
-      version: 2, entry: 'pm', agents: {
-        pm: { role: 'orchestrator', delegates_to: ['coder'], chain: [{ vendor: 'claude' }] },
-        coder: { role: 'worker', chain: [{ vendor: 'codex', model: 'gpt-5.6-sol', ...policy }] },
-      },
-    };
+test('legacy xhigh defaults and floors migrate safely; unknown values still fail closed', async () => {
+  for (const policy of [{ effort: 'xhigh', min_effort: 'xhigh', max_effort: 'xhigh' }, { effort: 'low', min_effort: 'high' }, { effort: 'ultra' }]) {
+    const config = { entry: 'pm', agents: { pm: { role: 'orchestrator', chain: [{ vendor: 'codex', model: 'test', ...policy }] } } };
     await withConfig(config, { agents: {}, tasks: {}, quota_events: [] }, async ({ handleToolCall }) => {
-      const result = await handleToolCall('aa_agents');
-      assert.match(result.error, expected);
+      const result = await handleToolCall('aa_agents'); assert.equal(result.error, undefined);
+      assert.equal(result.agents[0].chain[0].effort, policy.effort === 'low' ? 'low' : 'medium');
+    });
+  }
+  for (const field of ['effort', 'min_effort', 'max_effort']) {
+    const config = { entry: 'pm', agents: { pm: { role: 'orchestrator', chain: [{ vendor: 'codex', [field]: 'unknown' }] } } };
+    await withConfig(config, { agents: {}, tasks: {}, quota_events: [] }, async ({ handleToolCall }) => {
+      assert.match((await handleToolCall('aa_agents')).error, /Unsupported effort/);
     });
   }
 });
@@ -240,71 +161,17 @@ test('selectReviewRoute excludes sunset chain entries, including explicit select
   assert.match(explicit.reason, /sunset/);
 });
 
-test('selectReviewRoute rejects direct-call effort overrides that violate min_effort/max_effort bounds', async () => {
-  const { selectReviewRoute } = await import(`${implementationUrl.href}?review-bounds=${Date.now()}`);
-  const ceilingConfig = {
-    entry: 'pm',
-    agents: {
-      pm: { role: 'orchestrator', chain: [{ vendor: 'claude' }] },
-      coder: { role: 'worker', chain: [{ vendor: 'codex', model: 'gpt-5.6-sol', max_effort: 'medium' }] },
-    },
-  };
-  const overCeiling = selectReviewRoute({ config: ceilingConfig, state: { agents: {} }, agent: 'coder', effort: 'max' });
-  assert.equal(overCeiling.ok, false);
-  assert.match(overCeiling.reason, /above max_effort 'medium'/);
-
-  const floorConfig = {
-    entry: 'pm',
-    agents: {
-      pm: { role: 'orchestrator', chain: [{ vendor: 'claude' }] },
-      coder: { role: 'worker', chain: [{ vendor: 'codex', model: 'gpt-5.6-sol', min_effort: 'high' }] },
-    },
-  };
-  const underFloor = selectReviewRoute({ config: floorConfig, state: { agents: {} }, agent: 'coder', effort: 'low' });
-  assert.equal(underFloor.ok, false);
-  assert.match(underFloor.reason, /below min_effort 'high'/);
-});
-
-test('selectReviewRoute skips effort-incompatible automatic candidates before ranking', async () => {
+test('review risk and direct overrides cannot exceed medium or raise explicit low', async () => {
   const { selectReviewRoute } = await import(implementationUrl.href);
-  for (const authorIdentity of [null, { backend: 'claude', family: 'claude' }, { backend: 'codex', family: 'codex' }]) {
-    for (const [bounds, effort] of [[{ max_effort: 'medium' }, 'max'], [{ min_effort: 'high' }, 'low']]) {
-      const config = {
-        agents: {
-          first: { chain: [{ vendor: 'codex', model: 'gpt-5.6-sol', ...bounds }] },
-          second: { chain: [{ vendor: 'codex', model: 'gpt-5.6-sol' }] },
-        },
-      };
-      const result = selectReviewRoute({ config, state: { agents: {} }, authorIdentity, effort });
+  const config = { agents: { coder: { chain: [{ vendor: 'codex', model: 'test', min_effort: 'xhigh', max_effort: 'max' }] } } };
+  for (const effort of ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']) {
+    for (const agent of [null, 'coder']) {
+      const result = selectReviewRoute({ config, state: { agents: {} }, agent, effort, risk: 'HIGH' });
       assert.equal(result.ok, true, result.reason);
-      assert.equal(result.agent, 'second');
-      assert.equal(result.tier, 0);
-      assert.equal(result.effort, effort);
-      assert.equal(result.review_route.selected_agent, 'second');
-      assert.equal(result.selection_reason, authorIdentity === null ? 'unknown_author'
-        : authorIdentity.family === 'codex' ? 'fallback_same_family' : 'cross_family_diversity');
+      assert.equal(result.effort, effort === 'low' ? 'low' : 'medium');
     }
   }
-});
-
-test('selectReviewRoute fails closed when every automatic candidate is effort-incompatible', async () => {
-  const { selectReviewRoute } = await import(implementationUrl.href);
-  for (const [bounds, effort, expected] of [
-    [{ max_effort: 'medium' }, 'max', /above max_effort 'medium'/],
-    [{ min_effort: 'high' }, 'low', /below min_effort 'high'/],
-  ]) {
-    const config = {
-      agents: {
-        first: { chain: [{ vendor: 'codex', model: 'gpt-5.6-sol', ...bounds }] },
-        second: { chain: [{ vendor: 'codex', model: 'gpt-5.6-sol', ...bounds }] },
-      },
-    };
-    const result = selectReviewRoute({ config, state: { agents: {} }, effort });
-    assert.equal(result.ok, false);
-    assert.match(result.reason, expected);
-    assert.equal(result.agent, undefined);
-    assert.equal(result.review_route, undefined);
-  }
+  assert.equal(selectReviewRoute({ config, state: { agents: {} }, risk: 'HIGH' }).effort, 'medium');
 });
 
 test('TeamCodex account pin codex-2 and codex-3 pass accountName and http_headers to argv', async () => {

@@ -1,0 +1,18 @@
+import { spawn } from 'node:child_process';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
+import { homedir } from 'node:os';
+import { getTeamCodexProxyArgs } from '../adapters/teamcodex-helper.mjs';
+import { resolveCodexBin } from '../adapters/codex.mjs';
+const cwd = fileURLToPath(new URL('../', import.meta.url));
+const config = JSON.parse(readFileSync(join(cwd, 'aa.config.jsonc')));
+const { args } = await getTeamCodexProxyArgs(config.teamcodex, ['exec', '--ignore-user-config', '-C', cwd, '-s', 'read-only', '-m', 'gpt-5.6-luna', '-c', 'model_reasoning_effort="low"', '--json', '-'], { accountName: 'codex-3' });
+const child = spawn(resolveCodexBin(), args, { cwd, env: { ...process.env, CODEX_HOME: join(homedir(), '.codex-3') }, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+let output = '', error = '';
+child.stdout.setEncoding('utf8'); child.stderr.setEncoding('utf8');
+child.stdout.on('data', chunk => { output += chunk; }); child.stderr.on('data', chunk => { error += chunk; });
+child.stdin.end('Read-only external review. Do not implement, delegate, or run model calls. Read only pm-relay/proxy.mjs, pm-relay/state.mjs, adapters/effort-policy.mjs and ../teamcodex-aa/src/server.js PM relay additions. Find concrete bugs against: full raw user/PM output preservation, same Astra PM tools and history, explicit quota-only 1->2->3, no repeated inference/tool work on retries/crash, low preserved and max medium. Review concurrency and crash boundaries. Return concise findings with file line and failure scenario, or no findings. You are a code reviewer worker, not the Reserve.');
+const timer = setTimeout(() => child.kill(), 180_000);
+child.on('error', e => { error += e.message; });
+child.on('close', code => { clearTimeout(timer); writeFileSync(join(cwd, '.pm-relay/codex-review.jsonl'), output, { mode: 0o600 }); writeFileSync(join(cwd, '.pm-relay/codex-review.stderr'), error, { mode: 0o600 }); console.log(JSON.stringify({ code, output: '.pm-relay/codex-review.jsonl', stderr: error.slice(-700) })); process.exitCode = code || 0; });

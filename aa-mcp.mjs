@@ -3,7 +3,8 @@
 // The implementation lives in aa-impl.mjs; this file owns only framing,
 // request dispatch, and the detached background-process entry point.
 
-import { statSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import readline from 'node:readline';
@@ -13,9 +14,36 @@ const IMPL_PATH = join(HERE, 'aa-impl.mjs');
 
 let implementation = null;
 let implementationMtime = null;
+let lastConfigMtime = null;
+let lastConfigHash = null;
 let lastLoadError = null;
 let lastFailedMtime = null;
 let loadInFlight = null;
+
+function resolveConfigPath() {
+  const candidates = [
+    process.env.AA_CONFIG,
+    join(HERE, 'aa.config.jsonc'),
+    join(HERE, 'config', 'aa.config.example.jsonc'),
+  ].filter(Boolean);
+  for (const p of candidates) {
+    if (existsSync(p)) return p;
+  }
+  return null;
+}
+
+function getConfigState() {
+  const configPath = resolveConfigPath();
+  if (!configPath) return { mtime: 0, hash: '' };
+  try {
+    const st = statSync(configPath);
+    const content = readFileSync(configPath, 'utf8');
+    const hash = createHash('sha256').update(content).digest('hex');
+    return { mtime: st.mtimeMs, hash };
+  } catch {
+    return { mtime: 0, hash: '' };
+  }
+}
 
 function log(...parts) {
   process.stderr.write(`[aa-mcp] ${parts.join(' ')}\n`);
@@ -52,9 +80,9 @@ function toolsChanged(previous, next) {
 }
 
 async function loadImplementation() {
-  let mtime;
+  let implMtime;
   try {
-    mtime = statSync(IMPL_PATH).mtimeMs;
+    implMtime = statSync(IMPL_PATH).mtimeMs;
   } catch (error) {
     lastLoadError = errorText(error);
     if (lastFailedMtime !== null) return implementation;
@@ -63,20 +91,33 @@ async function loadImplementation() {
     return implementation;
   }
 
-  if (implementation && implementationMtime === mtime) return implementation;
+  const cfgState = getConfigState();
+  const versionKey = `${implMtime}_${cfgState.mtime}_${cfgState.hash.slice(0, 8)}`;
+
+  if (
+    implementation &&
+    implementationMtime === implMtime &&
+    lastConfigMtime === cfgState.mtime &&
+    lastConfigHash === cfgState.hash
+  ) {
+    return implementation;
+  }
+
   if (loadInFlight) return loadInFlight;
 
   loadInFlight = (async () => {
     try {
-      // The query string makes each mtime a distinct ESM module instance.
-      const next = await import('./aa-impl.mjs?v=' + mtime);
+      // The query string makes each mtime/hash a distinct ESM module instance.
+      const next = await import('./aa-impl.mjs?v=' + versionKey);
       if (!hasRequiredExports(next)) {
         throw new Error('aa-impl.mjs must export TOOLS and handleToolCall');
       }
 
       const changed = implementation && toolsChanged(implementation.TOOLS, next.TOOLS);
       implementation = next;
-      implementationMtime = mtime;
+      implementationMtime = implMtime;
+      lastConfigMtime = cfgState.mtime;
+      lastConfigHash = cfgState.hash;
       lastLoadError = null;
       lastFailedMtime = null;
       if (changed) {
@@ -85,8 +126,8 @@ async function loadImplementation() {
       return implementation;
     } catch (error) {
       lastLoadError = errorText(error);
-      if (lastFailedMtime !== mtime) {
-        lastFailedMtime = mtime;
+      if (lastFailedMtime !== versionKey) {
+        lastFailedMtime = versionKey;
         log(implementationError());
       }
       // Keep serving the last known-good implementation. On the first load,
@@ -115,6 +156,15 @@ export function validateDispatchBatch(tasks) {
   if (!implementation?.validateDispatchBatch) throw new Error(implementationError());
   return implementation.validateDispatchBatch(tasks);
 }
+
+export async function reserve_delegate(args) {
+  await loadImplementation();
+  if (!implementation?.reserve_delegate && !implementation?.reserveDelegate) throw new Error(implementationError());
+  const fn = implementation.reserve_delegate || implementation.reserveDelegate;
+  return fn(args);
+}
+export const reserveDelegate = reserve_delegate;
+export const reserve_relay = reserve_delegate;
 
 async function handle(msg) {
   const { id, method, params } = msg;

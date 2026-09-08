@@ -20,9 +20,8 @@ if (existsSync(settingsPath)) {
   }
 }
 
-console.log(`[Claude Code PreToolUse] settings.json present: ${settingsWired}`);
-console.log(`[Claude Code PreToolUse] Enforced in session: FALSE (Known gap: PreToolUse permissionDecision:deny ignored in session)`);
-console.log(`[Claude Code Stop Hook] Enforced in session: TRUE (decision:block is active)`);
+console.log(`[Claude Code PreToolUse] configured: ${settingsWired}, observed: untested`);
+console.log(`[Claude Code Stop Hook] configured: ${settingsWired}, observed: untested`);
 
 let hooksPath = "";
 try {
@@ -32,11 +31,11 @@ try {
 }
 
 const hooksConfigured = hooksPath === "bridge/githooks" || hooksPath.endsWith("bridge/githooks");
-console.log(`[Git Hook Enforcement] core.hooksPath: "${hooksPath || "unset"}" (Configured: ${hooksConfigured})`);
+console.log(`[Git Hook Enforcement] core.hooksPath: "${hooksPath || "unset"}" (configured: ${hooksConfigured}, observed: untested)`);
 if (hooksConfigured) {
-  console.log("[Status] Git pre-merge-commit fallback enforcement is ACTIVE.");
+  console.log("[Status] Git pre-merge-commit fallback enforcement is ACTIVE (configured: true, observed: untested).");
 } else {
-  console.log("[Status] Git pre-merge-commit fallback enforcement is INACTIVE (run node bridge/tools/install-githooks.mjs).");
+  console.log("[Status] Git pre-merge-commit fallback enforcement is INACTIVE (configured: false, observed: untested).");
 }
 
 process.exit(0);

@@ -9,6 +9,11 @@ Thumbs.db
 aa.config.jsonc.bak-*
 .codex/
 .serena/
+.pm-relay/
+pm-relay-implementation-response.txt
 .aa-state.archive.jsonl
 .aa-state.json.bak
 grader/e1/results/
+pm-relay-codex3-response.txt
+quota-*-preview.png
+quota-widget/*.bars-backup

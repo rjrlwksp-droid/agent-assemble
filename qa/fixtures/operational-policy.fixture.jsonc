@@ -8,8 +8,33 @@
   "agents": {
     "pm": {
       "role": "orchestrator",
-      "delegates_to": ["coder-cx-2", "coder-cx-3", "coder-gem", "coder-cla", "coder-sonnet"],
-      "chain": [{ "vendor": "claude" }]
+      "delegates_to": [
+        "coder-cx-2",
+        "coder-cx-3",
+        "coder-gem",
+        "coder-cla",
+        "coder-agy-cla"
+      ],
+      "chain": [
+        {
+          "vendor": "codex",
+          "model": "gpt-6-astra",
+          "effort": "low",
+          "max_effort": "medium"
+        },
+        {
+          "vendor": "codex",
+          "model": "gpt-6-astra",
+          "effort": "low",
+          "max_effort": "medium"
+        },
+        {
+          "vendor": "codex",
+          "model": "gpt-6-astra",
+          "effort": "low",
+          "max_effort": "medium"
+        }
+      ]
     },
     "coder-cx-2": {
       "role": "worker",
@@ -19,29 +44,58 @@
           "account_pool": "teamcodex",
           "account_id": "codex-2",
           "model": "gpt-5.6-sol",
-          "effort": "xhigh",
-          "min_effort": "xhigh",
-          "max_effort": "xhigh"
+          "effort": "medium",
+          "min_effort": "low",
+          "max_effort": "medium"
         }
       ]
     },
     "coder-cx-3": {
       "role": "worker",
       "chain": [
-        { "vendor": "codex", "account_pool": "teamcodex", "account_id": "codex-3", "model": "gpt-5.6-luna", "effort": "xhigh", "min_effort": "xhigh", "max_effort": "xhigh" }
+        {
+          "vendor": "codex",
+          "account_pool": "teamcodex",
+          "account_id": "codex-3",
+          "model": "gpt-5.6-luna",
+          "effort": "medium",
+          "min_effort": "low",
+          "max_effort": "medium"
+        }
       ]
     },
     "coder-gem": {
       "role": "worker",
-      "chain": [{ "vendor": "antigravity", "model": "Gemini 3.6 Flash (High)" }]
+      "chain": [
+        {
+          "vendor": "antigravity",
+          "model": "Gemini 3.6 Flash (High)",
+          "effort": "medium",
+          "max_effort": "medium"
+        }
+      ]
     },
     "coder-cla": {
       "role": "worker",
-      "chain": [{ "vendor": "antigravity", "model": "Claude Sonnet 4.6 (Thinking)" }]
+      "chain": [
+        {
+          "vendor": "claude",
+          "model": "sonnet",
+          "effort": "medium",
+          "max_effort": "medium"
+        }
+      ]
     },
-    "coder-sonnet": {
+    "coder-agy-cla": {
       "role": "worker",
-      "chain": [{ "vendor": "claude", "model": "sonnet" }]
+      "chain": [
+        {
+          "vendor": "antigravity",
+          "model": "Claude Sonnet 4.6 (Thinking)",
+          "effort": "medium",
+          "max_effort": "medium"
+        }
+      ]
     }
   }
 }

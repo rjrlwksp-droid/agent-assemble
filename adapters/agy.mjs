@@ -12,14 +12,18 @@ import {
 } from 'node:fs';
 import { delimiter, dirname, join } from 'node:path';
 import { tmpdir, homedir } from 'node:os';
+import { capEffort } from './effort-policy.mjs';
 
 const HOME = process.env.USERPROFILE || process.env.HOME || homedir();
 const AGY_BIN_DIR = process.env.AA_AGY_DIR
   || join(HOME, 'AppData', 'Local', 'agy', 'bin');
 export const AGY_BIN = process.env.AA_AGY_BIN
   || join(AGY_BIN_DIR, process.platform === 'win32' ? 'agy.exe' : 'agy');
-const AGY_PRINT_TIMEOUT = process.env.AA_AGY_PRINT_TIMEOUT || '15m';
-export const AGY_IDLE_MS = Number(process.env.AA_AGY_IDLE_MS || 360_000);
+// Empirical probe evidence: `agy --print-timeout 0` exits immediately with exit code 1 and stderr: "Error: timeout waiting for cascade to start running".
+// agy CLI print mode requires a positive duration string. When timeout is 0/unset, we default to '24h' as a practical upper-bound fallback limit, not true unlimited.
+const rawPrintTimeout = process.env.AA_AGY_PRINT_TIMEOUT;
+export const AGY_PRINT_TIMEOUT = (!rawPrintTimeout || rawPrintTimeout === '0' || rawPrintTimeout === '0s') ? '24h' : rawPrintTimeout;
+export const AGY_IDLE_MS = Number(process.env.AA_AGY_IDLE_MS ?? 0);
 
 // ─── regexes (shared with aa-mcp.mjs via export) ────────────────────────────
 export const QUOTA_RE = /rate.?limit|usage limit reached|insufficient_quota|quota (?:depleted|exhausted|exceeded|reached)|credits? (?:depleted|exhausted|exceeded)|you'?ve hit your (?:usage|rate) limit|402|requires_payment_method/i;
@@ -87,7 +91,7 @@ function latestFileMtime(watchDir) {
 }
 
 function startWatchHeartbeat(watchDir, idleMs, bumpIdle) {
-  if (!watchDir) return null;
+  if (!watchDir || !idleMs || idleMs <= 0) return null;
 
   let previous = latestFileMtime(watchDir);
   const interval = Math.min(15_000, idleMs / 4);
@@ -143,18 +147,23 @@ export function runProc(bin, args, { cwd, env, wallMs, idleMs, stdin, watchDir, 
       } catch { /* best-effort */ }
     };
 
-    const wall = setTimeout(() => { timedOut = true; killTree(); }, wallMs);
-    let idle = setTimeout(() => { idleTimedOut = true; killTree(); }, idleMs);
+    const wall = (wallMs && wallMs > 0) ? setTimeout(() => { timedOut = true; killTree(); }, wallMs) : null;
+    let idle = (idleMs && idleMs > 0) ? setTimeout(() => { idleTimedOut = true; killTree(); }, idleMs) : null;
     const bumpIdle = () => {
-      clearTimeout(idle);
-      idle = setTimeout(() => { idleTimedOut = true; killTree(); }, idleMs);
+      if (idleMs && idleMs > 0 && idle) {
+        clearTimeout(idle);
+        idle = setTimeout(() => { idleTimedOut = true; killTree(); }, idleMs);
+      }
     };
-    const heartbeat = startWatchHeartbeat(watchDir, idleMs, bumpIdle);
+    const heartbeat = (idleMs && idleMs > 0 && watchDir) ? startWatchHeartbeat(watchDir, idleMs, bumpIdle) : null;
 
     const finish = code => {
       if (done) return;
       done = true;
-      clearTimeout(wall); clearTimeout(idle); clearInterval(heartbeat); clearTimeout(stdinTimer);
+      if (wall) clearTimeout(wall);
+      if (idle) clearTimeout(idle);
+      if (heartbeat) clearInterval(heartbeat);
+      if (stdinTimer) clearTimeout(stdinTimer);
       if (stdinPending) {
         stdinError = new Error('child exited before stdin was written');
         stderr += '\n[stdin error] child exited before stdin was written';
@@ -196,19 +205,23 @@ export async function runPty(bin, args, { cwd, env, wallMs, idleMs, watchDir }) 
     const finish = code => {
       if (done) return;
       done = true;
-      clearTimeout(wall); clearTimeout(idle); clearInterval(heartbeat);
+      if (wall) clearTimeout(wall);
+      if (idle) clearTimeout(idle);
+      if (heartbeat) clearInterval(heartbeat);
       resolve({ code, stdout, stderr: '', timedOut, idleTimedOut, ms: Date.now() - started });
     };
 
     const kill = () => { try { term.kill(); } catch { /* best effort */ } };
 
-    const wall = setTimeout(() => { timedOut = true; kill(); }, wallMs);
-    let idle = setTimeout(() => { idleTimedOut = true; kill(); }, idleMs);
+    const wall = (wallMs && wallMs > 0) ? setTimeout(() => { timedOut = true; kill(); }, wallMs) : null;
+    let idle = (idleMs && idleMs > 0) ? setTimeout(() => { idleTimedOut = true; kill(); }, idleMs) : null;
     const bumpIdle = () => {
-      clearTimeout(idle);
-      idle = setTimeout(() => { idleTimedOut = true; kill(); }, idleMs);
+      if (idleMs && idleMs > 0 && idle) {
+        clearTimeout(idle);
+        idle = setTimeout(() => { idleTimedOut = true; kill(); }, idleMs);
+      }
     };
-    const heartbeat = startWatchHeartbeat(watchDir, idleMs, bumpIdle);
+    const heartbeat = (idleMs && idleMs > 0 && watchDir) ? startWatchHeartbeat(watchDir, idleMs, bumpIdle) : null;
 
     term.onData(data => { stdout += data; bumpIdle(); });
     term.onExit(event => finish(event.exitCode ?? 0));
@@ -309,10 +322,19 @@ export async function createWorktree(cwd, sessionId, tierId) {
 }
 
 export function normalizeAgyEffort(effort) {
-  if (effort == null || effort === '') return null;
-  const e = String(effort).toLowerCase();
-  if (['low', 'medium', 'high'].includes(e)) return e;
-  return undefined;
+  try {
+    const capped = capEffort(effort, 'medium');
+    return ['low', 'medium'].includes(capped) ? capped : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function supportsAgyEffort(cliModel) {
+  if (!cliModel || typeof cliModel !== 'string') return false;
+  const m = cliModel.trim();
+  if (/^(Gemini|Claude|unknown)/i.test(m)) return false;
+  return true;
 }
 
 export function buildAgyArgv(tier, prompt, worktree) {
@@ -327,7 +349,7 @@ export function buildAgyArgv(tier, prompt, worktree) {
     '--print-timeout', AGY_PRINT_TIMEOUT,
     '-p', prompt,
   ];
-  if (normEffort) {
+  if (normEffort && supportsAgyEffort(tier.cliModel)) {
     args.push('--effort', normEffort);
   }
   return args;
@@ -380,14 +402,15 @@ export async function dispatchAgy(tier, task, cwd, sessionId, computeDiff, optio
 
   const args = buildAgyArgv(tier, prompt, worktree);
   const normEffort = normalizeAgyEffort(tier.effort);
+  const effectiveEffort = args.includes('--effort') ? normEffort : null;
 
-  log(`dispatch ${tier.id} via agy --model ${tier.cliModel}${normEffort ? ` --effort ${normEffort}` : ''}`);
+  log(`dispatch ${tier.id} via agy --model ${tier.cliModel}${effectiveEffort ? ` --effort ${effectiveEffort}` : ''}`);
 
   const result = await runPty(AGY_BIN, args, {
     cwd: worktree,
     env: agyEnv(),
-    wallMs: options.wallMs || 900_000,
-    idleMs: options.idleMs || AGY_IDLE_MS,
+    wallMs: options.wallMs ?? 900_000,
+    idleMs: options.idleMs ?? AGY_IDLE_MS,
     watchDir: worktree,
   });
 
@@ -404,5 +427,7 @@ export async function dispatchAgy(tier, task, cwd, sessionId, computeDiff, optio
     verdict,
     diffInfo,
     rawTail: clean.split('\n').slice(-8).join('\n'),
+    requested_effort: tier.effort ?? null,
+    effective_effort: effectiveEffort,
   };
 }

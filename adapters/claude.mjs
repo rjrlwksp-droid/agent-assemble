@@ -4,6 +4,7 @@
 
 
 
+import { capTier } from './effort-policy.mjs';
 import {
   QUOTA_RE,
   DEAD_RE,
@@ -83,6 +84,7 @@ function resolveClaudeBin() {
 }
 
 export function buildClaudeArgv(tier) {
+  tier = capTier(tier);
   const args = ['-p', '--dangerously-skip-permissions'];
   if (tier.model) args.push('--model', tier.model);
   if (tier.effort) args.push('--effort', String(tier.effort));
@@ -94,6 +96,7 @@ export function buildClaudeArgv(tier) {
 // tier = { id, vendor, model, effort }
 // computeDiff = async fn(worktree) => { diff, files }
 export async function dispatchClaude(tier, task, cwd, sessionId, computeDiff, options = {}) {
+  tier = capTier(tier);
   const claudeBin = resolveClaudeBin();
 
   // Build stdin prompt.
@@ -128,14 +131,17 @@ export async function dispatchClaude(tier, task, cwd, sessionId, computeDiff, op
   const args = buildClaudeArgv(tier);
 
   const env = { ...process.env };
+  // This worker uses the user's Claude subscription, not inherited API routing.
+  for (const key of ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL', 'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDECODE']) delete env[key];
+  env.CLAUDE_CODE_EFFORT_LEVEL = capTier(tier).effort;
 
   log(`dispatch ${tier.id} (claude) via claude -p --dangerously-skip-permissions${tier.model ? ` --model ${tier.model}` : ''}${tier.effort ? ` --effort ${tier.effort}` : ''} cwd=${targetDir}`);
 
   const res = await runProc(claudeBin, args, {
     cwd: targetDir,
     env,
-    wallMs: options.wallMs || 1_800_000,
-    idleMs: options.idleMs || 240_000,
+    wallMs: options.wallMs ?? 1_800_000,
+    idleMs: options.idleMs ?? 240_000,
     stdin: prompt,
   });
 

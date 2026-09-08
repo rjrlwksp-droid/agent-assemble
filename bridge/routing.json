@@ -27,7 +27,7 @@
       "agent": "coder-cx",
       "vendor": "codex",
       "model": "gpt-5.6-luna",
-      "effort": "xhigh",
+      "effort": "medium",
       "evidence": "2026-08-20 6종 비교: luna/xhigh 가 sol/xhigh 대비 input 2.47배 저렴, 빈 wait 0, 품질 동일. sol/high 는 유일하게 mod1 통찰을 놓쳤다.",
       "confidence": "중간 — n=1",
       "retry": 1
@@ -38,7 +38,7 @@
       "agent": "coder-cx",
       "vendor": "codex",
       "model": "gpt-5.6-luna",
-      "effort": "max",
+      "effort": "medium",
       "evidence": "2026-08-20: input 356,683 로 xhigh 와 거의 동일하나 cmd 26회로 더 많이 시도. 빈 wait 0.",
       "confidence": "중간 — n=1"
     },
@@ -48,16 +48,18 @@
       "agent": "coder-gem",
       "vendor": "antigravity",
       "model": "@gemini-flash-latest-high",
-      "evidence": "Gemini 3.7 Flash High: 전차원 PASS, 176s — sol/high(326s)의 절반. sol이 2/3회 틀린 `[]]` 코너를 3.6·3.7 모두 정답."
+      "evidence": "Gemini 3.7 Flash High: 전차원 PASS, 176s — sol/high(326s)의 절반. sol이 2/3회 틀린 `[]]` 코너를 3.6·3.7 모두 정답.",
+      "effort": "medium"
     },
     "T4": {
       "name": "중",
       "when": "일반 구현·버그픽스·조사",
-      "agent": "coder-cla",
+      "agent": "coder-agy-cla",
       "vendor": "antigravity",
       "model": "@claude-latest-thinking",
       "evidence": "2026-07-27 R1~R3에서 Gemini와 동률. 적대적 패턴 방어 1~4ms로 최상.",
-      "caution": "AG-Claude 풀이 가장 먼저 마른다 — 2026-08-19 QUOTA_EXHAUSTED(리셋 13m50s) 실측. 폴백을 두텁게."
+      "caution": "AG-Claude 풀이 가장 먼저 마른다 — 2026-08-19 QUOTA_EXHAUSTED(리셋 13m50s) 실측. 폴백을 두텁게.",
+      "effort": "medium"
     },
     "T5": {
       "name": "하",
@@ -124,7 +126,7 @@
     },
     "ag-claude": {
       "agents": [
-        "coder-cla"
+        "coder-agy-cla"
       ],
       "observed_exhaustion": "2026-08-19 QUOTA_EXHAUSTED, 리셋 13m50s"
     }
@@ -224,5 +226,10 @@
       "high 고유": "float 입력 동작을 유일하게 언급 — 계약을 가정하지 않는 보수적 서술",
       "결론": "비용 2.6~2.9배를 6개 중 1개 항목의 우위가 정당화하지 못한다. 다만 '결함이라 금지'가 아니라 '가성비로 기본 제외'가 정확한 표현이다."
     }
+  },
+  "effort_policy": {
+    "ceiling": "medium",
+    "preserve_low": true,
+    "source": "2026-09-07 user order; overrides historical benchmark choices"
   }
 }

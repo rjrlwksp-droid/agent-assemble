@@ -5,6 +5,7 @@
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { delimiter, isAbsolute, join } from 'node:path';
 import { homedir } from 'node:os';
+import { capTier } from './effort-policy.mjs';
 
 import {
   QUOTA_RE,
@@ -46,7 +47,7 @@ export function latestCodexBinDir() {
 }
 
 export function resolveCodexDir() {
-  if (CODEX_DIR_ENV) return CODEX_DIR_ENV;
+  if (process.env.AA_CODEX_DIR || CODEX_DIR_ENV) return process.env.AA_CODEX_DIR || CODEX_DIR_ENV;
   const exeNames = process.platform === 'win32' ? ['codex.exe', 'chatgpt.exe'] : ['codex', 'chatgpt'];
   const candidates = [
     join(HOME, '.codex', 'plugins', '.plugin-appserver'),
@@ -203,6 +204,7 @@ export function buildCodexEnv(codexDir, codexHome, baseEnv = process.env) {
 // tier = { id, vendor, model, effort }
 // computeDiff = async fn(worktree) => { diff, files }
 export async function dispatchCodex(tier, task, cwd, sessionId, computeDiff, options = {}) {
+  tier = capTier(tier);
   if (tier.codex_home && !isAbsolute(tier.codex_home)) {
     return {
       result: { code: -1, stdout: '', stderr: '[config error] codex_home must be an absolute path', timedOut: false, idleTimedOut: false, ms: 0 },
@@ -369,8 +371,8 @@ export async function dispatchCodex(tier, task, cwd, sessionId, computeDiff, opt
   let res = await runProc(codexInvocation.bin, [...codexInvocation.prefix, ...activeArgs], {
     cwd: targetDir,
     env: activeEnv,
-    wallMs: options.wallMs || 1_800_000,
-    idleMs: options.idleMs || 240_000,
+    wallMs: options.wallMs ?? 1_800_000,
+    idleMs: options.idleMs ?? 240_000,
     stdin: reviewAdapter === 'native' ? undefined : prompt,
     stdinDelayMs: reviewAdapter === 'prompt' ? 100 : 0,
   });
@@ -426,8 +428,8 @@ export async function dispatchCodex(tier, task, cwd, sessionId, computeDiff, opt
       res = await runProc(codexInvocation.bin, [...codexInvocation.prefix, ...promptArgs], {
         cwd: targetDir,
         env: promptEnv,
-        wallMs: options.wallMs || 1_800_000,
-        idleMs: options.idleMs || 240_000,
+        wallMs: options.wallMs ?? 1_800_000,
+        idleMs: options.idleMs ?? 240_000,
         stdin: prompt,
         stdinDelayMs: 100,
       });

@@ -100,20 +100,20 @@ check('cross-provider reviewer', () => {
 check('forced same-provider reviewer', () => assert.equal(reviewDiversityOk('codex', 'codex'), false));
 
 check('agy effort helper accepts low|medium|high and rejects invalid', () => {
-  assert.equal(normalizeAgyEffort('high'), 'high');
+  assert.equal(normalizeAgyEffort('high'), 'medium');
   assert.equal(normalizeAgyEffort('MEDIUM'), 'medium');
-  assert.equal(normalizeAgyEffort(null), null);
+  assert.equal(normalizeAgyEffort(null), 'medium');
   assert.equal(normalizeAgyEffort('invalid'), undefined);
-  const args = buildAgyArgv({ cliModel: 'gemini-2.5-pro', effort: 'high' }, 'task prompt', 'C:/tmp/wt');
+  const args = buildAgyArgv({ cliModel: 'gpt-4o', effort: 'high' }, 'task prompt', 'C:/tmp/wt');
   assert.ok(args.includes('--effort'));
-  assert.ok(args.includes('high'));
-  assert.throws(() => buildAgyArgv({ cliModel: 'gemini-2.5-pro', effort: 'invalid' }, 'task prompt', 'C:/tmp/wt'), /Invalid AGY effort/);
+  assert.ok(args.includes('medium'));
+  assert.throws(() => buildAgyArgv({ cliModel: 'gpt-4o', effort: 'invalid' }, 'task prompt', 'C:/tmp/wt'), /Invalid AGY effort/);
 });
 
 check('claude effort helper appends --effort when configured', () => {
   const args = buildClaudeArgv({ model: 'claude-3-5-sonnet', effort: 'high' });
   assert.ok(args.includes('--effort'));
-  assert.ok(args.includes('high'));
+  assert.ok(args.includes('medium'));
 });
 
 // (a) Gemini author -> non-Gemini
@@ -202,7 +202,7 @@ check('(f) selectReviewRoute applies LOW/MEDIUM/HIGH automatic effort', () => {
   };
   assert.equal(selectReviewRoute({ config: cfg, state: { agents: {} }, risk: 'LOW' }).effort, 'low');
   assert.equal(selectReviewRoute({ config: cfg, state: { agents: {} }, risk: 'MEDIUM' }).effort, 'medium');
-  assert.equal(selectReviewRoute({ config: cfg, state: { agents: {} }, risk: 'HIGH' }).effort, 'high');
+  assert.equal(selectReviewRoute({ config: cfg, state: { agents: {} }, risk: 'HIGH' }).effort, 'medium');
 });
 
 // (g) 동일 family밖에 없을 때 WARNING

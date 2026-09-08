@@ -43,6 +43,7 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, statSync } from 'no
 import { join, delimiter, isAbsolute } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
 import { spawn } from 'node:child_process';
+import { capEffort } from './effort-policy.mjs';
 
 // ─── bin 解決 (codex.mjs の resolveCodexDir/resolveCodexBin を複製) ──────────
 const HOME = process.env.USERPROFILE || process.env.HOME || homedir();
@@ -244,17 +245,19 @@ function createClient(codexBin, spawnArgs, codexDir, codexHome) {
    */
   function waitFor(method, timeoutMs = 10_000) {
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
+      const numericTimeout = Number(timeoutMs);
+      const hasTimeout = Number.isFinite(numericTimeout) && numericTimeout > 0;
+      const timer = hasTimeout ? setTimeout(() => {
         const idx = notifHandlers.findIndex(h => h._id === id);
         if (idx !== -1) notifHandlers.splice(idx, 1);
         reject(new Error(`timeout waiting for notification: ${method}`));
-      }, timeoutMs);
+      }, numericTimeout) : null;
       const id = Symbol();
       notifHandlers.push({
         method,
         _id: id,
         handler(msg) {
-          clearTimeout(timer);
+          if (timer) clearTimeout(timer);
           const idx = notifHandlers.findIndex(h => h._id === id);
           if (idx !== -1) notifHandlers.splice(idx, 1);
           resolve(msg);
@@ -499,7 +502,7 @@ export async function startThread({ cwd, model, effort } = {}) {
   const p = {};
   if (cwd) p.cwd = cwd;
   if (model) p.model = model;
-  if (effort) p.effort = effort;
+  p.config = { model_reasoning_effort: capEffort(effort) };
   const result = await _client.request('thread/start', p);
   return { threadId: result.thread.id };
 }
@@ -537,7 +540,7 @@ export async function startTurn(
   };
   if (cwd) params.cwd = cwd;
   if (model) params.model = model;
-  if (effort) params.effort = effort;
+  params.effort = capEffort(effort);
 
   const result = await _client.request('turn/start', params);
   const turnId = result.turn.id;
@@ -568,6 +571,7 @@ function normalizeSandboxPolicy(sandbox) {
 
 /**
  * ターン終了通知を待つ。timeoutMs 超過時は例外にせず timedOut: true を返す。
+ * timeoutMs <= 0 の場合はタイマーなしでターン完了時まで無制限に待機。
  */
 export async function waitTurn(threadId, turnId, timeoutMs = 45_000) {
   if (!_client) throw new Error('[codex-appserver] call startDaemon() first');
@@ -575,14 +579,16 @@ export async function waitTurn(threadId, turnId, timeoutMs = 45_000) {
   if (state.completed) return turnResult(state, false);
 
   const numericTimeout = Number(timeoutMs);
-  const waitMs = Number.isFinite(numericTimeout) && numericTimeout >= 0 ? numericTimeout : 45_000;
+  const hasTimeout = Number.isFinite(numericTimeout) && numericTimeout > 0;
   return new Promise(resolve => {
     const waiter = {
-      timer: setTimeout(() => {
-        const idx = state.waiters.indexOf(waiter);
-        if (idx !== -1) state.waiters.splice(idx, 1);
-        resolve(turnResult(state, true));
-      }, waitMs),
+      timer: hasTimeout
+        ? setTimeout(() => {
+            const idx = state.waiters.indexOf(waiter);
+            if (idx !== -1) state.waiters.splice(idx, 1);
+            resolve(turnResult(state, true));
+          }, numericTimeout)
+        : null,
       resolve,
     };
     state.waiters.push(waiter);

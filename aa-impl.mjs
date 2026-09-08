@@ -37,19 +37,22 @@ import {
 } from './adapters/agy.mjs';
 
 import { dispatchClaude } from './adapters/claude.mjs';
+import { reserveRelay, RELAY_TOOL } from './pm-relay/control.mjs';
+import { capEffort, capTier } from './adapters/effort-policy.mjs';
 import { classifyRisk } from './bridge/policy/risk.mjs';
+import { readJsonFile, writeJsonFileAtomic } from './core/state-store.mjs';
 
 const HOME = process.env.USERPROFILE || process.env.HOME || homedir();
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SHIM_PATH = join(HERE, 'aa-mcp.mjs');
 
-const STATE_PATH = process.env.AA_STATE || join(HERE, '.aa-state.json');
+export const STATE_PATH = process.env.AA_STATE || join(HERE, '.aa-state.json');
 const STATE_LOCK_PATH = `${STATE_PATH}.lock`;
 const CODER_CHARTER_PATH = join(HERE, 'bridge', 'charter', 'coder-charter.md');
 
-// Default timeouts — idle 240000 (120s causes Codex skill warmup deaths).
-const MAX_WALL_MS = Number(process.env.AA_MAX_WALL_MS || 1_800_000);
-const IDLE_MS     = Number(process.env.AA_IDLE_MS     || 240_000);
+// Default inference timeouts — 0 means unlimited (disabled).
+const MAX_WALL_MS = Number(process.env.AA_MAX_WALL_MS ?? 0);
+const IDLE_MS     = Number(process.env.AA_IDLE_MS     ?? 0);
 const HEARTBEAT_MS = 10_000;
 const COLLECT_TIMEOUT_MAX_MS = 120_000;
 const QUOTA_COOLDOWN_DEFAULT_MS = 5 * 60_000;
@@ -122,14 +125,14 @@ function normalizeVendor(v) {
 function normalizeAgentNode(def) {
   // Normalize vendors in chain entries
   if (Array.isArray(def.chain) && def.chain.length > 0) {
-    return { ...def, chain: def.chain.map(e => ({ ...e, vendor: normalizeVendor(e.vendor) })) };
+    return { ...def, chain: def.chain.map(e => capTier({ ...e, vendor: normalizeVendor(e.vendor) })) };
   }
   // v1 inline: promote to single-element chain
   if (def.vendor) {
     const entry = { vendor: normalizeVendor(def.vendor) };
     if (def.model)  entry.model  = def.model;
     if (def.effort) entry.effort = def.effort;
-    return { ...def, chain: [entry] };
+    return { ...def, chain: [capTier(entry)] };
   }
   return def;
 }
@@ -144,6 +147,8 @@ export const EFFORT_RANKS = {
 };
 
 function checkEffortAgainstBounds(entry, effort) {
+  entry = capTier(entry || {});
+  effort = capEffort(effort);
   if (!effort) return null;
   const normalized = String(effort).toLowerCase();
   if (normalized === 'ultra') return "effort 'ultra' is forbidden";
@@ -379,13 +384,15 @@ function withStateLock(fn) {
   }
 }
 
-function loadStateUnlocked() {
-  try {
-    if (existsSync(STATE_PATH)) return JSON.parse(readFileSync(STATE_PATH, 'utf8'));
-  } catch (e) { log('state load failed: ' + e.message); }
-  return { agents: {}, tasks: {}, quota_events: [] };
+// Missing state file is a legitimate first run and yields the default.
+// An existing-but-corrupt/unreadable file throws (StateReadError) rather than
+// silently returning the default -- a caller that swallowed this into an
+// empty default would then write that empty default straight back over the
+// real file, silently erasing every persisted task.
+export function loadStateUnlocked() {
+  return readJsonFile(STATE_PATH, () => ({ agents: {}, tasks: {}, quota_events: [] }));
 }
-function loadState() {
+export function loadState() {
   try {
     return withStateLock(loadStateUnlocked);
   } catch (e) {
@@ -393,11 +400,11 @@ function loadState() {
     return loadStateUnlocked();
   }
 }
-function saveState(s) {
+export function saveState(s) {
   try {
     withStateLock(() => {
       mkdirSync(dirname(STATE_PATH), { recursive: true });
-      writeFileSync(STATE_PATH, JSON.stringify(s, null, 2), 'utf8');
+      writeJsonFileAtomic(STATE_PATH, s);
     });
   } catch (e) { log('state save failed: ' + e.message); }
 }
@@ -453,22 +460,27 @@ function ensureConfiguredAgentStates(state) {
   return state;
 }
 
-function updateState(mutator) {
+export function updateState(mutator) {
   return withStateLock(() => {
+    // If the on-disk file is corrupt/unreadable, loadStateUnlocked throws here
+    // and this whole call bails out before the mutator runs or anything is
+    // written -- the existing (possibly still-corrupt) file is left exactly
+    // as it was rather than being replaced with an emptied-out default.
     const fresh = loadStateUnlocked();
     fresh.agents = { ...(STATE.agents || {}), ...(fresh.agents || {}) };
     fresh.tasks = fresh.tasks || {};
+    fresh.account_locks = { ...(STATE.account_locks || {}), ...(fresh.account_locks || {}) };
     fresh.quota_events = fresh.quota_events || [];
     ensureConfiguredAgentStates(fresh);
     const result = mutator(fresh);
     mkdirSync(dirname(STATE_PATH), { recursive: true });
-    writeFileSync(STATE_PATH, JSON.stringify(fresh, null, 2), 'utf8');
+    writeJsonFileAtomic(STATE_PATH, fresh);
     STATE = fresh;
     return result;
   });
 }
 
-function updateTaskState(taskId, patch) {
+export function updateTaskState(taskId, patch) {
   return updateState(state => {
     const current = state.tasks[taskId] || {};
     const next = typeof patch === 'function' ? patch(current) : { ...current, ...patch };
@@ -708,6 +720,7 @@ function composeQuotaContinuationTask(task, continuation, entry) {
 }
 
 async function dispatchChainEntry(entry, agentId, task, cwd, sessionId, timerOpts, continuation = null) {
+  entry = capTier(entry);
   const { vendor, model, effort, cliModel } = entry;
   const accountSuffix = entry.account_id ? `-${entry.account_id}` : '';
   const tierId = `${agentId}${accountSuffix}-${vendor}-${(model || '').replace(/[^a-zA-Z0-9]/g, '_').slice(0, 20)}`;
@@ -780,7 +793,38 @@ async function dispatchChainEntry(entry, agentId, task, cwd, sessionId, timerOpt
 
 // ─── shouldFailover ───────────────────────────────────────────────────────────
 export function shouldFailover(verdict) {
-  return ['QUOTA_EXHAUSTED', 'TIMEOUT', 'DEAD', 'SILENT_BAIL', 'TRANSIENT'].includes(verdict);
+  return ['QUOTA_EXHAUSTED', 'TIMEOUT', 'DEAD', 'SILENT_BAIL', 'TRANSIENT', 'ACCOUNT_LOCKED'].includes(verdict);
+}
+
+export function tryLockAccountId(accountId, taskId) {
+  if (!accountId) return true;
+  return updateState(state => {
+    state.account_locks = state.account_locks || {};
+    const existing = state.account_locks[accountId];
+    if (existing && existing.taskId !== taskId) {
+      const existingTask = state.tasks?.[existing.taskId];
+      const isTaskEnded = existingTask && existingTask.status !== 'RUNNING';
+      if (!isTaskEnded && isProcessAlive(existing.pid)) {
+        return false;
+      }
+    }
+    state.account_locks[accountId] = {
+      taskId,
+      pid: process.pid,
+      locked_at: new Date().toISOString(),
+    };
+    return true;
+  });
+}
+
+export function unlockAccountId(accountId, taskId) {
+  if (!accountId) return;
+  updateState(state => {
+    state.account_locks = state.account_locks || {};
+    if (state.account_locks[accountId]?.taskId === taskId) {
+      delete state.account_locks[accountId];
+    }
+  });
 }
 
 export function shouldSkipKnownState(state, now = new Date()) {
@@ -799,6 +843,7 @@ function verdictToStatus(verdict) {
   if (verdict === 'TIMEOUT') return 'TIMEOUT';
   if (verdict === 'DEAD') return 'BACKEND_AUTH_FAILED';
   if (verdict === 'SUNSET') return 'SUNSET';
+  if (verdict === 'ACCOUNT_LOCKED') return 'ACCOUNT_LOCKED';
   return 'FAILED';
 }
 
@@ -939,6 +984,8 @@ function getQuotaStatus(args) {
 // Applies optional per-dispatch overrides to a chain copy.
 // Returns { effectiveChain, overrideApplied }.
 function buildOverriddenChain(baseChain, { tier = 0, vendor, model, effort } = {}) {
+  baseChain = baseChain.map(capTier);
+  if (effort) effort = capEffort(effort);
   // Validate tier (Number.isInteger also rejects NaN, which slips past range checks)
   if (!Number.isInteger(tier) || tier < 0 || tier >= baseChain.length) {
     return { error: `tier ${tier} is invalid or out of range; chain has ${baseChain.length} tier(s) (0–${baseChain.length - 1}).` };
@@ -1038,13 +1085,16 @@ export async function delegateTask(args) {
     effort: args.effort  || null,
   });
   if (overrideResult.error) return { error: overrideResult.error };
-  const { effectiveChain, overrideApplied } = overrideResult;
+  let { effectiveChain, overrideApplied } = overrideResult;
+  if (args.__single_tier_only && effectiveChain.length > 0) {
+    effectiveChain = [effectiveChain[0]];
+  }
 
-  // Resolve timeouts from config
+  // Resolve timeouts from config (0 means unlimited)
   const cfgTimeouts = CONFIG.timeouts || {};
   const timerOpts = {
-    idleMs: Number(cfgTimeouts.idle_ms || IDLE_MS),
-    wallMs: Number(cfgTimeouts.attempt_ms || cfgTimeouts.hard_ms || MAX_WALL_MS),
+    idleMs: Number(cfgTimeouts.idle_ms ?? IDLE_MS),
+    wallMs: Number(cfgTimeouts.attempt_ms ?? cfgTimeouts.hard_ms ?? MAX_WALL_MS),
   };
 
   const taskId = args.__task_id || newTaskId();
@@ -1194,6 +1244,60 @@ export async function delegateTask(args) {
       });
     if (isKillProtected(providerState)) return providerState.result || { status: providerState.status, task_id: taskId };
 
+    if (entry.account_id) {
+      const lockOk = tryLockAccountId(entry.account_id, taskId);
+      if (!lockOk) {
+        const verdict = 'ACCOUNT_LOCKED';
+        const status = 'ACCOUNT_LOCKED';
+        const exitReason = `Account '${entry.account_id}' is locked by another running task`;
+        const out = {
+          result: { code: -1, stdout: '', stderr: exitReason, timedOut: false, idleTimedOut: false, ms: 0 },
+          worktree: null,
+          branch: null,
+          verdict: { verdict, reason: exitReason, reset_hint: null },
+          diffInfo: { diff: '', files: [] },
+          rawTail: exitReason,
+          baseCommit: null,
+          escaped: false,
+          escapeDetail: null,
+        };
+        const chainAttempt = {
+          tier_index: globalTierIdx,
+          vendor: entry.vendor,
+          account_id: entry.account_id || null,
+          account_pool: entry.account_pool || null,
+          model: entry.model || null,
+          effort: entry.effort || null,
+          status,
+          verdict,
+          exit_reason: exitReason,
+          reset_hint: null,
+          worktree: null,
+          branch: null,
+          escaped: false,
+          escape_detail: null,
+        };
+        chainAttempts.push(chainAttempt);
+        last = { taskId, status, verdict, entry, out, agent };
+        log(`chain[${globalTierIdx}] ${agent} account '${entry.account_id}' is locked, failing over`);
+        const willFailover = i < effectiveChain.length - 1;
+        updateState(state => {
+          const current = state.tasks[taskId] || {};
+          const terminal = isKillProtected(current);
+          if (terminal) return;
+          state.tasks[taskId] = {
+            ...current,
+            status: terminal ? current.status : (willFailover ? 'RUNNING' : status),
+            attempts: chainAttempts.length,
+            chain_attempts: chainAttempts,
+            ended_ts: terminal ? current.ended_ts : (willFailover ? undefined : new Date().toISOString()),
+          };
+        });
+        if (willFailover) continue;
+        break;
+      }
+    }
+
     const continuingHere = continuation
       && entry.vendor === 'codex'
       && entry.account_pool === 'teamcodex'
@@ -1202,7 +1306,14 @@ export async function delegateTask(args) {
       ? continuation
       : null;
     continuation = null;
-    const out = await dispatchChainEntry(entry, agent, task, cwd, sessionId, timerOpts, continuingHere);
+    let out;
+    try {
+      out = await dispatchChainEntry(entry, agent, task, cwd, sessionId, timerOpts, continuingHere);
+    } finally {
+      if (entry.account_id) {
+        unlockAccountId(entry.account_id, taskId);
+      }
+    }
     const verdict = out.verdict.verdict;
     const status = verdictToStatus(verdict);
 
@@ -1420,6 +1531,9 @@ async function delegateManyTasks(args) {
     ? { index, ok: true, result: outcome.value }
     : { index, ok: false, error: String(outcome.reason?.message || outcome.reason) });
 }
+
+// Reserve is a transport/control surface, never the coder pipeline.
+export { reserveRelay as reserve_delegate, reserveRelay as reserveDelegate, reserveRelay as reserve_relay } from './pm-relay/control.mjs';
 
 // ─── Non-blocking dispatch lifecycle ─────────────────────────────────────────
 function validateDispatchTaskArgs(args) {
@@ -1929,7 +2043,7 @@ async function runBackgroundTask(taskId) {
         return;
       }
       const cfgTimeouts = CONFIG?.timeouts || {};
-      const wallMs = Number(cfgTimeouts.hard_ms || MAX_WALL_MS);
+      const wallMs = Number(cfgTimeouts.hard_ms ?? MAX_WALL_MS);
       let waitRes;
       try {
         waitRes = await adapter.waitTurn(task.thread_id, task.turn_id, wallMs);
@@ -2084,8 +2198,8 @@ export function selectReviewRoute({
     const candidateModel = tierEntry.model || null;
     const tierEffort = tierEntry.effort || null;
 
-    const autoRiskEffort = risk === 'HIGH' ? 'high' : risk === 'MEDIUM' ? 'medium' : 'low';
-    const effectiveEffort = candidateVendor === 'codex' ? (effort || tierEffort || autoRiskEffort) : null;
+    const autoRiskEffort = risk === 'HIGH' ? 'medium' : risk === 'MEDIUM' ? 'medium' : 'low';
+    const effectiveEffort = candidateVendor === 'codex' ? capEffort(effort || tierEffort || autoRiskEffort) : null;
     const effortBoundError = checkEffortAgainstBounds(tierEntry, effectiveEffort);
     if (effortBoundError) {
       return { ok: false, reason: effortBoundError };
@@ -2176,10 +2290,10 @@ export function selectReviewRoute({
     };
   }
 
-  const autoRiskEffort = risk === 'HIGH' ? 'high' : risk === 'MEDIUM' ? 'medium' : 'low';
+  const autoRiskEffort = risk === 'HIGH' ? 'medium' : risk === 'MEDIUM' ? 'medium' : 'low';
   let firstEffortBoundError = null;
   const compatibleCandidates = availableCandidates.filter(candidate => {
-    const effectiveEffort = candidate.vendor === 'codex' ? (effort || candidate.effort || autoRiskEffort) : null;
+    const effectiveEffort = candidate.vendor === 'codex' ? capEffort(effort || candidate.effort || autoRiskEffort) : null;
     const effortBoundError = checkEffortAgainstBounds(candidate.rawEntry, effectiveEffort);
     if (effortBoundError) {
       firstEffortBoundError ??= effortBoundError;
@@ -2226,7 +2340,7 @@ export function selectReviewRoute({
     }
   }
 
-  const effectiveEffort = selected.vendor === 'codex' ? (effort || selected.effort || autoRiskEffort) : null;
+  const effectiveEffort = selected.vendor === 'codex' ? capEffort(effort || selected.effort || autoRiskEffort) : null;
 
   const routeInfo = {
     author_backend: authorIdentity?.backend || null,
@@ -2383,21 +2497,39 @@ function reviewStatus(reviewVerdict) {
   return reviewVerdict === 'PASS' || reviewVerdict === 'WARNING' ? 'SUCCESS' : 'FAIL';
 }
 
-async function gitMetaDigest(repo) {
+async function gitMetaDigest(repo, scope = 'strict') {
   const parts = [];
+  // Always capture HEAD, index entries and working-tree status.
   for (const args of [
     ['rev-parse', 'HEAD'],
-    ['for-each-ref', '--format=%(refname) %(objectname)'],
+    ['symbolic-ref', '--quiet', 'HEAD'],
+    ['ls-files', '--stage', '-z'],
     ['config', '--local', '--list'],
     ['status', '--porcelain=v1', '--untracked-files=all'],
   ]) {
     const r = await runGit(repo, args);
     parts.push(args.join(' ') + '\n' + (r.stdout || ''));
   }
+  if (scope === 'source') {
+    // Source scope: bind the symbolic HEAD ref (current branch name) and its
+    // resolved OID only.  Unrelated branch refs written by other worktrees are
+    // intentionally excluded so they do not trigger false read-only violations.
+    const symRef = await runGit(repo, ['symbolic-ref', '--quiet', 'HEAD']);
+    const symRefName = symRef.code === 0 ? symRef.stdout.trim() : '';
+    parts.push('symbolic-ref HEAD\n' + symRefName);
+    if (symRefName) {
+      const branchOid = await runGit(repo, ['rev-parse', '--verify', '--quiet', symRefName]);
+      parts.push('rev-parse ' + symRefName + '\n' + (branchOid.code === 0 ? branchOid.stdout.trim() : ''));
+    }
+  } else {
+    // Strict scope (default): capture all refs so any ref mutation is detected.
+    const r = await runGit(repo, ['for-each-ref', '--format=%(refname) %(objectname)']);
+    parts.push('for-each-ref --format=%(refname) %(objectname)\n' + (r.stdout || ''));
+  }
   return createHash('sha256').update(parts.join('\0')).digest('hex');
 }
 
-export async function snapshotReviewTree(worktree) {
+export async function snapshotReviewTree(worktree, { scope = 'strict' } = {}) {
   const groups = [
     ['tracked', ['ls-files', '-z']],
     ['untracked', ['ls-files', '-z', '-o', '--exclude-standard']],
@@ -2415,7 +2547,7 @@ export async function snapshotReviewTree(worktree) {
     }
     hashes[name] = digest.digest('hex');
   }
-  hashes.gitmeta = await gitMetaDigest(worktree);
+  hashes.gitmeta = await gitMetaDigest(worktree, scope);
   return hashes;
 }
 
@@ -2533,8 +2665,8 @@ async function fastReviewTask(args, internalCtx = null) {
 
   const cfgTimeouts = CONFIG.timeouts || {};
   const timerOpts = {
-    idleMs: Number(cfgTimeouts.idle_ms || IDLE_MS),
-    wallMs: Number(cfgTimeouts.hard_ms || MAX_WALL_MS),
+    idleMs: Number(cfgTimeouts.idle_ms ?? IDLE_MS),
+    wallMs: Number(cfgTimeouts.hard_ms ?? MAX_WALL_MS),
   };
 
   let initialDiffInfo;
@@ -2641,9 +2773,10 @@ async function fastReviewTask(args, internalCtx = null) {
       };
     } else {
     // All providers receive a disposable candidate clone.  Snapshot both trees:
-    // clone changes prove a reviewer attempted a write, source changes prove a
-    // containment failure.
-    const sourceBefore = await snapshotReviewTree(target);
+    // clone changes (strict scope) prove a reviewer attempted a write; source
+    // changes (source scope) prove a containment failure while ignoring
+    // unrelated branch refs written by linked worktrees.
+    const sourceBefore = await snapshotReviewTree(target, { scope: 'source' });
     const isolated = await createReviewClone(target, candidateSha);
     reviewRoot = isolated.root;
     const reviewClone = isolated.clone;
@@ -2684,7 +2817,7 @@ async function fastReviewTask(args, internalCtx = null) {
     }
 
     const [cloneAfter, sourceAfter] = await Promise.all([
-      snapshotReviewTree(reviewClone), snapshotReviewTree(target),
+      snapshotReviewTree(reviewClone), snapshotReviewTree(target, { scope: 'source' }),
     ]);
     if (!reviewSnapshotsMatch(cloneBefore, cloneAfter) || !reviewSnapshotsMatch(sourceBefore, sourceAfter)) {
       readOnlyViolation = 'READ_ONLY_VIOLATION';
@@ -3280,12 +3413,15 @@ export const TOOLS = [
       properties: {},
     },
   },
+  RELAY_TOOL,
+  { ...RELAY_TOOL, name: 'reserve_delegate' },
 ];
 
 export async function handleToolCall(name, args = {}) {
   if (name === 'aa_hierarchy') return getHierarchy();
   if (name === 'aa_agents') return getAgents();
   if (name === 'aa_delegate') return delegateTask(args);
+  if (name === 'reserve_delegate' || name === 'reserve_relay') return reserveRelay(args);
   if (name === 'aa_delegate_many') return delegateManyTasks(args);
   if (name === 'aa_dispatch') return dispatchTasks(args);
   if (name === 'aa_status') return statusTasks(args);
