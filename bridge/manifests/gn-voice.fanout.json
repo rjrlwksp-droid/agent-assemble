@@ -54,7 +54,7 @@
     "hint": {
       "coder-cx": "정량 지표(p10~p90 범위) 엄격 준수 및 제약 조건 검증",
       "coder-gem": "대량 장르팩 기계적 변환 및 병렬 윤문",
-      "coder-cla": "AI 상투구(ai-tells) 및 미세 윤문티/부자연스러움 방어"
+      "coder-agy-cla": "AI 상투구(ai-tells) 및 미세 윤문티/부자연스러움 방어"
     }
   },
   "notes": "gn-voice는 파이썬 표준 라이브러리(stdlib)만 사용하는 결정론적 검증기(scripts/verify_style.py)를 제공하며, 공유 캐시나 락파일 등 머신 전역 상태(global_state)가 일체 없음을 확인 완료함."

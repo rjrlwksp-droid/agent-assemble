@@ -57,7 +57,7 @@
     "hint": {
       "coder-cx": "타이포그래피 레이아웃(영역·롤라벨·정확 카피) 및 엄격한 HEX/수치 제약 검증",
       "coder-gem": "대량 컷 프롬프트 기계적 컴파일 및 마스터 템플릿 6섹션 전개",
-      "coder-cla": "화보 Format B 슬롯 12종 및 Tier-2 안전 컴플라이언스 페어 방어"
+      "coder-agy-cla": "화보 Format B 슬롯 12종 및 Tier-2 안전 컴플라이언스 페어 방어"
     }
   },
   "notes": "image-prompt 검증기(check_prompt.mjs)는 zero-dependency Node ESM 스크립트로 동작하며, 머신 전역 상태(global_state)나 외부 의존성이 전혀 없음을 확인 완료함."

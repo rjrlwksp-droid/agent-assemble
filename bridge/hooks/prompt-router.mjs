@@ -14,8 +14,22 @@ function writeRulesLoadFailure() {
   process.stdout.write('[prompt-router] rules unavailable: bridge/hooks/prompt-rules.json could not be read; continuing without routing.\n');
 }
 
+const READONLY_KEYWORDS = [
+  '읽기 전용', '읽기전용',
+  '수정 금지', '수정금지',
+  '커밋 금지', '커밋금지',
+  '변경 금지', '변경금지',
+  'read-only', 'readonly', 'read only',
+  'no edit', 'no-edit', 'no modify', 'no-modify',
+  'no commit', 'no-commit',
+  'do not edit', 'do not modify', 'do not commit',
+  'dont edit', 'dont modify', 'dont commit'
+];
+
 function matchMode(prompt, modes) {
   const normalizedPrompt = prompt.toLocaleLowerCase();
+  const matchedReadOnlyKw = READONLY_KEYWORDS.filter((kw) => normalizedPrompt.includes(kw.toLocaleLowerCase()));
+  const isReadOnly = matchedReadOnlyKw.length > 0;
   const candidates = [];
 
   for (const [name, rule] of Object.entries(modes)) {
@@ -43,6 +57,19 @@ function matchMode(prompt, modes) {
         matchedKeywords
       });
     }
+  }
+
+  if (isReadOnly) {
+    const nonWriteCandidates = candidates.filter((c) => c.name !== 'implement' && c.name !== 'deploy');
+    if (nonWriteCandidates.length > 0) {
+      nonWriteCandidates.sort((left, right) => {
+        if (right.priority !== left.priority) return right.priority - left.priority;
+        if (right.matchCount !== left.matchCount) return right.matchCount - left.matchCount;
+        return TIE_BREAK_ORDER.indexOf(left.name) - TIE_BREAK_ORDER.indexOf(right.name);
+      });
+      return nonWriteCandidates[0];
+    }
+    return { name: 'explore', priority: 100, matchCount: 1, matchedKeywords: matchedReadOnlyKw };
   }
 
   if (candidates.length === 0) return { name: 'chat', matchedKeywords: [] };

@@ -73,7 +73,7 @@
     "hint": {
       "coder-cx": "수치 제약(G10 실재성, 단락 최대 8행, 캡션 정합) 준수 챕터 집필",
       "coder-gem": "대량 챕터 본문 초안 병렬 작성 및 마크다운 포맷팅",
-      "coder-cla": "문맥 일관성, 적대적 패턴 방어 및 도해(diagrams SVG/JSON) 정밀 작성"
+      "coder-agy-cla": "문맥 일관성, 적대적 패턴 방어 및 도해(diagrams SVG/JSON) 정밀 작성"
     }
   },
   "notes": "1) Typst(0.14.x) 및 전역 Playwright 미설치 환경으로, 개별 코더 슬롯은 마크다운(chapters/ch-NN.md) 및 도해(diagrams/fig-NN.json) 작성에 집중하고 전체 렌더링/빌드는 PM이 비위임(non_delegable)으로 처리함. 2) 전역 상태(global_state)는 책 프로젝트 디렉터리 격리로 인해 존재하지 않음을 확인. 3) G7/G8/G9 전역 리듬 붕괴 방지를 위해 슬롯별 리듬 쿼터(예: 슬롯당 챕터별 시각 요소 1~2개 필수 배치, 단락 길이 4~8행 유지, 연속 순텍스트 2면 이하 제약)를 준수하도록 유도함."

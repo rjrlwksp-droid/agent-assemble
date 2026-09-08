@@ -64,7 +64,7 @@
     "hint": {
       "coder-cx": "수치 제약(프레임 카운트 검증, grid 정합성) 및 frames-manifest.json 정확성 담당 state 샤드.",
       "coder-gem": "대량 state 병렬 extract 처리. extract_sprite_row_frames.py 기계적 실행 최적화.",
-      "coder-cla": "QA contact sheet 검토 및 적대적 패턴(비정상 프레임 크기, 투명도 이상) 탐지."
+      "coder-agy-cla": "QA contact sheet 검토 및 적대적 패턴(비정상 프레임 크기, 투명도 이상) 탐지."
     }
   },
   "notes": "1) kuma:image-gen 이 머신 미설치: raw/<state>.png 공급은 외부 이미지 생성 단계. AA 팬아웃은 extraction·atlas 합성·QA에만 적용. 이미지 생성 단계는 non_delegable. 2) 팬아웃 경계: prepare_sprite_run.py(slot 0, 직렬) → [image-gen, NON-DELEGABLE] → extract_sprite_row_frames.py(slots 0-2, state 병렬) → compose_sprite_atlas.py(slot 0, 직렬, final) → preview_animation.py(slot 0, 직렬). 3) run-dir lock 필수. 동일 state 두 슬롯 배정 금지. 4) output contract: manifest.json.frame_layout이 런타임 SSoT. atlas alpha 역산 금지."
