@@ -56,7 +56,7 @@ async function fixture(fn, options = {}) {
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const body = { model: 'gpt-5.6-luna', instructions: 'existing instructions', reasoning: { effort: 'low' }, input: [{ role: 'user', content: [{ type: 'input_text', text: rawText }] }, { type: 'function_call_output', call_id: 'already_executed', output: 'Existing file written; QA pending' }], tools: [{ type: 'function', name: 'exec_command', parameters: { type: 'object' } }] };
-  return { root, leases, calls, relay, body, post: (data = body) => fetch(`http://127.0.0.1:${server.address().port}/codex/responses`, { method: 'POST', headers: { session_id: 'conversation', 'content-type': 'application/json' }, body: JSON.stringify(data) }), close: async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); rmSync(root, { recursive: true, force: true }); } };
+  return { root, leases, calls, relay, body, post: (data = body, accept = null) => fetch(`http://127.0.0.1:${server.address().port}/codex/responses`, { method: 'POST', headers: { session_id: 'conversation', 'content-type': 'application/json', ...(accept ? { accept } : {}) }, body: JSON.stringify(data) }), close: async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); rmSync(root, { recursive: true, force: true }); } };
 }
 test('strict explicit quota only; assistant prose, generic 429/capacity/auth are not exhaustion', () => {
   for (const value of [
@@ -114,6 +114,15 @@ test('in-flight PM progress is persisted separately while terminal response stay
     assert.equal(state.progress.account, 'codex-1');
     assert.ok(state.progress.bytes > 0);
     assert.equal(state.unresolved_request, undefined);
+  } finally { await f.close(); }
+});
+test('accepted SSE PM response is forwarded live while bytes remain recorded for QA', async () => {
+  const f = await fixture(() => new Response(sse(rawText), { headers: { 'content-type': 'text/event-stream' } }));
+  try {
+    const response = await f.post(f.body, 'text/event-stream');
+    assert.equal(response.headers.get('content-type'), 'text/event-stream');
+    assert.deepEqual(Buffer.from(await response.arrayBuffer()), sse(rawText));
+    assert.ok(resolveSession(f.root, 'conversation').progress.bytes > 0);
   } finally { await f.close(); }
 });
 test('nonquota rejection and uncertain transport never switch accounts or replay', async () => {

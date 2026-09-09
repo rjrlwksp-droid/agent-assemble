@@ -41,6 +41,7 @@ function errorResult(code, message) {
   return { status: code, headers: { 'content-type': 'application/json' }, bytes: Buffer.from(JSON.stringify({ error: { type: 'pm_relay_error', message } })) };
 }
 async function send(res, result) {
+  if (result?.streamed) return;
   res.writeHead(result.status, filteredHeaders(result.headers));
   // Buffering until terminal status prevents exposing a tool call from an
   // exhausted attempt and then executing it again on its successor.
@@ -141,14 +142,24 @@ export function createPmRelay({ root = DEFAULT_STATE_DIR, fetchImpl = fetch, quo
         try {
           const upstream = await fetchImpl(`http://127.0.0.1:${port}${req.url}`, { method: 'POST', headers, body: JSON.stringify(request), signal: AbortSignal.timeout(timeoutMs) });
           const chunks = []; let total = 0;
+          const contentType = String(upstream.headers.get?.('content-type') || upstream.headers?.['content-type'] || '').toLowerCase();
+          const liveStream = upstream.ok && contentType.includes('text/event-stream')
+            && /text\/event-stream/i.test(String(req.headers.accept || ''));
+          if (liveStream) {
+            const safeHeaders = filteredHeaders(Object.fromEntries(upstream.headers));
+            res.writeHead(upstream.status, safeHeaders);
+          }
           for await (const chunk of upstream.body) {
             total += chunk.length;
             if (total > maxBytes) throw new Error('PM response exceeded configured storage limit');
-            chunks.push(Buffer.from(chunk));
+            const buffer = Buffer.from(chunk);
+            chunks.push(buffer);
+            if (liveStream && !res.destroyed) res.write(buffer);
             state.progress = { type: 'progress', request_key: requestKey, account, bytes: total, at: new Date().toISOString() };
             writeJson(sessionPath(root, canonical), state);
           }
-          result = { status: upstream.status, headers: Object.fromEntries(upstream.headers), bytes: Buffer.concat(chunks) };
+          if (liveStream && !res.destroyed) res.end();
+          result = { status: upstream.status, headers: Object.fromEntries(upstream.headers), bytes: Buffer.concat(chunks), streamed: liveStream };
         } catch {
           return errorResult(502, 'PM transport failed after dispatch; outcome is uncertain. Request was not replayed and account was not changed.');
         }
@@ -164,6 +175,7 @@ export function createPmRelay({ root = DEFAULT_STATE_DIR, fetchImpl = fetch, quo
             continue;
           }
         } else if (!completeResponse(result.status, result.headers, result.bytes)) {
+          if (result.streamed) return result;
           return errorResult(502, 'Incomplete PM response; no output or tool call was released, and no account switch or replay occurred.');
         }
         writeFileSync(responsePath, result.bytes, { mode: 0o600 });
