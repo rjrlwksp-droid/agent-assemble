@@ -7,6 +7,9 @@ import { join } from 'node:path';
 import { once } from 'node:events';
 import { capEffort } from '../adapters/effort-policy.mjs';
 import { ACCOUNTS, DEFAULT_STATE_DIR, keyOf, readJson, writeJson, resolveSession, sessionPath } from './state.mjs';
+import { createAccountLeases } from '../core/account-leases.mjs';
+import { createTeamcodexQuotaProvider } from './quota-adapter.mjs';
+import { selectPm } from '../core/operating-model.mjs';
 
 const PM_INSTRUCTIONS = '\n[Active Astra PM relay contract]\nYou are the active Astra PM. You own implementation, delegation, tools, QA, integration, and completion judgments in this SAME desktop conversation and workspace. The Reserve is only a deterministic transport mirroring your output. Preserve the user input and all prior work; inspect current artifacts before continuing, do not repeat completed actions. Use the supplied conversation and tool results as continuation context. Report progress, questions, and final answers in Korean. Never ask the Reserve to plan, implement, validate, summarize, or decide completion. All PM and worker reasoning effort is capped at medium; preserve requested low. Never escalate to high/xhigh/max/ultra. Use tools and QA directly or delegate authorized work; do not call reserve_delegate recursively.\n';
 const OMIT_HEADERS = new Set(['host', 'connection', 'content-length', 'transfer-encoding', 'content-encoding', 'accept-encoding', 'keep-alive']);
@@ -57,7 +60,7 @@ function completeResponse(status, headers, bytes) {
     try { return JSON.parse(line.slice(5)).type === 'response.completed'; } catch { return false; }
   });
 }
-export function createPmRelay({ root = DEFAULT_STATE_DIR, fetchImpl = fetch, maxBytes = 64 * 1024 * 1024, timeoutMs = 15 * 60_000 } = {}) {
+export function createPmRelay({ root = DEFAULT_STATE_DIR, fetchImpl = fetch, quotaProvider = createTeamcodexQuotaProvider(), leases = createAccountLeases(), maxBytes = 64 * 1024 * 1024, timeoutMs = 15 * 60_000 } = {}) {
   const internalKey = randomUUID();
   const inFlight = new Map();
   const isInternal = req => req.headers['x-aa-pm-internal'] === internalKey;
@@ -99,17 +102,38 @@ export function createPmRelay({ root = DEFAULT_STATE_DIR, fetchImpl = fetch, max
       if (error.code !== 'EEXIST') throw error;
       await send(res, errorResult(409, 'PM conversation is busy or has an unresolved owner; no account switch or replay occurred.')); return true;
     }
+    let leasedAccount = null;
+    const leaseOwner = `pm:${canonical}:${requestKey}:${randomUUID()}`;
     const operation = (async () => {
+      const state = resolveSession(root, canonical);
+      let telemetry = {};
+      if (state.operating_model) {
+        try { telemetry = quotaProvider ? await quotaProvider() : {}; } catch { telemetry = {}; }
+        state.telemetry_status = { source: quotaProvider ? 'provider' : 'disabled', status: Object.keys(telemetry || {}).length ? 'observed' : 'unavailable', reason: quotaProvider ? null : 'Live quota provider explicitly disabled' };
+        const selection = selectPm({ current: state.active_account, telemetry, locks: leases.snapshot() });
+        state.pm_selection = selection;
+        writeJson(sessionPath(root, canonical), state);
+        if (!selection.account) return errorResult(503, `PM selection unavailable: ${selection.reason}`);
+        state.active_account = selection.account;
+        delete state.exhausted;
+      }
+      if (!leases.acquire(state.active_account, leaseOwner)) return errorResult(503, 'PM account is leased; no dispatch occurred.');
+      leasedAccount = state.active_account;
       mkdirSync(directory, { recursive: true });
       // Credentials and request headers are deliberately never persisted.
       writeFileSync(join(directory, 'request.json'), body, { mode: 0o600 });
       writeJson(receiptPath, { state: 'dispatching', session_id: canonical, request_key: requestKey, created_at: new Date().toISOString() });
-      const state = resolveSession(root, canonical);
       state.unresolved_request = requestKey;
       let result;
-      for (let index = ACCOUNTS.indexOf(state.active_account); index < ACCOUNTS.length; index++) {
-        const account = ACCOUNTS[index];
+      const accounts = ACCOUNTS.slice(ACCOUNTS.indexOf(state.active_account));
+      for (let index = 0; index < accounts.length; index++) {
+        const account = accounts[index];
+        if (leasedAccount !== account && !leases.acquire(account, leaseOwner)) return errorResult(503, 'PM account ' + account + ' is leased; no dispatch occurred on this account.');
+        leasedAccount = account;
+        state.active_account = account;
         const request = { ...parsed, model: state.model, reasoning: { ...parsed.reasoning, effort: capEffort(parsed.reasoning?.effort, 'low') }, instructions: (parsed.instructions || '') + PM_INSTRUCTIONS };
+        if (state.operating_model) request.instructions += '\n[PM handoff checkpoint]\n' + JSON.stringify(state.checkpoint || { requirements: 'pending; structure and confirm before delegation' })
+          + '\nStructure each user request into confirmed requirements before delegation. Use aa_operating_plan and pm_session_id for workers. Only independently reviewed results may be aggregated; use existing aa_review/aa-recover gates for integration.';
         const headers = { ...filteredHeaders(req.headers), 'content-type': 'application/json', 'x-teamcodex-account': account, 'x-aa-pm-internal': internalKey };
         const started = { type: 'dispatch', request_key: requestKey, account, model: request.model, effort: request.reasoning.effort, at: new Date().toISOString(), input_sha256: keyOf(JSON.stringify(parsed.input)), tools_sha256: keyOf(JSON.stringify(parsed.tools || [])) };
         state.events.push(started);
@@ -129,10 +153,14 @@ export function createPmRelay({ root = DEFAULT_STATE_DIR, fetchImpl = fetch, max
         writeFileSync(join(directory, `${account}.response.bin`), result.bytes, { mode: 0o600 });
         if (explicitQuota(result.status, result.headers, result.bytes)) {
           state.events.push({ type: 'quota_exhausted', account, request_key: requestKey, at: new Date().toISOString() });
-          if (index < ACCOUNTS.length - 1) state.active_account = ACCOUNTS[index + 1];
+          if (index < accounts.length - 1) state.active_account = accounts[index + 1];
           else state.exhausted = true;
           writeJson(sessionPath(root, canonical), state);
-          if (index < ACCOUNTS.length - 1) continue;
+          if (index < accounts.length - 1) {
+            leases.release(account, leaseOwner);
+            leasedAccount = null;
+            continue;
+          }
         } else if (!completeResponse(result.status, result.headers, result.bytes)) {
           return errorResult(502, 'Incomplete PM response; no output or tool call was released, and no account switch or replay occurred.');
         }
@@ -149,7 +177,10 @@ export function createPmRelay({ root = DEFAULT_STATE_DIR, fetchImpl = fetch, max
     })();
     inFlight.set(requestKey, operation);
     try { await send(res, await operation); }
-    finally { inFlight.delete(requestKey); rmdirSync(lock); }
+    finally {
+      try { if (leasedAccount) leases.release(leasedAccount, leaseOwner); }
+      finally { inFlight.delete(requestKey); rmdirSync(lock); }
+    }
     return true;
   }
   return { handle, isInternal, capRequest };

@@ -171,6 +171,8 @@ export function runProc(bin, args, { cwd, env, wallMs, idleMs, stdin, watchDir, 
       resolve({ code: stdinError ? -1 : code, stdout, stderr, timedOut, idleTimedOut, ms: Date.now() - started });
     };
 
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
     child.stdout.on('data', chunk => { stdout += chunk.toString(); bumpIdle(); });
     child.stderr.on('data', chunk => { stderr += chunk.toString(); bumpIdle(); });
     child.on('error', error => { stderr += `\n[spawn error] ${error.message}`; finish(-1); });

@@ -30,6 +30,19 @@
     // "coder-cx-2": { "role": "worker", "chain": [{ "vendor": "codex", "account_id": "codex-2", "codex_home": "C:\\Users\\you\\.codex-2", "model": "gpt-5.6-terra", "effort": "high" }] },
     // "coder-cx-3": { "role": "worker", "chain": [{ "vendor": "codex", "account_id": "codex-3", "codex_home": "C:\\Users\\you\\.codex-3", "model": "gpt-5.6-terra", "effort": "high" }] },
 
+    // Operating-model mode (core/operating-model.mjs planWorkers): each
+    // account-scoped coder needs a SAME-ACCOUNT Luna reserve tier so a
+    // Codex-3-as-PM run can still hand a high-intelligence route to
+    // codex-1/codex-2 without crossing into another account's session.
+    // A chain that instead fails over to a different account's Luna tier
+    // is rejected by planWorkers (see "actual sparse registry never routes
+    // across accounts into PM" in qa/operating-model.test.mjs) -- treated
+    // as an unregistered route, never silently allowed.
+    // "coder-cx-1": { "role": "worker", "chain": [
+    //   { "vendor": "codex", "account_id": "codex-1", "codex_home": "C:\Users\you\.codex-1", "model": "gpt-5.6-terra", "effort": "high", "min_effort": "low", "max_effort": "medium" },
+    //   { "vendor": "codex", "account_id": "codex-1", "codex_home": "C:\Users\you\.codex-1", "model": "gpt-5.6-luna", "effort": "medium", "min_effort": "low", "max_effort": "max" }
+    // ] },
+
     // ── Orchestrator ──────────────────────────────────────────────────────────────────
     // Claude PM. Orchestrator-only — drives via MCP, not aa_delegate.
     "pm": {

@@ -4,6 +4,7 @@ import http from 'node:http';
 import { mkdtempSync, rmSync, readFileSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createAccountLeases } from '../core/account-leases.mjs';
 import { createPmRelay, explicitQuota } from '../pm-relay/proxy.mjs';
 import { activate, resolveSession } from '../pm-relay/state.mjs';
 import { reserveRelay } from '../pm-relay/control.mjs';
@@ -44,8 +45,9 @@ test('third quota response is persisted and replayed exactly', async () => {
 async function fixture(fn, options = {}) {
   const root = mkdtempSync(join(tmpdir(), 'aa-pm-relay-'));
   const calls = [];
-  activate({ session_id: 'conversation', cwd: root }, root);
-  const relay = createPmRelay({ root, ...options, fetchImpl: async (url, init) => { calls.push({ url, ...init, body: JSON.parse(init.body) }); return fn(calls.at(-1), calls.length); } });
+  const leases = createAccountLeases(join(root, 'account-leases'));
+  activate({ session_id: 'conversation', cwd: root, operating_model: options.operating_model || false }, root);
+  const relay = createPmRelay({ root, leases, quotaProvider: null, ...options, fetchImpl: async (url, init) => { calls.push({ url, ...init, body: JSON.parse(init.body) }); return fn(calls.at(-1), calls.length); } });
   const server = http.createServer(async (req, res) => {
     try {
       const chunks = []; for await (const chunk of req) chunks.push(chunk);
@@ -54,7 +56,7 @@ async function fixture(fn, options = {}) {
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const body = { model: 'gpt-5.6-luna', instructions: 'existing instructions', reasoning: { effort: 'low' }, input: [{ role: 'user', content: [{ type: 'input_text', text: rawText }] }, { type: 'function_call_output', call_id: 'already_executed', output: 'Existing file written; QA pending' }], tools: [{ type: 'function', name: 'exec_command', parameters: { type: 'object' } }] };
-  return { root, calls, relay, body, post: (data = body) => fetch(`http://127.0.0.1:${server.address().port}/codex/responses`, { method: 'POST', headers: { session_id: 'conversation', 'content-type': 'application/json' }, body: JSON.stringify(data) }), close: async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); rmSync(root, { recursive: true, force: true }); } };
+  return { root, leases, calls, relay, body, post: (data = body) => fetch(`http://127.0.0.1:${server.address().port}/codex/responses`, { method: 'POST', headers: { session_id: 'conversation', 'content-type': 'application/json' }, body: JSON.stringify(data) }), close: async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); rmSync(root, { recursive: true, force: true }); } };
 }
 test('strict explicit quota only; assistant prose, generic 429/capacity/auth are not exhaustion', () => {
   for (const value of [
@@ -133,4 +135,121 @@ test('medium ceiling covers defaults and all upward overrides while preserving l
 test('Reserve cannot dispatch a coder task or invent a conversation ID', async () => {
   assert.match((await reserveRelay({ task: rawText, cwd: '/tmp' })).error, /session_id/);
   assert.match((await reserveRelay({ session_id: 'x', task: rawText, cwd: '/tmp' })).error, /Task dispatch is disabled/);
+});
+
+test('managed relay keeps healthy PM despite higher quota elsewhere and carries exact context', async () => {
+  const observation = remaining => ({ source: 'fixture', observed_at: new Date().toISOString(), status: 'healthy', remaining_5h: remaining, remaining_7d: remaining });
+  const f = await fixture(call => call.headers['x-teamcodex-account'] === 'codex-3' ? quota() : ok(), {
+    operating_model: true,
+    quotaProvider: async () => ({ 'codex-1': observation(70), 'codex-2': observation(20), 'codex-3': observation(90) }),
+  });
+  try {
+    const response = await f.post(); assert.equal(response.status, 200); await response.text();
+    assert.deepEqual(f.calls.map(call => call.headers['x-teamcodex-account']), ['codex-1']);
+    assert.equal(resolveSession(f.root, 'conversation').active_account, 'codex-1');
+    for (const call of f.calls) {
+      assert.deepEqual(call.body.input, f.body.input);
+      assert.match(call.body.instructions, /PM handoff checkpoint/);
+      assert.match(call.body.instructions, /requirements.*pending/);
+    }
+  } finally { await f.close(); }
+});
+
+test('managed relay does not dispatch or poison recovery when quota is unavailable', async () => {
+  const f = await fixture(() => ok(), { operating_model: true, quotaProvider: async () => { throw new Error('offline'); } });
+  try {
+    for (let i = 0; i < 2; i++) {
+      const response = await f.post(); assert.equal(response.status, 503); await response.text();
+    }
+    assert.equal(f.calls.length, 0);
+    assert.equal(resolveSession(f.root, 'conversation').unresolved_request, undefined);
+    assert.equal(resolveSession(f.root, 'conversation').pm_selection.status, 'unavailable');
+  } finally { await f.close(); }
+});
+
+test('managed explicit quota follows 1 -> 2 -> 3 regardless of remaining quota ranking', async () => {
+  const observation = remaining => ({ source: 'fixture', observed_at: new Date().toISOString(), status: 'healthy', remaining_5h: remaining, remaining_7d: remaining });
+  const f = await fixture(call => call.headers['x-teamcodex-account'] === 'codex-3' ? ok() : quota(), {
+    operating_model: true, quotaProvider: async () => ({ 'codex-1': observation(10), 'codex-2': observation(20), 'codex-3': observation(90) }),
+  });
+  try {
+    const response = await f.post(); assert.equal(response.status, 200); await response.text();
+    assert.deepEqual(f.calls.map(call => call.headers['x-teamcodex-account']), ['codex-1', 'codex-2', 'codex-3']);
+  } finally { await f.close(); }
+});
+test('explicitly disabled managed quota source is unavailable', async () => {
+  const f = await fixture(() => ok(), { operating_model: true });
+  try {
+    const response = await f.post(); assert.equal(response.status, 503); await response.text();
+    assert.equal(resolveSession(f.root, 'conversation').telemetry_status.status, 'unavailable');
+    assert.equal(f.calls.length, 0);
+  } finally { await f.close(); }
+});
+
+test('default provider reaches status adapter without opt-in configuration', async () => {
+  const original = globalThis.fetch;
+  let observations = 0;
+  let f;
+  try {
+    globalThis.fetch = async (url) => {
+      assert.equal(url, 'http://127.0.0.1:3457/teamclaude/status');
+      observations++;
+      return new Response(JSON.stringify({ accounts: [{ name: 'codex-1', status: 'active', quota: { unified5h: 0.2, unified7d: 0.3 } }] }));
+    };
+    f = await fixture(() => ok(), { operating_model: true, quotaProvider: undefined });
+  } finally { globalThis.fetch = original; }
+  try {
+    const response = await f.post(); assert.equal(response.status, 200); await response.text();
+    assert.equal(observations, 1);
+    assert.equal(resolveSession(f.root, 'conversation').telemetry_status.source, 'provider');
+    assert.deepEqual(f.leases.snapshot(), {});
+  } finally { await f.close(); }
+});
+
+test('PM selection sees worker lease, and acquisition closes post-snapshot race', async () => {
+  for (const race of [false, true]) {
+    const observation = { source: 'test', observed_at: new Date().toISOString(), status: 'healthy', remaining_5h: 50, remaining_7d: 50 };
+    const f = await fixture(() => ok(), { operating_model: true, quotaProvider: async () => ({ 'codex-1': observation }) });
+    const realSnapshot = f.leases.snapshot;
+    if (race) f.leases.snapshot = () => {
+      const before = realSnapshot();
+      f.leases.acquire('codex-1', 'worker:race');
+      return before;
+    };
+    else f.leases.acquire('codex-1', 'worker:race');
+    try {
+      const response = await f.post(); assert.equal(response.status, 503); await response.text();
+      assert.equal(f.calls.length, 0);
+      assert.equal(resolveSession(f.root, 'conversation').unresolved_request, undefined);
+      f.leases.release('codex-1', 'worker:race');
+      f.leases.snapshot = realSnapshot;
+      const retry = await f.post(); assert.equal(retry.status, 200); await retry.text();
+    } finally { await f.close(); }
+  }
+});
+
+test('PM dispatch excludes workers and finally releases on transport failure', async () => {
+  let f;
+  f = await fixture(() => {
+    assert.equal(f.leases.acquire('codex-1', 'worker:collision'), false);
+    assert.equal(f.leases.snapshot()['codex-1'].alive, true);
+    throw new Error('connection lost');
+  });
+  try {
+    const response = await f.post(); assert.equal(response.status, 502); await response.text();
+    assert.deepEqual(f.leases.snapshot(), {});
+    assert.equal(f.leases.acquire('codex-1', 'worker:after'), true);
+    f.leases.release('codex-1', 'worker:after');
+  } finally { await f.close(); }
+});
+
+test('explicit quota cannot dispatch successor while its worker lease is live', async () => {
+  const f = await fixture(() => quota());
+  f.leases.acquire('codex-2', 'worker:busy');
+  try {
+    const response = await f.post(); assert.equal(response.status, 503); await response.text();
+    assert.deepEqual(f.calls.map(call => call.headers['x-teamcodex-account']), ['codex-1']);
+    assert.equal(f.leases.snapshot()['codex-1'], undefined);
+    assert.equal(f.leases.snapshot()['codex-2'].taskId, 'worker:busy');
+  } finally { f.leases.release('codex-2', 'worker:busy'); await f.close(); }
 });

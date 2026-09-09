@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { tryLockAccountId, unlockAccountId, shouldFailover } from '../aa-impl.mjs';
+import { tryLockAccountId, unlockAccountId, shouldFailover, accountLockSnapshot } from '../aa-impl.mjs';
 
 test('tryLockAccountId locks account_id and unlockAccountId releases lock', () => {
   const accountId = `test-account-lock-${Date.now()}-${Math.random().toString(36).slice(2)}`;
@@ -31,4 +31,17 @@ test('tryLockAccountId locks account_id and unlockAccountId releases lock', () =
 
 test('shouldFailover returns true for ACCOUNT_LOCKED verdict', () => {
   assert.equal(shouldFailover('ACCOUNT_LOCKED'), true);
+});
+
+test('worker lease snapshot includes a live owner until finally release', () => {
+  const account = 'snapshot-' + process.pid;
+  assert.equal(accountLockSnapshot()[account], undefined);
+  try {
+    assert.equal(tryLockAccountId(account, 'snapshot-task'), true);
+    assert.equal(accountLockSnapshot()[account].alive, true);
+    assert.equal(accountLockSnapshot()[account].taskId, 'worker:snapshot-task');
+    unlockAccountId(account, 'wrong-owner');
+    assert.equal(accountLockSnapshot()[account].alive, true);
+  } finally { unlockAccountId(account, 'snapshot-task'); }
+  assert.equal(accountLockSnapshot()[account], undefined);
 });

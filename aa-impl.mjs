@@ -41,6 +41,10 @@ import { reserveRelay, RELAY_TOOL } from './pm-relay/control.mjs';
 import { capEffort, capTier } from './adapters/effort-policy.mjs';
 import { classifyRisk } from './bridge/policy/risk.mjs';
 import { readJsonFile, writeJsonFileAtomic } from './core/state-store.mjs';
+import { createAccountLeases } from './core/account-leases.mjs';
+import { createTeamcodexQuotaProvider } from './pm-relay/quota-adapter.mjs';
+import { planWorkers, contractPrompt } from './core/operating-model.mjs';
+import { DEFAULT_STATE_DIR as PM_STATE_DIR, resolveSession as resolvePmSession } from './pm-relay/state.mjs';
 
 const HOME = process.env.USERPROFILE || process.env.HOME || homedir();
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -796,35 +800,16 @@ export function shouldFailover(verdict) {
   return ['QUOTA_EXHAUSTED', 'TIMEOUT', 'DEAD', 'SILENT_BAIL', 'TRANSIENT', 'ACCOUNT_LOCKED'].includes(verdict);
 }
 
+const accountLeases = createAccountLeases();
+const liveQuotaProvider = createTeamcodexQuotaProvider();
 export function tryLockAccountId(accountId, taskId) {
-  if (!accountId) return true;
-  return updateState(state => {
-    state.account_locks = state.account_locks || {};
-    const existing = state.account_locks[accountId];
-    if (existing && existing.taskId !== taskId) {
-      const existingTask = state.tasks?.[existing.taskId];
-      const isTaskEnded = existingTask && existingTask.status !== 'RUNNING';
-      if (!isTaskEnded && isProcessAlive(existing.pid)) {
-        return false;
-      }
-    }
-    state.account_locks[accountId] = {
-      taskId,
-      pid: process.pid,
-      locked_at: new Date().toISOString(),
-    };
-    return true;
-  });
+  return !accountId || accountLeases.acquire(accountId, 'worker:' + taskId);
 }
-
 export function unlockAccountId(accountId, taskId) {
-  if (!accountId) return;
-  updateState(state => {
-    state.account_locks = state.account_locks || {};
-    if (state.account_locks[accountId]?.taskId === taskId) {
-      delete state.account_locks[accountId];
-    }
-  });
+  if (accountId) accountLeases.release(accountId, 'worker:' + taskId);
+}
+export function accountLockSnapshot() {
+  return accountLeases.snapshot();
 }
 
 export function shouldSkipKnownState(state, now = new Date()) {
@@ -1052,16 +1037,37 @@ function buildOverriddenChain(baseChain, { tier = 0, vendor, model, effort } = {
 }
 
 // ─── aa_delegate (chain fallback loop) ───────────────────────────────────────
+export async function operatingPlan(args, { quotaProvider = liveQuotaProvider, root = PM_STATE_DIR, leases = accountLeases, agents = CONFIG.agents } = {}) {
+  const session = resolvePmSession(root, args.pm_session_id);
+  if (!session?.enabled || !session.operating_model) return { status: 'unavailable', reason: 'active operating-model session required' };
+  const availability = Object.fromEntries((getQuotaStatus({}).agents || []).map(item => [item.agent, item]));
+  let telemetry;
+  try { telemetry = quotaProvider ? await quotaProvider() : {}; } catch { telemetry = {}; }
+  return planWorkers({ agents, current: session.active_account,
+    telemetry, availability, contract: session.checkpoint?.requirements,
+    locks: leases.snapshot() });
+}
+
 export async function delegateTask(args) {
   if (CONFIG_ERROR) return { error: CONFIG_ERROR };
 
-  const { agent, task, cwd } = args;
+  let { agent, task, cwd } = args;
   if (!agent) return { error: 'Missing required arg: agent' };
   if (!task)  return { error: 'Missing required arg: task' };
   if (!cwd)   return { error: 'Missing required arg: cwd' };
 
   const def = CONFIG.agents[agent];
   if (!def) return { error: `Agent '${agent}' is not defined in config` };
+  let managedRoute = null;
+  if (args.pm_session_id) {
+    const session = resolvePmSession(PM_STATE_DIR, args.pm_session_id);
+    if (!session || resolve(session.cwd) !== resolve(cwd)) return { error: 'PM session workspace mismatch' };
+    const plan = await operatingPlan(args);
+    managedRoute = plan.workers?.find(worker => worker.agent === agent && worker.status === 'ready');
+    if (!managedRoute) return { status: 'HELD', error: 'Worker route unavailable or requirements unconfirmed', plan };
+    args = { ...args, tier: managedRoute.tier, model: managedRoute.model, effort: managedRoute.effort, vendor: null };
+    task += contractPrompt(session.checkpoint.requirements);
+  }
 
   // review_only guard
   if (def.review_only) {
@@ -1086,6 +1092,13 @@ export async function delegateTask(args) {
   });
   if (overrideResult.error) return { error: overrideResult.error };
   let { effectiveChain, overrideApplied } = overrideResult;
+  if (managedRoute) {
+    effectiveChain = [effectiveChain[0]];
+    if (managedRoute.account && !managedRoute.reserve) {
+      const reserve = baseChain.find(entry => entry.account_id === managedRoute.account && /luna/i.test(entry.model || ''));
+      if (reserve) effectiveChain.push(capTier({ ...reserve, effort: capEffort(reserve.max_effort) }));
+    }
+  }
   if (args.__single_tier_only && effectiveChain.length > 0) {
     effectiveChain = [effectiveChain[0]];
   }
@@ -1176,7 +1189,9 @@ export async function delegateTask(args) {
       });
       knownState = STATE.agents?.[stateKey];
     }
-    if (shouldSkipKnownState(knownState, now)) {
+    const managedReserve = managedRoute && /luna/i.test(entry.model || '')
+      && (managedRoute.reserve || chainAttempts.at(-1)?.verdict === 'QUOTA_EXHAUSTED');
+    if (shouldSkipKnownState(knownState, now) && !(managedReserve && knownState.last_verdict === 'QUOTA_EXHAUSTED')) {
       const verdict = knownState.state === 'DEAD' ? 'DEAD' : knownState.state === 'SUNSET' ? 'SUNSET' : 'QUOTA_EXHAUSTED';
       const status = verdictToStatus(verdict);
       const skippedContinuation = continuation
@@ -1402,7 +1417,7 @@ export async function delegateTask(args) {
     }
 
     if (status === 'SUCCESS') break;
-    if (!shouldFailover(verdict)) break;
+    if (managedRoute ? verdict !== 'QUOTA_EXHAUSTED' : !shouldFailover(verdict)) break;
     if (i < effectiveChain.length - 1) {
       log(`failover: ${verdict} on chain[${globalTierIdx}], trying chain[${globalTierIdx + 1}]`);
     }
@@ -1436,6 +1451,8 @@ export async function delegateTask(args) {
 
   const result = {
     status,
+    operating_route: managedRoute,
+    aggregation_status: 'QA_PENDING',
     verdict: terminalVerdict,
     task_id: taskId,
     agent,
@@ -1542,6 +1559,7 @@ function validateDispatchTaskArgs(args) {
   if (!args.agent) throw new Error('Missing required arg: agent');
   if (!args.task) throw new Error('Missing required arg: task');
   if (!args.cwd) throw new Error('Missing required arg: cwd');
+  if (args.pm_session_id && args.steerable) throw new Error('Managed PM dispatch requires the isolated worker/QA path; steerable dispatch is unavailable');
   const def = CONFIG.agents[args.agent];
   if (!def) throw new Error(`Agent '${args.agent}' is not defined in config`);
   const override = buildOverriddenChain(def.chain || [], {
@@ -1553,7 +1571,7 @@ function validateDispatchTaskArgs(args) {
   if (override.error) throw new Error(override.error);
 }
 
-function isProcessAlive(pid) {
+export function isProcessAlive(pid) {
   if (!Number.isInteger(Number(pid)) || Number(pid) <= 0) return false;
   try {
     process.kill(Number(pid), 0);
@@ -1821,6 +1839,7 @@ async function dispatchTasks(args) {
       ? { ...task, tier: selectLivePmTier() }
       : task;
     const wantSteerable = Boolean(effectiveTask.steerable ?? args?.steerable);
+    if (wantSteerable && effectiveTask.pm_session_id) throw new Error('Managed PM dispatch requires the isolated worker/QA path');
     const startVendor = getStartTierVendor(effectiveTask);
 
     if (wantSteerable) {
@@ -3239,6 +3258,11 @@ async function reviewTask(args = {}) {
 // ─── Tool definitions ─────────────────────────────────────────────────────────
 export const TOOLS = [
   {
+    name: 'aa_operating_plan',
+    description: 'Validate confirmed PM requirements and plan the five registered worker candidates using fresh observed quota. Does not dispatch; missing routes/telemetry remain unavailable.',
+    inputSchema: { type: 'object', properties: { pm_session_id: { type: 'string' } }, required: ['pm_session_id'] },
+  },
+  {
     name: 'aa_hierarchy',
     description: 'Returns the hierarchy graph of configured agents, including chain tiers per agent.',
     inputSchema: { type: 'object', properties: {} },
@@ -3255,6 +3279,7 @@ export const TOOLS = [
       type: 'object',
       properties: {
         agent:  { type: 'string', description: 'Agent ID from config.' },
+        pm_session_id: { type: 'string', description: 'Apply confirmed requirements and dynamic worker policy from this PM relay session.' },
         task:   { type: 'string', description: 'Precise task for the agent.' },
         cwd:    { type: 'string', description: 'Absolute path to the git repository.' },
         tier:   { type: 'integer', description: 'Chain start index (0-based). Skip preceding tiers and begin at this tier. Default: 0.' },
@@ -3278,6 +3303,7 @@ export const TOOLS = [
             type: 'object',
             properties: {
               agent:  { type: 'string', description: 'Agent ID from config.' },
+              pm_session_id: { type: 'string' },
               task:   { type: 'string', description: 'Precise task for the agent.' },
               cwd:    { type: 'string', description: 'Absolute path to the git repository.' },
               tier:   { type: 'integer', description: 'Optional chain start index (0-based).' },
@@ -3299,6 +3325,7 @@ export const TOOLS = [
       type: 'object',
       properties: {
         agent:     { type: 'string', description: 'Agent ID from config (single-task form).' },
+        pm_session_id: { type: 'string' },
         task:      { type: 'string', description: 'Precise task for the agent (single-task form).' },
         cwd:       { type: 'string', description: 'Absolute path to the git repository (single-task form).' },
         tier:      { type: 'integer', description: 'Optional chain start index (single-task form).' },
@@ -3313,6 +3340,7 @@ export const TOOLS = [
             type: 'object',
             properties: {
               agent:     { type: 'string' },
+              pm_session_id: { type: 'string' },
               task:      { type: 'string' },
               cwd:       { type: 'string' },
               tier:      { type: 'integer' },
@@ -3436,6 +3464,7 @@ export const TOOLS = [
 ];
 
 export async function handleToolCall(name, args = {}) {
+  if (name === 'aa_operating_plan') return CONFIG_ERROR ? { error: CONFIG_ERROR } : operatingPlan(args);
   if (name === 'aa_hierarchy') return getHierarchy();
   if (name === 'aa_agents') return getAgents();
   if (name === 'aa_delegate') return delegateTask(args);

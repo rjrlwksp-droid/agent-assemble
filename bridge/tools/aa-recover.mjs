@@ -171,7 +171,7 @@ export function classifyRecoveryRisk(files) {
   return classifyRisk(files);
 }
 
-function reviewGate(dest, worktree, files, metadata) {
+export function reviewGate(dest, worktree, files, metadata) {
   const risk = classifyRecoveryRisk(files);
   if (process.env.AA_REVIEW_GATE_OFF === '1') return { risk, status: 'BYPASSED', warning: null };
   if (!metadata.base_sha || !metadata.worktree_sha) {
