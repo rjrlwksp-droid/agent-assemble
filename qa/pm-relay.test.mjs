@@ -104,6 +104,18 @@ test('live Codex compatibility: valid terminal SSE without Content-Type is prese
     assert.deepEqual(Buffer.from(await response.arrayBuffer()), sse(rawText));
   } finally { await f.close(); }
 });
+test('in-flight PM progress is persisted separately while terminal response stays buffered', async () => {
+  const f = await fixture(() => new Response(sse(rawText)));
+  try {
+    const response = await f.post();
+    assert.equal(response.status, 200);
+    const state = resolveSession(f.root, 'conversation');
+    assert.equal(state.progress.type, 'progress');
+    assert.equal(state.progress.account, 'codex-1');
+    assert.ok(state.progress.bytes > 0);
+    assert.equal(state.unresolved_request, undefined);
+  } finally { await f.close(); }
+});
 test('nonquota rejection and uncertain transport never switch accounts or replay', async () => {
   for (const mode of ['capacity', 'auth', 'network', 'truncated']) {
     const f = await fixture(() => {
