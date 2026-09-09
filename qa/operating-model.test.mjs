@@ -9,12 +9,12 @@ import { activate, checkpoint, resolveSession } from '../pm-relay/state.mjs';
 const now = Date.now();
 const sample = (remaining, status = 'healthy') => ({ source: 'test-provider', observed_at: new Date(now).toISOString(), status, remaining_5h: remaining, remaining_7d: remaining });
 const contract = { ...Object.fromEntries(CONTRACT_FIELDS.map(key => [key, ['explicit requirement']])), confirmed: true, difficulty: 4 };
-const agents = Object.fromEntries(['codex-1', 'codex-2', 'codex-3'].map((account, i) => [`coder-cx-${i + 1}`, { role: 'worker', chain: [
+const agents = Object.fromEntries(['codex-1', 'codex-2', 'codex-3', 'codex-4'].map((account, i) => [`coder-cx-${i + 1}`, { role: 'worker', chain: [
   { vendor: 'codex', account_id: account, model: 'gpt-6-astra', effort: 'low', min_effort: 'low', max_effort: 'medium' },
   { vendor: 'codex', account_id: account, model: 'gpt-5.6-luna', effort: 'medium', min_effort: 'low', max_effort: 'max' },
 ] }]));
 for (const id of ['coder-agy-cla', 'coder-gem', 'coder-cla']) agents[id] = { role: 'worker', chain: [{ vendor: id === 'coder-cla' ? 'claude' : 'antigravity', model: 'registered-model', effort: 'medium' }] };
-const telemetry = { 'codex-1': sample(70), 'codex-2': sample(30), 'codex-3': sample(90) };
+const telemetry = { 'codex-1': sample(70), 'codex-2': sample(30), 'codex-3': sample(90), 'codex-4': sample(20) };
 
 test('requirements need explicit confirmation and every contract dimension', () => {
   assert.equal(validateContract(contract).ok, true);
@@ -38,9 +38,9 @@ test('PM stays healthy and succeeds sequentially only after explicit exhaustion'
   assert.equal(selectPm({ current: 'codex-1', telemetry: { ...telemetry, 'codex-3': sample(null, 'account_locked') }, now }).account, 'codex-1');
 });
 test('five candidates exclude whichever account is PM and resolve registered Claude alias', () => {
-  for (const current of ['codex-1', 'codex-2', 'codex-3']) {
+  for (const current of ['codex-1', 'codex-2', 'codex-3', 'codex-4']) {
     const plan = planWorkers({ agents, current, telemetry, contract, now });
-    assert.equal(plan.workers.length, 5);
+    assert.equal(plan.workers.length, 6);
     assert.equal(plan.workers.some(worker => worker.account === current), false);
     assert.equal(plan.workers.filter(worker => worker.account).every(worker => worker.model === 'gpt-6-astra'), true);
     assert.ok(plan.workers.some(worker => worker.agent === 'coder-agy-cla'));
@@ -85,12 +85,12 @@ test('checkpoint survives restart and preserves requirements, QA and partial res
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test('PM never skips unknown/rate-limited current account or wraps after account 3', () => {
+test('PM never skips unknown/rate-limited current account or wraps after account 4', () => {
   for (const status of ['rate_limited', 'connection_failed', 'account_locked']) {
     assert.equal(selectPm({ current: 'codex-1', telemetry: { ...telemetry, 'codex-1': sample(null, status) }, now }).account, null);
   }
   assert.equal(selectPm({ current: 'codex-1', telemetry: { ...telemetry, 'codex-1': sample(0) }, now }).account, 'codex-2');
-  assert.equal(selectPm({ current: 'codex-3', telemetry: { ...telemetry, 'codex-3': sample(0) }, now }).account, null);
+  assert.equal(selectPm({ current: 'codex-4', telemetry: { ...telemetry, 'codex-4': sample(0) }, now }).account, null);
 });
 test('actual sparse registry never routes across accounts into PM or invents missing models', () => {
   const sparse = structuredClone(agents);

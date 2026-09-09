@@ -6,7 +6,7 @@ import { recover, reviewGate } from '../bridge/tools/aa-recover.mjs';
 import { validateContract, assessResult } from '../core/operating-model.mjs';
 
 export const DEFAULT_STATE_DIR = fileURLToPath(new URL('../.pm-relay/', import.meta.url));
-export const ACCOUNTS = ['codex-1', 'codex-2', 'codex-3'];
+export const ACCOUNTS = ['codex-1', 'codex-2', 'codex-3', 'codex-4'];
 export const keyOf = value => createHash('sha256').update(value).digest('hex');
 export function readJson(path, fallback = null) {
   if (!existsSync(path)) return fallback;

@@ -2,7 +2,7 @@
 // inferred from a successful dispatch or an expired cooldown.
 import { capEffort, isLunaModel } from '../adapters/effort-policy.mjs';
 
-export const PM_ACCOUNTS = ['codex-1', 'codex-2', 'codex-3'];
+export const PM_ACCOUNTS = ['codex-1', 'codex-2', 'codex-3', 'codex-4'];
 export const CONTRACT_FIELDS = ['purpose', 'quality', 'quantity', 'deadline', 'constraints',
   'allowed', 'forbidden', 'inputs', 'outputs', 'verification_commands', 'acceptance', 'stop_conditions'];
 const present = value => typeof value === 'string' ? value.trim().length > 0

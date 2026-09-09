@@ -29,7 +29,7 @@ test('completed JSON output is preserved and replayed without another dispatch',
     assert.equal(f.calls.length, 1);
   } finally { await f.close(); }
 });
-test('third quota response is persisted and replayed exactly', async () => {
+test('fourth quota response is persisted and replayed exactly', async () => {
   const f = await fixture(() => quota());
   try {
     const first = await f.post();
@@ -38,7 +38,7 @@ test('third quota response is persisted and replayed exactly', async () => {
     const second = await f.post();
     assert.equal(second.status, 429);
     assert.equal(await second.text(), bytes);
-    assert.equal(f.calls.length, 3);
+    assert.equal(f.calls.length, 4);
     assert.equal(resolveSession(f.root, 'conversation').exhausted, true);
   } finally { await f.close(); }
 });

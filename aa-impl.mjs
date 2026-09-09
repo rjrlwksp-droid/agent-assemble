@@ -1054,6 +1054,13 @@ export async function operatingPlan(args, { quotaProvider = liveQuotaProvider, r
 
 export async function delegateTask(args) {
   if (CONFIG_ERROR) return { error: CONFIG_ERROR };
+  if (args?.agent === 'pm') {
+    return {
+      status: 'PM_ROUTE_REQUIRED',
+      verdict: 'BLOCKED',
+      error: 'PM is the current desktop conversation owner; use pm-relay account routing, not aa_delegate subprocess dispatch.',
+    };
+  }
 
   let { agent, task, cwd } = args;
   if (!agent) return { error: 'Missing required arg: agent' };

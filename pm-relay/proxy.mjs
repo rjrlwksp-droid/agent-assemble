@@ -145,6 +145,8 @@ export function createPmRelay({ root = DEFAULT_STATE_DIR, fetchImpl = fetch, quo
             total += chunk.length;
             if (total > maxBytes) throw new Error('PM response exceeded configured storage limit');
             chunks.push(Buffer.from(chunk));
+            state.progress = { type: 'progress', request_key: requestKey, account, bytes: total, at: new Date().toISOString() };
+            writeJson(sessionPath(root, canonical), state);
           }
           result = { status: upstream.status, headers: Object.fromEntries(upstream.headers), bytes: Buffer.concat(chunks) };
         } catch {

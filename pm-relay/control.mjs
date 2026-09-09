@@ -17,7 +17,7 @@ export const RELAY_TOOL = {
     session_id: { type: 'string' }, action: { type: 'string', enum: ['activate', 'status', 'checkpoint'] },
     operating_model: { type: 'boolean', description: 'Keep current PM; sequential succession on exhaustion only. No live quota provider is configured by default; missing fresh manual telemetry blocks initial dispatch.' },
     checkpoint: { type: 'object', description: 'Confirmed requirements, pm_state, verification, results and optional observed telemetry.' },
-    cwd: { type: 'string' }, active_account: { type: 'string', enum: ['codex-1', 'codex-2', 'codex-3'] },
+    cwd: { type: 'string' }, active_account: { type: 'string', enum: ['codex-1', 'codex-2', 'codex-3', 'codex-4'] },
     adoption_reason: { type: 'string' }, aliases: { type: 'array', items: { type: 'string' } },
   }, required: ['session_id'], additionalProperties: false },
 };
