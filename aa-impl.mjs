@@ -1814,23 +1814,29 @@ async function dispatchTasks(args) {
 
   const dispatched = [];
   for (const task of tasks) {
-    const wantSteerable = Boolean(task.steerable ?? args?.steerable);
-    const startVendor = getStartTierVendor(task);
+    // The PM chain follows the live Codex fleet. A quota-exhausted account
+    // must not remain the apparent front door while a later account is ready.
+    // An explicit tier still wins, so reviews/continuations can pin a tier.
+    const effectiveTask = task.agent === 'pm' && task.tier === undefined
+      ? { ...task, tier: selectLivePmTier() }
+      : task;
+    const wantSteerable = Boolean(effectiveTask.steerable ?? args?.steerable);
+    const startVendor = getStartTierVendor(effectiveTask);
 
     if (wantSteerable) {
       if (startVendor !== 'codex') {
-        const bg = startBackgroundTask(task);
+        const bg = startBackgroundTask(effectiveTask);
         dispatched.push({
           ...bg,
           steerable: false,
           reason: `Vendor '${startVendor}' does not support steerable dispatch (codex app-server required).`,
         });
       } else {
-        const steerableItem = await startSteerableTask(task);
+        const steerableItem = await startSteerableTask(effectiveTask);
         dispatched.push(steerableItem);
       }
     } else {
-      const bg = startBackgroundTask(task);
+      const bg = startBackgroundTask(effectiveTask);
       dispatched.push(bg);
     }
   }
@@ -1839,6 +1845,18 @@ async function dispatchTasks(args) {
   if (dispatched.length === 1) Object.assign(response, dispatched[0]);
   else response.tasks = dispatched;
   return response;
+}
+
+function selectLivePmTier() {
+  const status = getQuotaStatus({});
+  if (!status || !Array.isArray(status.agents)) return 0;
+  const byAccount = new Map(status.agents.map(item => [item.account_id, item]));
+  const ordered = ['codex-1', 'codex-2', 'codex-3'];
+  const selected = ordered.findIndex(accountId => {
+    const item = byAccount.get(accountId);
+    return item && item.state === 'AVAILABLE' && item.last_verdict !== 'QUOTA_EXHAUSTED';
+  });
+  return selected >= 0 ? selected : 0;
 }
 
 function elapsedMs(task) {
