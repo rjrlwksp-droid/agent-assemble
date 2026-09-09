@@ -104,15 +104,13 @@ test('live Codex compatibility: valid terminal SSE without Content-Type is prese
     assert.deepEqual(Buffer.from(await response.arrayBuffer()), sse(rawText));
   } finally { await f.close(); }
 });
-test('in-flight PM progress is persisted separately while terminal response stays buffered', async () => {
+test('PM progress is cleared after the buffered terminal response completes', async () => {
   const f = await fixture(() => new Response(sse(rawText)));
   try {
     const response = await f.post();
     assert.equal(response.status, 200);
     const state = resolveSession(f.root, 'conversation');
-    assert.equal(state.progress.type, 'progress');
-    assert.equal(state.progress.account, 'codex-1');
-    assert.ok(state.progress.bytes > 0);
+    assert.equal(state.progress, undefined);
     assert.equal(state.unresolved_request, undefined);
   } finally { await f.close(); }
 });
@@ -122,7 +120,7 @@ test('accepted SSE PM response is forwarded live while bytes remain recorded for
     const response = await f.post(f.body, 'text/event-stream');
     assert.equal(response.headers.get('content-type'), 'text/event-stream');
     assert.deepEqual(Buffer.from(await response.arrayBuffer()), sse(rawText));
-    assert.ok(resolveSession(f.root, 'conversation').progress.bytes > 0);
+    assert.equal(resolveSession(f.root, 'conversation').progress, undefined);
   } finally { await f.close(); }
 });
 test('nonquota rejection and uncertain transport never switch accounts or replay', async () => {

@@ -141,7 +141,7 @@ export function createPmRelay({ root = DEFAULT_STATE_DIR, fetchImpl = fetch, quo
         writeJson(sessionPath(root, canonical), state);
         try {
           const upstream = await fetchImpl(`http://127.0.0.1:${port}${req.url}`, { method: 'POST', headers, body: JSON.stringify(request), signal: AbortSignal.timeout(timeoutMs) });
-          const chunks = []; let total = 0;
+          const chunks = []; let total = 0; let lastProgressWrite = 0;
           const contentType = String(upstream.headers.get?.('content-type') || upstream.headers?.['content-type'] || '').toLowerCase();
           const liveStream = upstream.ok && contentType.includes('text/event-stream')
             && /text\/event-stream/i.test(String(req.headers.accept || ''));
@@ -155,9 +155,15 @@ export function createPmRelay({ root = DEFAULT_STATE_DIR, fetchImpl = fetch, quo
             const buffer = Buffer.from(chunk);
             chunks.push(buffer);
             if (liveStream && !res.destroyed) res.write(buffer);
-            state.progress = { type: 'progress', request_key: requestKey, account, bytes: total, at: new Date().toISOString() };
-            writeJson(sessionPath(root, canonical), state);
+            const now = Date.now();
+            if (!lastProgressWrite || now - lastProgressWrite >= 100) {
+              state.progress = { type: 'progress', request_key: requestKey, account, bytes: total, at: new Date(now).toISOString() };
+              writeJson(sessionPath(root, canonical), state);
+              lastProgressWrite = now;
+            }
           }
+          state.progress = { type: 'progress', request_key: requestKey, account, bytes: total, at: new Date().toISOString() };
+          writeJson(sessionPath(root, canonical), state);
           if (liveStream && !res.destroyed) res.end();
           result = { status: upstream.status, headers: Object.fromEntries(upstream.headers), bytes: Buffer.concat(chunks), streamed: liveStream };
         } catch {
@@ -170,6 +176,7 @@ export function createPmRelay({ root = DEFAULT_STATE_DIR, fetchImpl = fetch, quo
           else state.exhausted = true;
           writeJson(sessionPath(root, canonical), state);
           if (index < accounts.length - 1) {
+            delete state.progress;
             leases.release(account, leaseOwner);
             leasedAccount = null;
             continue;
@@ -184,6 +191,7 @@ export function createPmRelay({ root = DEFAULT_STATE_DIR, fetchImpl = fetch, quo
         delete safeHeaders['set-cookie'];
         writeJson(receiptPath, { state: 'completed', session_id: canonical, request_key: requestKey, account, status: result.status, headers: safeHeaders, response_sha256: keyOf(result.bytes), completed_at: new Date().toISOString() });
         delete state.unresolved_request;
+        delete state.progress;
         writeJson(sessionPath(root, canonical), state);
         return result;
       }

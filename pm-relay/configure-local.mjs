@@ -28,7 +28,7 @@ for (const path of [join(root, 'aa.config.jsonc'), join(root, 'qa/fixtures/opera
     if (def.chain) def.chain = def.chain.map(capTier);
   }
   if (!config.agents.pm.delegates_to.includes('coder-agy-cla')) config.agents.pm.delegates_to.push('coder-agy-cla');
-  config.agents.pm.chain = ['codex-1', 'codex-2', 'codex-3'].map(account_id => ({ vendor: 'codex', account_pool: 'teamcodex', account_id, model: 'gpt-6-astra', effort: 'low', max_effort: 'medium' }));
+  config.agents.pm.chain = ['codex-1', 'codex-2', 'codex-3', 'codex-4'].map(account_id => ({ vendor: 'codex', account_pool: 'teamcodex', account_id, model: 'gpt-6-astra', effort: 'low', max_effort: 'medium' }));
   // Fixture must stay independent of a particular machine's TeamCodex checkout.
   if (!config.teamcodex) config.agents.pm.chain = config.agents.pm.chain.map(({ account_pool, account_id, ...entry }) => entry);
   save(path, comment + JSON.stringify(config, null, 2) + '\n');

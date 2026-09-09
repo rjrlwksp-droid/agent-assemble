@@ -3,7 +3,7 @@
 import { validateUpstreamUrl, normalizeStatus, normalizeResetTimestamp, normalizeAccountName } from '../quota-widget/server.mjs';
 import { ACCOUNTS } from './state.mjs';
 const DEFAULT_TEAMCODEX_UPSTREAM = 'http://127.0.0.1:3457/teamclaude/status';
-const DISPLAY_TO_ACCOUNT = { 'Codex 1': 'codex-1', 'Codex 2': 'codex-2', 'Codex 3': 'codex-3' };
+const DISPLAY_TO_ACCOUNT = { 'Codex 1': 'codex-1', 'Codex 2': 'codex-2', 'Codex 3': 'codex-3', 'Codex 4': 'codex-4' };
 const STATUS = { active: 'healthy', healthy: 'healthy', throttled: 'rate_limited', exhausted: 'quota_exhausted', account_locked: 'account_locked', rate_limited: 'rate_limited', connection_failed: 'connection_failed', quota_exhausted: 'quota_exhausted' };
 
 export function mapStatusToTelemetry(status, source, observedAt = null) {
