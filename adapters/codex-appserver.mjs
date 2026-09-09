@@ -107,6 +107,7 @@ let _clientTeamCodexBaseUrl = null;
 let _clientTeamCodexModulePath = null;
 const _approvals = [];
 const _turns = new Map();
+const _threadModels = new Map();
 
 /**
  * NDJSON フレーミング + JSON-RPC 2.0 (id なし通知含む) のクライアント。
@@ -428,6 +429,7 @@ export async function startDaemon(opts = {}) {
 
   _approvals.length = 0;
   _turns.clear();
+  _threadModels.clear();
 
   const codexDir = resolveCodexDir();
   const codexBin = opts.codexBin || resolveCodexBin(codexDir);
@@ -484,6 +486,7 @@ export async function startDaemon(opts = {}) {
     _clientAccountId = null;
     _clientTeamCodexBaseUrl = null;
     _clientTeamCodexModulePath = null;
+    _threadModels.clear();
     client.stop();
   };
 }
@@ -502,9 +505,13 @@ export async function startThread({ cwd, model, effort } = {}) {
   const p = {};
   if (cwd) p.cwd = cwd;
   if (model) p.model = model;
-  p.config = { model_reasoning_effort: capEffort(effort) };
+  p.config = { model_reasoning_effort: capEffort(effort, 'medium', model) };
   const result = await _client.request('thread/start', p);
-  return { threadId: result.thread.id };
+  const threadId = result.thread?.id;
+  if (threadId && model) {
+    _threadModels.set(threadId, model);
+  }
+  return { threadId };
 }
 
 /**
@@ -539,11 +546,19 @@ export async function startTurn(
     sandboxPolicy: normalizeSandboxPolicy(sandbox),
   };
   if (cwd) params.cwd = cwd;
-  if (model) params.model = model;
-  params.effort = capEffort(effort);
+  if (model) {
+    params.model = model;
+  }
+  const effectiveModel = model || _threadModels.get(threadId) || null;
+  if (effort !== undefined) {
+    params.effort = capEffort(effort, 'medium', effectiveModel);
+  }
 
   const result = await _client.request('turn/start', params);
   const turnId = result.turn.id;
+  if (threadId && model) {
+    _threadModels.set(threadId, model);
+  }
   const state = getTurnState(threadId, turnId);
   state.status = result.turn.status || state.status;
   if (Array.isArray(result.turn.items) && state.items.length === 0) {
@@ -649,6 +664,7 @@ export async function listThreads() {
 export async function closeThread(threadId) {
   if (!_client) throw new Error('[codex-appserver] call startDaemon() first');
   await _client.request('thread/delete', { threadId });
+  _threadModels.delete(threadId);
   return { ok: true };
 }
 

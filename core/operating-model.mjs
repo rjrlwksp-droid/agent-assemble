@@ -1,6 +1,6 @@
 // Deterministic policy only. Telemetry must be observed by a provider, never
 // inferred from a successful dispatch or an expired cooldown.
-import { capEffort } from '../adapters/effort-policy.mjs';
+import { capEffort, isLunaModel } from '../adapters/effort-policy.mjs';
 
 export const PM_ACCOUNTS = ['codex-1', 'codex-2', 'codex-3'];
 export const CONTRACT_FIELDS = ['purpose', 'quality', 'quantity', 'deadline', 'constraints',
@@ -8,10 +8,10 @@ export const CONTRACT_FIELDS = ['purpose', 'quality', 'quantity', 'deadline', 'c
 const present = value => typeof value === 'string' ? value.trim().length > 0
   : Array.isArray(value) && value.length > 0 && value.every(item => typeof item === 'string' && item.trim());
 function boundedEffort(entry, requested) {
-  const ranks = ['none', 'minimal', 'low', 'medium'];
-  const ceiling = capEffort(entry.max_effort);
-  const floor = capEffort(entry.min_effort || 'low');
-  return ranks[Math.max(ranks.indexOf(floor), Math.min(ranks.indexOf(ceiling), ranks.indexOf(capEffort(requested))))];
+  const ranks = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+  const ceiling = capEffort(entry.max_effort, 'medium', entry);
+  const floor = capEffort(entry.min_effort || 'low', 'low', entry);
+  return ranks[Math.max(ranks.indexOf(floor), Math.min(ranks.indexOf(ceiling), ranks.indexOf(capEffort(requested, 'medium', entry))))];
 }
 
 export function validateContract(contract) {
@@ -65,18 +65,19 @@ export function planWorkers({ agents, current, telemetry = {}, availability = {}
     const observation = quotaState(telemetry[account], now);
     const reserve = observation.status === 'quota_exhausted';
     const entries = def.chain.filter(entry => entry.vendor === 'codex' && entry.account_id === account
-      && /luna/i.test(entry.model || '') === reserve);
+      && isLunaModel(entry) === reserve);
     const entry = entries[contract.difficulty >= 4 ? entries.length - 1 : 0];
     const routeAllowed = observation.status === 'healthy' || reserve;
     if (!routeAllowed || !entry) {
       workers.push({ agent, account, status: 'unavailable', reason: !routeAllowed ? observation.status : reserve ? 'Luna Reserve route not registered for this account' : 'high intelligence route not registered for this account' });
       continue;
     }
-    // Adapters currently cap at medium even when a raw registry advertises max.
+    const isLuna = isLunaModel(entry);
     const effort = boundedEffort(entry, reserve || contract.difficulty >= 4 ? entry.max_effort : contract.difficulty <= 2 ? entry.min_effort || 'low' : entry.effort);
+    const runtimeCeiling = isLuna ? 'max' : 'medium';
     workers.push({ agent, account, status: 'ready', tier: def.chain.indexOf(entry), model: entry.model, effort,
       reserve, requested_effort: reserve ? 'max' : effort, max_supported: reserve ? effort === 'max' : undefined,
-      model_max_support: 'unverified', registered_max_effort: entry.max_effort || null, runtime_effort_ceiling: 'medium',
+      model_max_support: 'unverified', registered_max_effort: entry.max_effort || null, runtime_effort_ceiling: runtimeCeiling,
       limitation: reserve && effort !== 'max' ? 'runtime/registered effort ceiling; max unavailable' : null });
   }
   for (const names of [['coder-agy-claude', 'coder-agy-cla'], ['coder-gem'], ['coder-cla']]) {

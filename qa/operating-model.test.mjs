@@ -47,13 +47,16 @@ test('five candidates exclude whichever account is PM and resolve registered Cla
     assert.equal(plan.workers.find(worker => worker.agent === 'coder-gem').status, 'unavailable');
   }
 });
-test('only confirmed exhaustion selects Luna; max remains unavailable at runtime medium ceiling', () => {
+test('only confirmed exhaustion selects Luna reserve with max effort preserved for Luna worker', () => {
   for (const status of ['quota_exhausted', 'rate_limited', 'account_locked', 'connection_failed']) {
     const plan = planWorkers({ agents, current: 'codex-3', telemetry: { ...telemetry, 'codex-1': sample(null, status) }, contract, now });
     const worker = plan.workers.find(worker => worker.account === 'codex-1');
     if (status === 'quota_exhausted') {
-      assert.equal(worker.model, 'gpt-5.6-luna'); assert.equal(worker.effort, 'medium');
-      assert.equal(worker.requested_effort, 'max'); assert.equal(worker.max_supported, false);
+      assert.equal(worker.model, 'gpt-5.6-luna'); assert.equal(worker.effort, 'max');
+      assert.equal(worker.requested_effort, 'max'); assert.equal(worker.max_supported, true);
+      assert.equal(worker.model_max_support, 'unverified');
+      assert.equal(worker.runtime_effort_ceiling, 'max');
+      assert.equal(worker.limitation, null);
     } else assert.equal(worker.status, 'unavailable');
   }
   const plan = planWorkers({ agents: {}, current: 'codex-3', telemetry, contract, now });

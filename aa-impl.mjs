@@ -38,7 +38,7 @@ import {
 
 import { dispatchClaude } from './adapters/claude.mjs';
 import { reserveRelay, RELAY_TOOL } from './pm-relay/control.mjs';
-import { capEffort, capTier } from './adapters/effort-policy.mjs';
+import { capEffort, capTier, isLunaModel } from './adapters/effort-policy.mjs';
 import { classifyRisk } from './bridge/policy/risk.mjs';
 import { readJsonFile, writeJsonFileAtomic } from './core/state-store.mjs';
 import { createAccountLeases } from './core/account-leases.mjs';
@@ -152,7 +152,7 @@ export const EFFORT_RANKS = {
 
 function checkEffortAgainstBounds(entry, effort) {
   entry = capTier(entry || {});
-  effort = capEffort(effort);
+  effort = capEffort(effort, 'medium', entry);
   if (!effort) return null;
   const normalized = String(effort).toLowerCase();
   if (normalized === 'ultra') return "effort 'ultra' is forbidden";
@@ -801,7 +801,7 @@ export function shouldFailover(verdict) {
 }
 
 const accountLeases = createAccountLeases();
-const liveQuotaProvider = createTeamcodexQuotaProvider();
+const liveQuotaProvider = () => createTeamcodexQuotaProvider()();
 export function tryLockAccountId(accountId, taskId) {
   return !accountId || accountLeases.acquire(accountId, 'worker:' + taskId);
 }
@@ -970,11 +970,11 @@ function getQuotaStatus(args) {
 // Returns { effectiveChain, overrideApplied }.
 function buildOverriddenChain(baseChain, { tier = 0, vendor, model, effort } = {}) {
   baseChain = baseChain.map(capTier);
-  if (effort) effort = capEffort(effort);
   // Validate tier (Number.isInteger also rejects NaN, which slips past range checks)
   if (!Number.isInteger(tier) || tier < 0 || tier >= baseChain.length) {
     return { error: `tier ${tier} is invalid or out of range; chain has ${baseChain.length} tier(s) (0–${baseChain.length - 1}).` };
   }
+  const startEntry = baseChain[tier];
 
   // Normalize incoming vendor
   const normVendor = vendor ? normalizeVendor(vendor) : null;
@@ -984,8 +984,12 @@ function buildOverriddenChain(baseChain, { tier = 0, vendor, model, effort } = {
     return { error: `Unsupported vendor '${vendor}'. Supported: claude|codex|chatgpt|antigravity.` };
   }
 
+  const effectiveVendor = normVendor || startEntry.vendor;
+  const effectiveModel = model || (normVendor && normVendor !== startEntry.vendor ? undefined : startEntry.model);
+  const effectiveContext = { ...startEntry, vendor: effectiveVendor, model: effectiveModel };
+  if (effort) effort = capEffort(effort, 'medium', effectiveContext);
+
   const chain = baseChain.map(e => ({ ...e })); // shallow copy
-  const startEntry = chain[tier];
   let overrideApplied = null;
 
   if (effort && String(effort).toLowerCase() === 'ultra') {
@@ -1095,8 +1099,8 @@ export async function delegateTask(args) {
   if (managedRoute) {
     effectiveChain = [effectiveChain[0]];
     if (managedRoute.account && !managedRoute.reserve) {
-      const reserve = baseChain.find(entry => entry.account_id === managedRoute.account && /luna/i.test(entry.model || ''));
-      if (reserve) effectiveChain.push(capTier({ ...reserve, effort: capEffort(reserve.max_effort) }));
+      const reserve = baseChain.find(entry => entry.account_id === managedRoute.account && isLunaModel(entry));
+      if (reserve) effectiveChain.push(capTier({ ...reserve, effort: capEffort(reserve.max_effort || 'max', 'medium', reserve) }));
     }
   }
   if (args.__single_tier_only && effectiveChain.length > 0) {
@@ -2236,7 +2240,7 @@ export function selectReviewRoute({
     const tierEffort = tierEntry.effort || null;
 
     const autoRiskEffort = risk === 'HIGH' ? 'medium' : risk === 'MEDIUM' ? 'medium' : 'low';
-    const effectiveEffort = candidateVendor === 'codex' ? capEffort(effort || tierEffort || autoRiskEffort) : null;
+    const effectiveEffort = candidateVendor === 'codex' ? capEffort(effort || tierEffort || autoRiskEffort, 'medium', tierEntry) : null;
     const effortBoundError = checkEffortAgainstBounds(tierEntry, effectiveEffort);
     if (effortBoundError) {
       return { ok: false, reason: effortBoundError };
@@ -2330,7 +2334,7 @@ export function selectReviewRoute({
   const autoRiskEffort = risk === 'HIGH' ? 'medium' : risk === 'MEDIUM' ? 'medium' : 'low';
   let firstEffortBoundError = null;
   const compatibleCandidates = availableCandidates.filter(candidate => {
-    const effectiveEffort = candidate.vendor === 'codex' ? capEffort(effort || candidate.effort || autoRiskEffort) : null;
+    const effectiveEffort = candidate.vendor === 'codex' ? capEffort(effort || candidate.effort || autoRiskEffort, 'medium', candidate.rawEntry || candidate) : null;
     const effortBoundError = checkEffortAgainstBounds(candidate.rawEntry, effectiveEffort);
     if (effortBoundError) {
       firstEffortBoundError ??= effortBoundError;
@@ -2377,7 +2381,7 @@ export function selectReviewRoute({
     }
   }
 
-  const effectiveEffort = selected.vendor === 'codex' ? capEffort(effort || selected.effort || autoRiskEffort) : null;
+  const effectiveEffort = selected.vendor === 'codex' ? capEffort(effort || selected.effort || autoRiskEffort, 'medium', selected.rawEntry || selected) : null;
 
   const routeInfo = {
     author_backend: authorIdentity?.backend || null,
