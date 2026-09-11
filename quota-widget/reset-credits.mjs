@@ -1,170 +1,76 @@
-import { pathToFileURL } from 'node:url';
+import http from 'node:http';
 
-// Fixed, trusted path to the existing Paseo credential-aware quota module.
-// Never derived from request input -- this adapter must not invent its own
-// auth reader or transport; it reuses createQuotaHandlers() as-is.
-export const PASEO_MODULE_PATH = 'C:/Users/허동호/paseo-aa-plugin/quota.server.ts';
+export const ACCOUNT_LABELS = Object.freeze({ 'codex-1': 'Codex 1', 'codex-2': 'Codex 2', 'codex-3': 'Codex 3', 'codex-4': 'Codex 4' });
+export const normalizeCreditCount = n => Number.isSafeInteger(n) && n >= 0 ? n : null;
+export const isValidAccountId = id => typeof id === 'string' && Object.hasOwn(ACCOUNT_LABELS, id);
+const safeExpiry = value => typeof value === 'string' && Number.isFinite(Date.parse(value)) ? new Date(value).toISOString() : null;
+const validConfirmation = value => typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
 
-// External account ids exposed over the widget HTTP API, mapped to the
-// exact display labels produced by the Paseo module's deriveLabel(). Only
-// these three ids are ever accepted; there is no way to address an
-// arbitrary/unknown account through this API.
-export const ACCOUNT_LABELS = {
-  'codex-1': 'Codex 1',
-  'codex-2': 'Codex 2',
-  'codex-3': 'Codex 3'
-};
-
-// Fixed public error messages -- never interpolate a caught error's own
-// .message or any other exception detail into a response.
-const ERR_UNAVAILABLE = 'Reset-credit feature unavailable';
-const ERR_ACCOUNT_RESOLUTION_FAILED = 'Account resolution failed';
-const ERR_PREPARE_FAILED = 'Reset-credit prepare failed';
-const ERR_CONSUME_FAILED = 'Reset-credit consume failed';
-const ERR_BUSY = 'Account operation already in progress';
-const ERR_INVALID_ACCOUNT = 'Invalid account id';
-const ERR_INVALID_CONSUME_INPUT = 'Invalid account id or confirmation id';
-
-export function isValidAccountId(accountId) {
-  return typeof accountId === 'string' && Object.prototype.hasOwnProperty.call(ACCOUNT_LABELS, accountId);
-}
-
-async function defaultLoadModule() {
-  return import(pathToFileURL(PASEO_MODULE_PATH).href);
-}
-
-/**
- * Builds the reset-credit request handlers backing POST /api/reset/prepare
- * and POST /api/reset/consume.
- *
- * loadModule and moduleOverrides exist purely for dependency injection in
- * tests -- production code always uses the fixed PASEO_MODULE_PATH and the
- * default overrides below, which only stub out the Claude/Antigravity-only
- * dependencies (readClaudeUsage, readRateLimits, loadCredential,
- * claudeCodeStatus, readAaConfig) so that reset-credit requests never
- * trigger unrelated Claude usage/config lookups or Antigravity credential
- * reads. discoverAccounts is intentionally left at
- * its default -- it is the existing, credential-aware account discovery the
- * Paseo module already uses, and this adapter must not replace it.
- */
-export function createResetHandlers({ loadModule = defaultLoadModule, moduleOverrides = {} } = {}) {
-  let handlersPromise = null;
-  // Per-account in-flight exclusion. A truthy entry means a prepare or
-  // consume call for that account is running. Concurrent calls for the
-  // same account are refused, never coalesced -- a consume result must
-  // never be shared across different confirmationIds/operations.
-  const busyAccounts = new Set();
-
-  async function getHandlers() {
-    if (!handlersPromise) {
-      handlersPromise = (async () => {
-        let mod;
-        try {
-          mod = await loadModule();
-        } catch (_err) {
-          throw new Error(ERR_UNAVAILABLE);
-        }
-        if (!mod || typeof mod.createQuotaHandlers !== 'function') {
-          throw new Error(ERR_UNAVAILABLE);
-        }
-        const overrides = {
-          readClaudeUsage: async () => ({ label: 'Claude Code', available: false, error: 'Skipped: unrelated to reset-credit request', fiveHour: null, weekly: null }),
-          readRateLimits: async () => null,
-          loadCredential: () => { throw new Error('Skipped: unrelated to reset-credit request'); },
-          claudeCodeStatus: () => ({ label: 'Claude Code', available: false, error: 'Skipped: unrelated to reset-credit request', fiveHour: null, weekly: null }),
-          readAaConfig: () => null,
-          ...moduleOverrides
-        };
-        return mod.createQuotaHandlers(overrides);
-      })().catch((err) => {
-        // Do not cache a permanent failure -- allow a later request to retry
-        // loading the module (e.g. if it was temporarily unavailable).
-        handlersPromise = null;
-        throw err;
+// Constructor-only localhost target; no credential access, discovery or imports.
+export function createResetHandlers({ upstream = 'http://127.0.0.1:3457', timeoutMs = 35000, maxResponseBytes = 65536 } = {}) {
+  const target = new URL(upstream);
+  if (target.protocol !== 'http:' || !['127.0.0.1', 'localhost', '[::1]'].includes(target.hostname) || target.username || target.password) throw new Error('Reset target must be localhost');
+  const busy = new Set();
+  function call(action, input) {
+    return new Promise((resolve, reject) => {
+      const body = input ? JSON.stringify(input) : null;
+      let timer;
+      const req = http.request(new URL(`/teamcodex/reset/${action}`, target), {
+        method: body ? 'POST' : 'GET',
+        headers: body ? { 'X-TeamCodex-Reset': '1', 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) } : {},
+      }, res => {
+        const chunks = []; let size = 0;
+        res.on('data', chunk => {
+          size += chunk.length;
+          if (size > maxResponseBytes) { res.destroy(); req.destroy(new Error('Reset response too large')); }
+          else chunks.push(chunk);
+        });
+        res.once('error', reject);
+        res.once('aborted', () => reject(new Error('Reset response incomplete')));
+        res.once('end', () => {
+          clearTimeout(timer);
+          try {
+            if (res.statusCode !== 200) throw new Error('Reset request failed');
+            resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+          } catch { reject(new Error('Reset response unavailable')); }
+        });
       });
-    }
-    return handlersPromise;
+      timer = setTimeout(() => req.destroy(new Error('Reset request timeout')), timeoutMs);
+      req.once('error', reject);
+      req.once('close', () => clearTimeout(timer));
+      req.end(body);
+    });
   }
-
-  async function resolveAccount(accountId) {
-    let handlers;
-    try { handlers = await getHandlers(); } catch (_err) { return { error: ERR_UNAVAILABLE }; }
-    const label = ACCOUNT_LABELS[accountId];
-    let status;
-    try { status = await handlers.quotaStatusHandler(); } catch (_err) { return { error: ERR_ACCOUNT_RESOLUTION_FAILED }; }
-    const codexAccounts = Array.isArray(status && status.codexAccounts) ? status.codexAccounts : [];
-    const matches = codexAccounts.filter((acc) => acc && acc.label === label);
-    if (matches.length === 0) {
-      return { error: `No account found for ${label}` };
-    }
-    if (matches.length > 1) {
-      // Never infer from order or guess when the label is not unique --
-      // refuse rather than risk operating on the wrong account.
-      return { error: `Ambiguous accounts found for ${label}: refusing to guess` };
-    }
-    const internalId = matches[0].id;
-    if (typeof internalId !== 'string' || internalId.trim() === '') return { error: ERR_ACCOUNT_RESOLUTION_FAILED };
-    return { internalId, accountLabel: label };
+  async function status() {
+    let raw;
+    try { raw = await call('status'); } catch { /* fixed safe errors below */ }
+    return { ok: raw?.ok === true, accounts: Object.keys(ACCOUNT_LABELS).map(accountId => {
+      const matches = Array.isArray(raw?.accounts) ? raw.accounts.filter(a => a?.accountId === accountId) : [];
+      const a = matches.length === 1 ? matches[0] : null;
+      const n = a && !a.error ? normalizeCreditCount(a.availableCount) : null;
+      return { accountId, availableCount: n, supported: a?.supported === true, expiresAt: n === null ? null : safeExpiry(a.expiresAt), error: n === null ? 'Reset-credit status unavailable' : null };
+    }) };
   }
-
-  async function prepare({ accountId }) {
-    if (!isValidAccountId(accountId)) {
-      return { ok: false, accountId: accountId ?? null, accountLabel: null, confirmationId: null, availableCount: null, title: null, error: ERR_INVALID_ACCOUNT };
-    }
-    if (busyAccounts.has(accountId)) {
-      return { ok: false, accountId, accountLabel: ACCOUNT_LABELS[accountId], confirmationId: null, availableCount: null, title: null, error: ERR_BUSY };
-    }
-    busyAccounts.add(accountId);
+  async function operation(action, input = {}) {
+    const { accountId, confirmationId } = input;
+    const base = { ok: false, accountId: isValidAccountId(accountId) ? accountId : null,
+      accountLabel: isValidAccountId(accountId) ? ACCOUNT_LABELS[accountId] : null, confirmationId: null, title: null,
+      availableCount: null, beforeCount: null, afterCount: null, error: 'Reset-credit operation unavailable' };
+    if (!isValidAccountId(accountId) || (action === 'consume' && !validConfirmation(confirmationId)) || busy.has(accountId)) return base;
+    busy.add(accountId);
     try {
-      let handlers;
-      try { handlers = await getHandlers(); } catch (_err) { return { ok: false, accountId, accountLabel: ACCOUNT_LABELS[accountId], confirmationId: null, availableCount: null, title: null, error: ERR_UNAVAILABLE }; }
-      const resolved = await resolveAccount(accountId);
-      if (resolved.error) {
-        return { ok: false, accountId, accountLabel: ACCOUNT_LABELS[accountId], confirmationId: null, availableCount: null, title: null, error: resolved.error };
-      }
-      let result;
-      try { result = await handlers.prepareResetCreditHandler({ accountId: resolved.internalId }); } catch (_err) { return { ok: false, accountId, accountLabel: resolved.accountLabel, confirmationId: null, availableCount: null, title: null, error: ERR_PREPARE_FAILED }; }
-      return {
-        ok: Boolean(result && result.ok),
-        accountId,
-        accountLabel: resolved.accountLabel,
-        confirmationId: (result && result.confirmationId) ?? null,
-        availableCount: (result && result.availableCount) ?? null,
-        title: (result && result.title) ?? null,
-        error: (result && result.ok) ? null : ERR_PREPARE_FAILED
-      };
-    } finally { busyAccounts.delete(accountId); }
+      const raw = await call(action, { accountId, ...(action === 'consume' ? { confirmationId } : {}) });
+      if (raw?.accountId !== accountId) throw new Error('Account binding mismatch');
+      const ok = raw.ok === true && (action !== 'prepare' || (validConfirmation(raw.confirmationId) && normalizeCreditCount(raw.availableCount) > 0));
+      return { ...base, ok, availableCount: normalizeCreditCount(raw.availableCount),
+        beforeCount: normalizeCreditCount(raw.beforeCount), afterCount: normalizeCreditCount(raw.afterCount),
+        confirmationId: action === 'prepare' && ok ? raw.confirmationId : null,
+        title: action === 'prepare' && ok ? 'Rate-limit reset' : null,
+        expiresAt: safeExpiry(raw.expiresAt),
+        error: ok && !raw.error ? null : base.error,
+        ...(action === 'consume' ? { uncertain: raw.uncertain === true } : {}) };
+    } catch { return { ...base, ...(action === 'consume' ? { uncertain: true } : {}) }; }
+    finally { busy.delete(accountId); }
   }
-
-  async function consume({ accountId, confirmationId }) {
-    if (!isValidAccountId(accountId) || typeof confirmationId !== 'string' || confirmationId.trim() === '') {
-      return { ok: false, accountId: accountId ?? null, beforeCount: null, afterCount: null, error: ERR_INVALID_CONSUME_INPUT };
-    }
-    if (busyAccounts.has(accountId)) return { ok: false, accountId, beforeCount: null, afterCount: null, error: ERR_BUSY };
-    busyAccounts.add(accountId);
-    try {
-      let handlers;
-      try {
-        handlers = await getHandlers();
-      } catch (_err) { return { ok: false, accountId, beforeCount: null, afterCount: null, error: ERR_UNAVAILABLE }; }
-      const resolved = await resolveAccount(accountId);
-      if (resolved.error) {
-        return { ok: false, accountId, beforeCount: null, afterCount: null, error: resolved.error };
-      }
-      let result;
-      try {
-        result = await handlers.consumeResetCreditHandler({ accountId: resolved.internalId, confirmationId });
-      } catch (_err) { return { ok: false, accountId, beforeCount: null, afterCount: null, error: ERR_CONSUME_FAILED, uncertain: true }; }
-      const ok = Boolean(result && result.ok);
-      const beforeCount = (result && result.beforeCount) ?? null;
-      const afterCount = (result && result.afterCount) ?? null;
-      if (ok) return { ok: true, accountId, beforeCount, afterCount, error: null };
-      // Any failure reported past this point may in fact have reached the
-      // provider (the module's own catch path can report beforeCount:
-      // null even after dispatching) -- always uncertain, never retried.
-      return { ok: false, accountId, beforeCount, afterCount, error: ERR_CONSUME_FAILED, uncertain: true };
-    } finally { busyAccounts.delete(accountId); }
-  }
-
-  return { prepare, consume };
+  return { status, prepare: input => operation('prepare', input), consume: input => operation('consume', input) };
 }

@@ -305,3 +305,18 @@ body {
   color: var(--text-secondary);
   padding: 12px;
 }
+
+.reset-expiry { font-size: 0.7rem; color: var(--text-secondary); white-space: nowrap; }
+.modal-overlay { position: fixed; inset: 0; background: rgba(15,23,42,.75); backdrop-filter: blur(4px); display:flex; align-items:center; justify-content:center; z-index:1000; }
+.modal-card { background:var(--card-bg); border:1px solid var(--card-border); border-radius:var(--radius); width:90%; max-width:440px; box-shadow:0 20px 25px -5px rgba(0,0,0,.5); overflow:hidden; }
+.modal-overlay.hidden, .modal-state.hidden { display:none; }
+.modal-header,.modal-footer { display:flex; justify-content:space-between; align-items:center; padding:14px 20px; border-bottom:1px solid var(--card-border); }
+.modal-footer { justify-content:flex-end; border-top:1px solid var(--card-border); border-bottom:0; gap:10px; }
+.modal-body { padding:20px; }
+.modal-close-btn { background:transparent; border:0; color:var(--text-secondary); font-size:1.5rem; cursor:pointer; }
+.modal-state { display:flex; flex-direction:column; gap:12px; }
+.modal-loading-box { align-items:center; color:var(--text-secondary); }
+.btn { padding:8px 16px; border-radius:6px; font-weight:600; cursor:pointer; border:1px solid transparent; }
+.btn-secondary { background:#334155; color:var(--text-primary); }
+.btn-primary { background:#7c3aed; color:#fff; }
+.btn:disabled { opacity:.5; cursor:not-allowed; }

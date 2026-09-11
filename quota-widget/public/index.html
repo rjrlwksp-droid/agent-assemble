@@ -10,16 +10,16 @@
   <div class="dashboard-container">
     <header class="header">
       <div class="header-title">
-        <h1>TeamCodex 3-Account Quota</h1>
+        <h1>TeamCodex 4-Account Quota</h1>
         <span class="badge badge-subtle" id="connection-status">Connecting...</span>
       </div>
       <div class="header-meta">
         <div class="meta-item">
-          <span class="meta-label">Routing:</span>
+          <span class="meta-label">현재 계정:</span>
           <span class="meta-value highlight" id="current-routing">--</span>
         </div>
         <div class="meta-item">
-          <span class="meta-label">Switch Threshold:</span>
+          <span class="meta-label">계정 전환 기준:</span>
           <span class="meta-value" id="switch-threshold">--</span>
         </div>
         <div class="meta-item">
@@ -37,8 +37,14 @@
     </header>
 
     <div id="global-error-banner" class="alert alert-error hidden">
-      <span id="global-error-text">Failed to communicate with TeamCodex upstream.</span>
+      <span id="global-error-text">사용량을 확인할 수 없습니다.</span>
     </div>
+
+    <section aria-label="TeamCodex Activity" style="margin: 1rem 0; overflow-wrap: anywhere">
+      <strong>Activity</strong>
+      <div id="activity-summary" role="status">Activity 확인 중...</div>
+      <details><summary>최근 요청 이력</summary><pre id="activity-history" style="white-space: pre-wrap"></pre></details>
+    </section>
 
     <main class="account-grid" id="account-cards-container">
       <!-- Account cards will be dynamically rendered here -->
@@ -51,6 +57,13 @@
     </footer>
   </div>
 
-  <script src="app.js"></script>
+  <div id="reset-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <div class="modal-card"><div class="modal-header"><h2 id="modal-title" class="modal-title">크레딧 리셋</h2><button id="modal-btn-close" class="modal-close-btn" aria-label="Close">&times;</button></div>
+      <div class="modal-body"><div id="modal-loading" class="modal-state modal-loading-box">리셋 정보 불러오는 중...</div><div id="modal-content" class="modal-state hidden"><p>계정: <strong id="modal-account-label">--</strong> (<span id="modal-account-id">--</span>)</p><p>사용 가능 크레딧: <strong id="modal-available-count">확인 불가</strong></p><div id="modal-error-message" class="alert alert-error hidden"></div></div></div>
+      <div class="modal-footer"><button id="modal-btn-cancel" class="btn btn-secondary">취소</button><button id="modal-btn-confirm" class="btn btn-primary" disabled>크레딧 1개 사용</button></div>
+    </div>
+  </div>
+
+  <script type="module" src="app.js"></script>
 </body>
 </html>

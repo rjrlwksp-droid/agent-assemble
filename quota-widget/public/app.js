@@ -1,3 +1,4 @@
+import { reserveView, validCreditCount, creditText, activityView } from './view.mjs';
 document.addEventListener('DOMContentLoaded', () => {
   const container = document.getElementById('account-cards-container');
   const currentRoutingEl = document.getElementById('current-routing');
@@ -24,6 +25,7 @@ document.addEventListener('DOMContentLoaded', () => {
   let isSubmitting = false;
   let lastDeepLinkHash = '';
   let prepareGeneration = 0;
+  let resetStatus = {};
 
   function escapeHtml(str) {
     if (str === null || str === undefined) return '';
@@ -41,6 +43,7 @@ document.addEventListener('DOMContentLoaded', () => {
       if (/^codex[\s-]1$/i.test(str) || str === '1') return 'codex-1';
       if (/^codex[\s-]2$/i.test(str) || str === '2') return 'codex-2';
       if (/^codex[\s-]3$/i.test(str) || str === '3') return 'codex-3';
+      if (/^codex[\s-]4$/i.test(str) || str === '4') return 'codex-4';
       return str.replace(/\s+/g, '-');
     }
     if (acc && acc.accountId) return String(acc.accountId);
@@ -48,8 +51,26 @@ document.addEventListener('DOMContentLoaded', () => {
     if (/^codex[\s-]1$/i.test(name) || name === '1') return 'codex-1';
     if (/^codex[\s-]2$/i.test(name) || name === '2') return 'codex-2';
     if (/^codex[\s-]3$/i.test(name) || name === '3') return 'codex-3';
+    if (/^codex[\s-]4$/i.test(name) || name === '4') return 'codex-4';
     return name.replace(/\s+/g, '-');
   }
+
+  async function fetchActivity() {
+    const el = document.getElementById('activity-summary');
+    if (!el) return;
+    let data;
+    try {
+      const response = await fetch('/api/activity', { signal: AbortSignal.timeout(2500) });
+      if (response.ok) data = await response.json();
+    } catch (_) {}
+    const view = activityView(data);
+    el.textContent = view.line;
+    el.title = view.history;
+    const history = document.getElementById('activity-history');
+    if (history) history.textContent = view.history;
+  }
+  fetchActivity();
+  setInterval(fetchActivity, 3000);
 
   async function fetchStatus() {
     btnRefresh.disabled = true;
@@ -57,16 +78,17 @@ document.addEventListener('DOMContentLoaded', () => {
     if (icon) icon.classList.add('spinning');
 
     try {
-      const response = await fetch('/api/status');
+      const response = await fetch('/api/status', { signal: AbortSignal.timeout(5000) });
       if (!response.ok) {
         throw new Error(`HTTP Error ${response.status}`);
       }
       const data = await response.json();
       currentData = data;
+      try { const rs = await fetch('/api/reset/status', { signal: AbortSignal.timeout(2500) }); const rj = await rs.json(); resetStatus = Object.fromEntries((rj.accounts || []).filter(a => a.accountId).map(a => [a.accountId, a])); } catch (_) { resetStatus = {}; }
       render(data);
       handleDeepLink();
     } catch (err) {
-      showError(`Failed to fetch status: ${err.message}`);
+      showError('사용량을 확인할 수 없습니다.');
     } finally {
       btnRefresh.disabled = false;
       if (icon) icon.classList.remove('spinning');
@@ -98,12 +120,12 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   function formatCountdown(resetTimeStr) {
-    if (!resetTimeStr) return 'No reset scheduled';
+    if (!resetTimeStr) return '시각 확인 불가';
     try {
       const resetDate = new Date(resetTimeStr);
       const now = new Date();
       const diffMs = resetDate - now;
-      if (isNaN(diffMs)) return 'No reset scheduled';
+      if (isNaN(diffMs)) return '시각 확인 불가';
       if (diffMs <= 0) return 'Reset imminent / resetting';
 
       const totalSec = Math.floor(diffMs / 1000);
@@ -119,7 +141,7 @@ document.addEventListener('DOMContentLoaded', () => {
       }
       return `Resets in ${minutes}m`;
     } catch (_) {
-      return 'No reset scheduled';
+      return '시각 확인 불가';
     }
   }
 
@@ -132,7 +154,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   function render(data) {
     if (!data.ok) {
-      showError(data.error || 'Upstream error response');
+      showError('사용량을 확인할 수 없습니다.');
     } else {
       hideError();
     }
@@ -182,45 +204,49 @@ document.addEventListener('DOMContentLoaded', () => {
           <div class="quota-group">
             <div class="quota-item">
               <div class="quota-header">
-                <span class="quota-label">5-Hour Quota</span>
+                <span class="quota-label">일반 5시간 잔여</span>
                 <span class="quota-val">${u5h !== null ? escapeHtml(u5h.toFixed(1) + '%') : 'N/A'}</span>
               </div>
               <div class="progress-bar-container">
                 <div class="progress-bar-fill ${escapeHtml(u5hClass)}" style="width: ${u5hPct}%;"></div>
               </div>
-              <div class="quota-countdown">${u5hCountdown}</div>
+              <div class="quota-countdown">${u5hCountdown} · ${escapeHtml(quotaObj.unified5hReset ? new Date(quotaObj.unified5hReset).toLocaleString() : "시각 확인 불가")}</div>
             </div>
 
             <div class="quota-item">
               <div class="quota-header">
-                <span class="quota-label">7-Day Quota</span>
+                <span class="quota-label">일반 7일 잔여</span>
                 <span class="quota-val">${u7d !== null ? escapeHtml(u7d.toFixed(1) + '%') : 'N/A'}</span>
               </div>
               <div class="progress-bar-container">
                 <div class="progress-bar-fill ${escapeHtml(u7dClass)}" style="width: ${u7dPct}%;"></div>
               </div>
-              <div class="quota-countdown">${u7dCountdown}</div>
+              <div class="quota-countdown">${u7dCountdown} · ${escapeHtml(quotaObj.unified7dReset ? new Date(quotaObj.unified7dReset).toLocaleString() : "시각 확인 불가")}</div>
             </div>
           </div>
         `;
       }
 
+      quotaContent += reserveView(acc.pools?.reserve).map(w => `<div class="quota-item"><div class="quota-header"><span class="quota-label">${escapeHtml(w.label)} 잔여</span><span class="quota-val">${escapeHtml(w.remaining)}</span></div><div class="quota-countdown" title="${escapeHtml(w.resetsAt ? new Date(w.resetsAt).toLocaleString() : '')}">${escapeHtml(formatCountdown(w.resetsAt))}</div></div>`).join('');
       const safeName = escapeHtml(acc.name);
       const safeStatus = escapeHtml(acc.status);
       const safePriority = escapeHtml(acc.priority);
       const accountId = getAccountId(acc);
       const safeAccountId = escapeHtml(accountId);
+      const creditInfo = resetStatus[accountId] || {};
+      const countText = ` (${creditText(creditInfo.availableCount)})`;
+      const expiresText = creditInfo.expiresAt ? ` · 만료 ${escapeHtml(new Date(creditInfo.expiresAt).toLocaleString('ko-KR'))}` : ' · 만료 알 수 없음';
 
       return `
         <div class="account-card ${isRouted ? 'routed' : ''}" data-account-id="${safeAccountId}">
           <div class="card-header">
             <div class="account-title-group">
               <div class="account-name">${safeName}</div>
-              ${isRouted ? '<span class="routing-indicator">● ACTIVE ROUTE</span>' : ''}
+              ${isRouted ? '<span class="routing-indicator">● 현재 계정</span>' : ''}
             </div>
             <div class="card-header-actions">
               <span class="badge ${escapeHtml(statusBadgeClass)}">${safeStatus} (P${safePriority})</span>
-              <button class="btn-reset" data-account-id="${safeAccountId}" aria-label="${safeName} 리셋" title="${safeName} 리셋">리셋</button>
+              <button class="btn-reset" ${creditInfo.availableCount === 0 ? 'disabled' : ''} data-account-id="${safeAccountId}" aria-label="${safeName} 리셋" title="${safeName} 리셋">리셋${countText}</button><span class="reset-expiry">${creditInfo.availableCount === 0 ? '보유 없음 · 리셋 불가' : expiresText}</span>
             </div>
           </div>
           ${quotaContent}
@@ -231,6 +257,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   // --- Modal & Reset Flow Functions ---
   function showModalLoading() {
+    modalAvailableCount.textContent = '확인 불가';
     modalLoading.classList.remove('hidden');
     modalContent.classList.add('hidden');
     modalErrorMessage.classList.add('hidden');
@@ -306,8 +333,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
       if (!res.ok || !data || !data.ok) {
         currentPrepareState = null;
-        if (modalAvailableCount && Number.isInteger(data?.availableCount) && data.availableCount >= 0) modalAvailableCount.textContent = String(data.availableCount);
-        const errorMsg = (data && data.error) ? data.error : `HTTP Error ${res.status}`;
+        if (modalAvailableCount && validCreditCount(data?.availableCount)) modalAvailableCount.textContent = creditText(data.availableCount);
+        const errorMsg = data?.availableCount === 0 ? '보유 없음 · 리셋 불가' : (data?.error || `HTTP Error ${res.status}`);
         showModalError(`리셋 준비 실패: ${errorMsg}`);
         return;
       }
@@ -322,12 +349,11 @@ document.addEventListener('DOMContentLoaded', () => {
       if (modalAccountLabel) modalAccountLabel.textContent = currentPrepareState.accountLabel;
       if (modalAccountId) modalAccountId.textContent = currentPrepareState.accountId;
 
-      if (modalAvailableCount) {
-        if (currentPrepareState.availableCount === null || currentPrepareState.availableCount === undefined) {
-          modalAvailableCount.textContent = '알 수 없음';
-        } else {
-          modalAvailableCount.textContent = String(currentPrepareState.availableCount);
-        }
+      if (modalAvailableCount) modalAvailableCount.textContent = creditText(currentPrepareState.availableCount);
+      if (!validCreditCount(currentPrepareState.availableCount) || currentPrepareState.availableCount === 0) {
+        showModalError(currentPrepareState.availableCount === 0 ? '보유 없음 · 리셋 불가' : '리셋권 확인 불가');
+        currentPrepareState = null;
+        return;
       }
 
       showModalReady();
@@ -340,7 +366,7 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   async function confirmReset() {
-    if (!currentPrepareState || !currentPrepareState.confirmationId || isSubmitting) return;
+    if (!currentPrepareState || !validCreditCount(currentPrepareState.availableCount) || currentPrepareState.availableCount === 0 || !currentPrepareState.confirmationId || isSubmitting) return;
 
     const snapshot = {
       accountId: currentPrepareState.accountId,
@@ -386,7 +412,7 @@ document.addEventListener('DOMContentLoaded', () => {
         } else if (res.status >= 500) {
           showModalError(`처리 상태 불확실: 서버 오류 (HTTP ${res.status})`);
         } else {
-          const errorMsg = (data && data.error) ? data.error : `HTTP Error ${res.status}`;
+          const errorMsg = data?.availableCount === 0 ? '보유 없음 · 리셋 불가' : (data?.error || `HTTP Error ${res.status}`);
           showModalError(`리셋 실패: ${errorMsg}`);
         }
         return;
@@ -420,7 +446,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const hash = window.location.hash || '';
     if (!hash || hash === lastDeepLinkHash) return;
 
-    const match = hash.match(/#reset=(codex-[123])/i);
+    const match = hash.match(/#reset=(codex-[1-4])/i);
     if (match) {
       lastDeepLinkHash = hash;
       const targetId = match[1].toLowerCase();

@@ -4,6 +4,7 @@ import net from 'node:net';
 import test, { describe, it } from 'node:test';
 import {
   normalizeStatus,
+  mergeQuotaStatus,
   createStatusPayload,
   startServer,
   validateUpstreamUrl,
@@ -306,7 +307,7 @@ describe('quota-widget server integration tests', () => {
       const res = await httpGet(`${app.url}/`);
       assert.equal(res.statusCode, 200);
       assert.match(res.headers['content-type'], /text\/html/);
-      assert.match(res.body, /TeamCodex 3-Account Quota/);
+      assert.match(res.body, /TeamCodex 4-Account Quota/);
     } finally {
       await app.stop();
     }
@@ -348,6 +349,12 @@ describe('quota-widget server integration tests', () => {
 
   it('GET /api/status returns purified 3-account JSON with remaining percentages when upstream is normal', async () => {
     const mockUpstream = await createMockUpstreamServer((req, res) => {
+      if (req.url === '/teamcodex/quota/status') {
+        res.end(JSON.stringify({ checkedAt: Date.now(), accounts: [90, 100, 10].map((used, i) => ({ name: `codex-${i + 1}`, ordinary: {
+          primary: { windowDurationMins: 300, usedPercent: used, resetsAt: Date.now() + 3600000 }, secondary: { windowDurationMins: 10080, usedPercent: [95, 100, 20][i], resetsAt: Date.now() + 86400000 }
+        } })) }));
+        return;
+      }
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({
         currentAccount: 'codex-1',
@@ -528,4 +535,109 @@ describe('quota-widget server integration tests', () => {
       await mockUpstream.stop();
     }
   });
+});
+
+const quotaNow = 1789120000000;
+const quotaFixture = () => ({ checkedAt: quotaNow, accounts: [1, 2, 3, 4].map(n => ({ name: `codex-${n}`, ordinary: {
+  primary: { windowDurationMins: 300, usedPercent: n === 4 ? 21 : 0, resetsAt: 1789140838000 },
+  secondary: { windowDurationMins: 10080, usedPercent: n === 4 ? 20 : 16, resetsAt: 1789700000000 }
+}, reserve: n === 4 ? { primary: { windowDurationMins: 10080, usedPercent: 7, resetsAt: 1789700000000 }, secondary: null } : null })) });
+const routingFixture = () => normalizeStatus({ accounts: [1, 2, 3, 4].map(n => ({ name: `codex-${n}`, quota: { unified5h: 0.07 } })) });
+test('F1: whitespace routing identity cannot join a trimmed quota identity', () => {
+  const routing = normalizeStatus({ accounts: [{ name: ' codex-1 ', quota: { unified5h: 0 } }] });
+  const result = mergeQuotaStatus(routing, quotaFixture(), quotaNow).accounts[0];
+  assert.equal(result.quota.unified5h, null);
+  assert.equal(result.quota.unified7d, null);
+  assert.equal(result.quotaAvailable, false);
+  assert.equal(result.accountId, ' codex-1 ');
+  assert.equal(result.name, 'Codex 1');
+  assert.equal(mergeQuotaStatus(routingFixture(), quotaFixture(), quotaNow).accounts[0].quota.unified5h, 100);
+});
+
+test('F1: duplicate routing identities leave both accounts unknown without affecting a unique account', () => {
+  const routing = normalizeStatus({ accounts: ['codex-1', 'codex-1', 'codex-2'].map(name => ({ name, quota: { unified5h: 0 } })) });
+  const result = mergeQuotaStatus(routing, quotaFixture(), quotaNow);
+  for (const account of result.accounts.slice(0, 2)) {
+    assert.equal(account.quota.unified5h, null);
+    assert.equal(account.quota.unified7d, null);
+    assert.equal(account.quotaAvailable, false);
+  }
+  assert.equal(result.accounts[2].quota.unified5h, 100);
+  assert.equal(result.accounts[2].quota.unified7d, 84);
+});
+
+for (const mode of ['invalid', 'missing', 'null', 'valid']) {
+  test(`F2: ${mode} reset with zero used distinguishes unknown from full remaining`, () => {
+    const data = quotaFixture();
+    const raw = data.accounts[3];
+    for (const window of [raw.ordinary.primary, raw.ordinary.secondary, raw.reserve.primary]) {
+      window.usedPercent = 0;
+      if (mode === 'invalid') window.resetsAt = 'bad-date';
+      if (mode === 'missing') delete window.resetsAt;
+      if (mode === 'null') window.resetsAt = null;
+    }
+    const account = mergeQuotaStatus(routingFixture(), data, quotaNow).accounts[3];
+    const expected = mode === 'valid' ? 100 : null;
+    assert.equal(account.quota.unified5h, expected);
+    assert.equal(account.quota.unified7d, expected);
+    assert.equal(account.quotaAvailable, mode === 'valid');
+    for (const window of [account.pools.ordinary.primary, account.pools.ordinary.secondary, account.pools.reserve.primary]) {
+      assert.equal(window.remainingPercent, expected);
+      assert.equal(window.usedPercent, mode === 'valid' ? 0 : null);
+      if (mode === 'valid') assert.ok(Date.parse(window.resetsAt) > quotaNow);
+      else assert.equal(window.resetsAt, null);
+    }
+  });
+}
+
+test('four accounts: c2/c3 full ordinary and exact reset; c4 reserve is seven days', () => {
+  const result = mergeQuotaStatus(routingFixture(), quotaFixture(), quotaNow);
+  assert.equal(result.accounts.length, 4);
+  for (const i of [1, 2]) {
+    assert.equal(result.accounts[i].quota.unified5h, 100);
+    assert.equal(result.accounts[i].quota.unified7d, 84);
+    assert.equal(Date.parse(result.accounts[i].quota.unified5hReset), 1789140838000);
+    assert.equal(result.accounts[i].pools.reserve.primary, null);
+  }
+  const c4 = result.accounts[3];
+  assert.equal(c4.quota.unified5h, 79); assert.equal(c4.quota.unified7d, 80);
+  assert.equal(c4.pools.reserve.primary.windowDurationMins, 10080);
+  assert.equal(c4.pools.reserve.primary.remainingPercent, 93);
+  assert.equal(c4.pools.reserve.secondary, null);
+});
+test('absent, expired, stale, duplicate and inexact quota identities never revive legacy values', () => {
+  for (const mode of ['missing', 'expired', 'stale', 'duplicate', 'inexact', 'error']) {
+    const data = quotaFixture();
+    if (mode === 'expired') data.accounts[0].ordinary.primary.resetsAt = quotaNow;
+    if (mode === 'stale') data.checkedAt = quotaNow - 300001;
+    if (mode === 'duplicate') data.accounts.push(data.accounts[0]);
+    if (mode === 'inexact') data.accounts[0].name = 'Codex 1';
+    if (mode === 'error') data.accounts[0].ordinary.error = 'offline';
+    const result = mergeQuotaStatus(routingFixture(), mode === 'missing' ? null : data, quotaNow);
+    assert.equal(result.accounts[0].quota.unified5h, null, mode);
+  }
+});
+test('null and strings are unknown; percentage one is one percent; duration must match', () => {
+  for (const value of [null, undefined, '0', false, -1, 101]) {
+    const data = quotaFixture(); data.accounts[0].ordinary.primary.usedPercent = value;
+    assert.equal(mergeQuotaStatus(routingFixture(), data, quotaNow).accounts[0].quota.unified5h, null);
+  }
+  const data = quotaFixture(); data.accounts[0].ordinary.primary.usedPercent = 1;
+  assert.equal(mergeQuotaStatus(routingFixture(), data, quotaNow).accounts[0].quota.unified5h, 99);
+  data.accounts[0].ordinary.primary.windowDurationMins = 301;
+  assert.equal(mergeQuotaStatus(routingFixture(), data, quotaNow).accounts[0].quota.unified5h, null);
+});
+test('quota fetch is cached and single-flight; unavailable new endpoint leaves ordinary unknown', async () => {
+  let reads = 0;
+  const upstream = await createMockUpstreamServer((req, res) => {
+    if (req.url === '/teamcodex/quota/status') { reads++; res.writeHead(503); res.end('{}'); }
+    else res.end(JSON.stringify({ accounts: [{ name: 'codex-1', quota: { unified5h: 0 } }] }));
+  });
+  const app = await startServer({ port: 0, upstream: upstream.url });
+  try {
+    const responses = await Promise.all([httpGet(`${app.url}/api/status`), httpGet(`${app.url}/api/status`)]);
+    responses.push(await httpGet(`${app.url}/api/status`));
+    assert.equal(reads, 1);
+    for (const response of responses) assert.equal(JSON.parse(response.body).accounts[0].quota.unified5h, null);
+  } finally { await app.stop(); await upstream.stop(); }
 });

@@ -15,8 +15,11 @@ param(
     [Nullable[int]]$Top
 )
 
+Add-Type -AssemblyName System.Net.Http
+
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+$AccountCount = 4
 
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName System.Windows.Forms
@@ -116,7 +119,7 @@ function ConvertTo-WidgetAccounts {
     param($Status)
     $rawAccounts = @(Get-PropertyValue $Status 'accounts')
     $result = @()
-    foreach ($number in 1..3) {
+    foreach ($number in 1..$AccountCount) {
         $expectedName = "Codex $number"
         $account = $rawAccounts | Where-Object { (Get-PropertyValue $_ 'name') -eq $expectedName } | Select-Object -First 1
         $plan = Get-PropertyValue $account 'plan'
@@ -127,6 +130,7 @@ function ConvertTo-WidgetAccounts {
             Plan = $plan
             FiveHour = Get-DurationWindow $account 300
             Weekly = Get-DurationWindow $account 10080
+            Reserve = Get-PropertyValue (Get-PropertyValue $account pools) reserve
         }
     }
     return $result
@@ -197,11 +201,27 @@ function Format-RemainLabel {
     return "$WindowName 잔여 $([int][Math]::Round($rem))% (리셋: $resetText)"
 }
 
+function Format-Reserve($Pool, [switch]$Brief) {
+    $lines = @()
+    foreach ($key in @('primary', 'secondary')) {
+        $window = Get-PropertyValue $Pool $key
+        if ($null -eq $window) { continue }
+        $mins = Get-PropertyValue $window 'windowDurationMins'
+        if ($null -eq $mins -or $mins -le 0) { continue }
+        $duration = if ($mins % 1440 -eq 0) { "$($mins / 1440)d" } elseif ($mins % 60 -eq 0) { "$($mins / 60)h" } else { "${mins}m" }
+        $remaining = ConvertTo-NullablePercentage (Get-PropertyValue $window 'remainingPercent')
+        $pct = if ($null -eq $remaining) { '?' } else { "${remaining}%" }
+        if ($Brief) { $lines += "R ${duration} $pct" } else { $lines += "Reserve ${duration} 잔여 $pct · $(Format-ResetLocal (Get-PropertyValue $window 'resetsAt'))" }
+    }
+    if (-not $lines.Count) { return 'Reserve ?' }
+    return ($lines -join ' / ')
+}
+
 function Format-Tooltip {
     param($Account)
     $weeklyLine = Format-RemainLabel '주간' $Account.Weekly
     $fiveHourLine = Format-RemainLabel '5시간' $Account.FiveHour
-    return "Codex $($Account.Number)`n$weeklyLine`n$fiveHourLine"
+    return "Codex $($Account.Number)`n일반 $weeklyLine`n일반 $fiveHourLine`n$(Format-Reserve $Account.Reserve)"
 }
 
 # ---------------------------------------------------------------------------
@@ -214,7 +234,7 @@ function Format-Tooltip {
 
 function New-QuotaIconBitmap {
     param(
-        [ValidateRange(1, 3)][int]$AccountNumber,
+        [ValidateRange(1, 4)][int]$AccountNumber,
         $WeeklyUsed,
         $FiveHourUsed
     )
@@ -291,7 +311,7 @@ function New-QuotaIconBitmap {
 
 function New-ScaledQuotaIconBitmap {
     param(
-        [ValidateRange(1, 3)][int]$AccountNumber,
+        [ValidateRange(1, 4)][int]$AccountNumber,
         $WeeklyUsed,
         $FiveHourUsed,
         [int]$Size = 52
@@ -310,26 +330,71 @@ function New-ScaledQuotaIconBitmap {
     return $scaled
 }
 
+function Test-CreditCount($Value) {
+    $numeric = $Value -is [byte] -or $Value -is [int16] -or $Value -is [int32] -or $Value -is [int64] -or $Value -is [decimal] -or $Value -is [double] -or $Value -is [single]
+    return ($numeric -and $Value -ge 0 -and $Value -le 9007199254740991 -and [Math]::Floor([double]$Value) -eq $Value)
+}
+
+function Format-ActivityLine($Entry, [switch]$Brief) {
+    if ($Brief) {
+        $account = [string](Get-PropertyValue $Entry 'account') -replace '(?i)^codex[- ]?', 'C'
+        $model = [string](Get-PropertyValue $Entry 'model')
+        $status = [string](Get-PropertyValue $Entry 'status')
+        $state = if ($status -eq 'running') { '실행 중' } elseif ($status -match '^2\d\d$' -or $status -eq 'completed') { '완료' } else { $status }
+        $detail = if ($model) { $model } else { '확인 불가' }
+        return "$account · 요청 모델 $detail · $state"
+    }
+    return "$($Entry.startedAt) $($Entry.account) 요청 모델 $($Entry.model) · 요청 ID $($Entry.id) $($Entry.method) $($Entry.path) · $($Entry.status) · $([Math]::Round($Entry.durationMs / 1000, 1))s"
+}
+
+function Get-ResetDisplay($Item) {
+    $value = Get-PropertyValue $Item 'availableCount'
+    $valid = Test-CreditCount $value
+    $empty = $valid -and $value -eq 0
+    $count = if ($valid) { "${value}개" } else { '?' }
+    $reason = Get-PropertyValue $Item 'error'
+    $hint = if ($empty) { '0개 · 보유 없음 · 리셋 불가' } elseif ($reason) { [string]$reason } elseif ($valid) { "리셋권 $count" } else { '리셋권 확인 불가' }
+    return [pscustomobject]@{ Text = "리셋 $count"; Enabled = -not $empty; Hint = $hint }
+}
+
+function Get-PreviewData([string]$Path) {
+    Assert-LocalUrl -Value $DashboardUrl
+    try { return Invoke-RestMethod -Uri "$($DashboardUrl.TrimEnd('/'))$Path" -Method Get -TimeoutSec 2 } catch { return $null }
+}
+
 # ---------------------------------------------------------------------------
-# -PreviewPath: render the 3 circles to a PNG and exit without opening the UI
+# -PreviewPath: render the account circles to a PNG and exit without opening the UI
 # ---------------------------------------------------------------------------
 
 if ($PreviewPath) {
     $status = Get-Status
     $accounts = @(ConvertTo-WidgetAccounts $status)
 
-    $iconSize = 52
+    $resetData = Get-PreviewData '/api/reset/status'
+    $activityData = Get-PreviewData '/api/activity'
+    $resetById = @{}
+    foreach ($item in @(Get-PropertyValue $resetData 'accounts')) {
+        $id = Get-PropertyValue $item 'accountId'
+        if ($id) { $resetById[[string]$id] = $item }
+    }
+    $caption = 'Activity 확인 불가'
+    $state = Get-PropertyValue $activityData 'state'
+    if ($state -eq 'running' -or $state -eq 'idle') {
+        $entries = @(@(Get-PropertyValue $activityData 'active') + @(Get-PropertyValue $activityData 'recent') | Where-Object { $null -ne $_ })
+        $caption = if ($entries.Count) { Format-ActivityLine $entries[0] -Brief } else { 'Activity 대기 중' }
+    }
+    $iconSize = 64
     $btnHeight = 20
-    $gap = 12
-    $padding = 10
-    $canvasWidth = $padding * 2 + $iconSize * 3 + $gap * 2
-    $canvasHeight = $padding * 2 + $iconSize + $btnHeight + 4
+    $gap = 10
+    $padding = 8
+    $canvasWidth = $padding * 2 + $iconSize * $accounts.Count + $gap * ($accounts.Count - 1)
+    $canvasHeight = $padding * 2 + $iconSize + $btnHeight + 42
     $canvas = New-Object Drawing.Bitmap $canvasWidth, $canvasHeight
     $g = [Drawing.Graphics]::FromImage($canvas)
     $g.SmoothingMode = [Drawing.Drawing2D.SmoothingMode]::AntiAlias
     $g.Clear([Drawing.Color]::FromArgb(255, 32, 32, 36))
 
-    $btnFont = New-Object Drawing.Font 'Segoe UI', 9, ([Drawing.FontStyle]::Bold), ([Drawing.GraphicsUnit]::Pixel)
+    $btnFont = New-Object Drawing.Font 'Segoe UI', 8, ([Drawing.FontStyle]::Bold)
     $btnBrush = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(255, 192, 132, 252))
     $btnBgBrush = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(255, 30, 41, 59))
     $btnBorderPen = New-Object Drawing.Pen ([Drawing.Color]::FromArgb(255, 120, 80, 180)), 1
@@ -348,9 +413,21 @@ if ($PreviewPath) {
         $rect = New-Object Drawing.RectangleF $x, $btnY, $iconSize, $btnHeight
         $g.FillRectangle($btnBgBrush, $rect)
         $g.DrawRectangle($btnBorderPen, $x, $btnY, $iconSize, $btnHeight)
-        $g.DrawString('리셋', $btnFont, $btnBrush, $rect, $sf)
+        $display = Get-ResetDisplay $resetById["codex-$($account.Number)"]
+        $textBrush = if ($display.Enabled) { $btnBrush } else { [Drawing.SystemBrushes]::GrayText }
+        $g.DrawString($display.Text, $btnFont, $textBrush, $rect, $sf)
+        $reserveRect = New-Object Drawing.RectangleF $x, ($btnY + $btnHeight), $iconSize, 18
+        $g.DrawString((Format-Reserve $account.Reserve -Brief), $btnFont, $btnBrush, $reserveRect, $sf)
     }
 
+    $captionFont = New-Object Drawing.Font 'Segoe UI', 8
+    $captionBrush = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(255, 148, 163, 184))
+    $sf.Trimming = [Drawing.StringTrimming]::EllipsisCharacter
+    $sf.FormatFlags = [Drawing.StringFormatFlags]::NoWrap
+    $captionRect = New-Object Drawing.RectangleF $padding, ($padding + $iconSize + $btnHeight + 23), ($canvasWidth - 2 * $padding), 18
+    $g.DrawString($caption, $captionFont, $captionBrush, $captionRect, $sf)
+    $captionFont.Dispose()
+    $captionBrush.Dispose()
     $btnFont.Dispose()
     $btnBrush.Dispose()
     $btnBgBrush.Dispose()
@@ -383,12 +460,12 @@ if (-not $createdNewMutex) {
 
 Assert-LocalUrl -Value $DashboardUrl
 
-$iconSize = 52
+$iconSize = 64
 $btnHeight = 20
 $gap = 10
 $padding = 8
-$formWidth = $padding * 2 + $iconSize * 3 + $gap * 2
-$formHeight = $padding * 2 + $iconSize + $btnHeight + 4
+$formWidth = $padding * 2 + $iconSize * $AccountCount + $gap * ($AccountCount - 1)
+$formHeight = $padding * 2 + $iconSize + $btnHeight + 42
 
 $form = New-Object Windows.Forms.Form
 $form.FormBorderStyle = [Windows.Forms.FormBorderStyle]::None
@@ -399,7 +476,7 @@ $form.Size = New-Object Drawing.Size $formWidth, $formHeight
 $form.BackColor = [Drawing.Color]::FromArgb(255, 1, 1, 1)
 $form.TransparencyKey = [Drawing.Color]::FromArgb(255, 1, 1, 1)
 
-$form.Text = 'Codex Quota Widget'
+$form.Text = 'TeamCodex Quota Widget'
 
 $workingArea = [Windows.Forms.Screen]::PrimaryScreen.WorkingArea
 $defaultLeft = $workingArea.Right - $formWidth - 160
@@ -409,11 +486,22 @@ $initialTop = if ($null -ne $Top) { $Top } else { $defaultTop }
 $form.Location = New-Object Drawing.Point $initialLeft, $initialTop
 
 $baseUrl = $DashboardUrl.TrimEnd('/')
+$activityLabel = New-Object Windows.Forms.Label
+$activityLabel.AutoSize = $false
+$activityLabel.AutoEllipsis = $true
+$activityLabel.TextAlign = [Drawing.ContentAlignment]::MiddleCenter
+$activityLabel.Size = New-Object Drawing.Size ($formWidth - ($padding * 2)), 18
+$activityLabel.Location = New-Object Drawing.Point $padding, ($padding + $iconSize + $btnHeight + 23)
+$activityLabel.ForeColor = [Drawing.Color]::FromArgb(255, 148, 163, 184)
+$activityLabel.Font = New-Object Drawing.Font 'Segoe UI', 8
+$activityLabel.Text = '작업 상태 확인 중...'
+$form.Controls.Add($activityLabel)
 
 $contextMenu = New-Object Windows.Forms.ContextMenuStrip
 $reset1Item = $contextMenu.Items.Add('Reset Codex 1')
 $reset2Item = $contextMenu.Items.Add('Reset Codex 2')
 $reset3Item = $contextMenu.Items.Add('Reset Codex 3')
+$reset4Item = $contextMenu.Items.Add('Reset Codex 4')
 [void]$contextMenu.Items.Add('-')
 $openItem = $contextMenu.Items.Add('Open dashboard')
 $exitItem = $contextMenu.Items.Add('Exit')
@@ -421,6 +509,7 @@ $exitItem = $contextMenu.Items.Add('Exit')
 $reset1Item.add_Click({ Start-Process -FilePath "$baseUrl/#reset=codex-1" })
 $reset2Item.add_Click({ Start-Process -FilePath "$baseUrl/#reset=codex-2" })
 $reset3Item.add_Click({ Start-Process -FilePath "$baseUrl/#reset=codex-3" })
+$reset4Item.add_Click({ Start-Process -FilePath "$baseUrl/#reset=codex-4" })
 $openItem.add_Click({ Start-Process -FilePath $DashboardUrl })
 $exitItem.add_Click({ [Windows.Forms.Application]::ExitThread() })
 $form.ContextMenuStrip = $contextMenu
@@ -459,7 +548,16 @@ $form.add_MouseMove($dragMouseMove)
 $form.add_MouseUp($dragMouseUp)
 
 $script:pictureBoxes = @()
-for ($i = 0; $i -lt 3; $i++) {
+$script:resetButtons = @()
+$script:activityPending = $false
+$script:activityRunning = $false
+$script:activityFrame = 0
+$script:resetStatusPending = $false
+$script:resetStatusTask = $null
+$script:resetStatusClient = $null
+$script:activityTask = $null
+$script:activityClient = $null
+for ($i = 0; $i -lt $AccountCount; $i++) {
     $number = $i + 1
     $pictureBox = New-Object Windows.Forms.PictureBox
     $pictureBox.Size = New-Object Drawing.Size $iconSize, $iconSize
@@ -471,10 +569,17 @@ for ($i = 0; $i -lt 3; $i++) {
     $pictureBox.add_MouseMove($dragMouseMove)
     $pictureBox.add_MouseUp($dragMouseUp)
     $form.Controls.Add($pictureBox)
-    $script:pictureBoxes += [pscustomobject]@{ Number = $number; PictureBox = $pictureBox }
+    $reserveLabel = New-Object Windows.Forms.Label
+    $reserveLabel.Text = 'Reserve ?'
+    $reserveLabel.ForeColor = [Drawing.Color]::LightSteelBlue
+    $reserveLabel.Font = New-Object Drawing.Font 'Segoe UI', 7
+    $reserveLabel.Size = New-Object Drawing.Size $iconSize, 18
+    $reserveLabel.Location = New-Object Drawing.Point ($padding + $i * ($iconSize + $gap)), ($padding + $iconSize + $btnHeight + 2)
+    $form.Controls.Add($reserveLabel)
+    $script:pictureBoxes += [pscustomobject]@{ Number = $number; PictureBox = $pictureBox; ReserveLabel = $reserveLabel }
 
     $resetBtn = New-Object Windows.Forms.Button
-    $resetBtn.Text = '리셋'
+    $resetBtn.Text = '리셋 ?'
     $resetBtn.Size = New-Object Drawing.Size $iconSize, $btnHeight
     $resetBtn.Location = New-Object Drawing.Point ($padding + $i * ($iconSize + $gap)), ($padding + $iconSize + 2)
     $resetBtn.FlatStyle = [Windows.Forms.FlatStyle]::Flat
@@ -488,10 +593,83 @@ for ($i = 0; $i -lt 3; $i++) {
     $resetBtn.Tag = "$baseUrl/#reset=codex-$number"
     $resetBtn.add_Click({ param($sender, $e) Start-Process -FilePath $sender.Tag })
     $form.Controls.Add($resetBtn)
+    $script:resetButtons += [pscustomobject]@{ Number = $number; Button = $resetBtn }
+}
+
+function Update-ResetCountsAsync {
+    if ($script:resetStatusPending) { return }
+    $script:resetStatusPending = $true
+    $client = New-Object System.Net.Http.HttpClient
+    $client.Timeout = [TimeSpan]::FromSeconds(2)
+    $script:resetStatusClient = $client
+    $script:resetStatusTask = $client.GetStringAsync("$baseUrl/api/reset/status")
+}
+
+function Complete-ResetCountsAsync {
+    if (-not $script:resetStatusPending -or $null -eq $script:resetStatusTask) { return }
+    if (-not $script:resetStatusTask.IsCompleted) { return }
+    foreach ($entry in $script:resetButtons) {
+        $entry.Button.Text = '리셋 ?'
+        $entry.Button.Enabled = $true
+        $toolTip.SetToolTip($entry.Button, '리셋권 확인 불가')
+    }
+    try {
+        if ($script:resetStatusTask.Status -eq [Threading.Tasks.TaskStatus]::RanToCompletion) {
+            $json = $script:resetStatusTask.Result | ConvertFrom-Json
+            $byId = @{}
+            foreach ($item in @($json.accounts)) { if ($item.accountId) { $byId[[string]$item.accountId] = $item } }
+            foreach ($entry in $script:resetButtons) {
+                $item = $byId["codex-$($entry.Number)"]
+                $display = Get-ResetDisplay $item
+                $entry.Button.Text = $display.Text
+                $entry.Button.Enabled = $display.Enabled
+                $toolTip.SetToolTip($entry.Button, $display.Hint)
+            }
+        }
+    } catch { }
+    $script:resetStatusClient.Dispose(); $script:resetStatusClient = $null
+    $script:resetStatusTask = $null; $script:resetStatusPending = $false
+}
+
+function Update-ActivityAsync {
+    if ($script:activityPending) { return }
+    $script:activityPending = $true
+    $client = New-Object System.Net.Http.HttpClient
+    $client.Timeout = [TimeSpan]::FromSeconds(2)
+    $script:activityClient = $client
+    $script:activityTask = $client.GetStringAsync("$baseUrl/api/activity")
+}
+
+function Complete-ActivityAsync {
+    if (-not $script:activityPending -or $null -eq $script:activityTask -or -not $script:activityTask.IsCompleted) { return }
+    $toolTip.SetToolTip($activityLabel, '')
+    try {
+        if ($script:activityTask.Status -eq [Threading.Tasks.TaskStatus]::RanToCompletion) {
+            $json = $script:activityTask.Result | ConvertFrom-Json
+            $state = [string]$json.state
+            $script:activityRunning = $false
+            if ($state -eq 'running' -or $state -eq 'idle') {
+                $entries = @($json.active) + @($json.recent)
+                $entries = @($entries | Where-Object { $null -ne $_ })
+                if ($entries.Count -gt 0) {
+                    $script:activityCaption = Format-ActivityLine $entries[0] -Brief
+                    $activityLabel.Text = $script:activityCaption
+                    $script:activityRunning = $state -eq 'running'
+                    $history = ($entries | ForEach-Object { Format-ActivityLine $_ }) -join "`n"
+                    $toolTip.SetToolTip($activityLabel, $history)
+                } else { $activityLabel.Text = 'Activity 대기 중' }
+            } else { $activityLabel.Text = 'Activity 확인 불가' }
+        } else {
+        $script:activityRunning = $false
+        $activityLabel.Text = '작업 상태 확인 불가'
+        }
+    } catch { $script:activityRunning = $false; $activityLabel.Text = '작업 상태 확인 불가' }
+    $script:activityClient.Dispose(); $script:activityClient = $null
+    $script:activityTask = $null; $script:activityPending = $false
 }
 
 function Update-WidgetIcons {
-    $status = Get-Status
+    param($status)
     $accounts = @(ConvertTo-WidgetAccounts $status)
     foreach ($entry in $script:pictureBoxes) {
         $account = $accounts[$entry.Number - 1]
@@ -500,23 +678,58 @@ function Update-WidgetIcons {
         $entry.PictureBox.Image = $bitmap
         if ($null -ne $oldImage) { $oldImage.Dispose() }
         $toolTip.SetToolTip($entry.PictureBox, (Format-Tooltip $account))
+        $entry.ReserveLabel.Text = Format-Reserve $account.Reserve -Brief
+        $toolTip.SetToolTip($entry.ReserveLabel, (Format-Reserve $account.Reserve))
     }
 }
 
-Update-WidgetIcons
+$script:statusTask = $null
+$script:statusClient = $null
+function Update-StatusAsync {
+    if ($null -ne $script:statusTask) { return }
+    Assert-LocalUrl -Value $StatusUrl -RequiredPath '/api/status'
+    $script:statusClient = New-Object System.Net.Http.HttpClient
+    $script:statusClient.Timeout = [TimeSpan]::FromSeconds(5)
+    $script:statusTask = $script:statusClient.GetStringAsync($StatusUrl)
+}
+function Complete-StatusAsync {
+    if ($null -eq $script:statusTask -or -not $script:statusTask.IsCompleted) { return }
+    $status = $null
+    try { if ($script:statusTask.Status -eq [Threading.Tasks.TaskStatus]::RanToCompletion) { $status = $script:statusTask.Result | ConvertFrom-Json } } catch { }
+    $script:statusClient.Dispose(); $script:statusClient = $null; $script:statusTask = $null
+    Update-WidgetIcons $status
+}
+Update-WidgetIcons $null
+Update-StatusAsync
+Update-ResetCountsAsync
+Update-ActivityAsync
 $timer = New-Object Windows.Forms.Timer
 $timer.Interval = $RefreshSeconds * 1000
-$timer.add_Tick({ Update-WidgetIcons })
+$timer.add_Tick({ Complete-ResetCountsAsync; Complete-ActivityAsync; Complete-StatusAsync; Update-StatusAsync; Update-ResetCountsAsync; Update-ActivityAsync })
 $timer.Start()
+$animationTimer = New-Object Windows.Forms.Timer
+$animationTimer.Interval = 150
+$animationTimer.add_Tick({
+    Complete-ResetCountsAsync; Complete-ActivityAsync; Complete-StatusAsync
+    if ($script:activityRunning) {
+        $frames = @('◐','◓','◑','◒')
+        $script:activityFrame = ($script:activityFrame + 1) % $frames.Count
+        $activityLabel.Text = "$($frames[$script:activityFrame]) $script:activityCaption"
+    }
+})
+$animationTimer.Start()
 
 try {
     [Windows.Forms.Application]::Run($form)
 } finally {
     $timer.Stop()
     $timer.Dispose()
+    $animationTimer.Stop()
+    $animationTimer.Dispose()
     foreach ($entry in $script:pictureBoxes) {
         if ($null -ne $entry.PictureBox.Image) { $entry.PictureBox.Image.Dispose() }
     }
+    foreach ($client in @($script:statusClient, $script:resetStatusClient, $script:activityClient)) { if ($null -ne $client) { $client.Dispose() } }
     $form.Dispose()
     $mutex.ReleaseMutex()
     $mutex.Dispose()

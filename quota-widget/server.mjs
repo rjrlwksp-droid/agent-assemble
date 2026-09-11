@@ -3,6 +3,7 @@ import { readFileSync, existsSync } from 'node:fs';
 import { join, dirname, extname, resolve, relative, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createResetHandlers } from './reset-credits.mjs';
+import { createActivityReader, unknownActivity } from './activity.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -95,6 +96,7 @@ export function normalizeAccountName(name) {
   if (lower === 'codex-1' || lower === 'codex 1') return 'Codex 1';
   if (lower === 'codex-2' || lower === 'codex 2') return 'Codex 2';
   if (lower === 'codex-3' || lower === 'codex 3') return 'Codex 3';
+  if (lower === 'codex-4' || lower === 'codex 4') return 'Codex 4';
   return trimmed;
 }
 
@@ -246,6 +248,7 @@ export function normalizeStatus(payload) {
 
     return {
       name,
+      accountId: typeof acc.name === 'string' ? acc.name : null,
       status,
       enabled,
       priority,
@@ -265,6 +268,40 @@ export function normalizeStatus(payload) {
     switchThreshold,
     accounts
   });
+}
+
+// The quota endpoint uses percentages (1 means 1%), never legacy fractions.
+export function mergeQuotaStatus(status, data, now = Date.now()) {
+  const percent = value => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 100 ? value : null;
+  const pool = raw => {
+    const checkedAt = normalizeResetTimestamp(raw?.checkedAt ?? data?.checkedAt);
+    const fresh = checkedAt && now - Date.parse(checkedAt) <= 300000 && Date.parse(checkedAt) <= now + 60000 && !raw?.error;
+    const window = value => {
+      if (!value || !Number.isInteger(value.windowDurationMins) || value.windowDurationMins <= 0) return null;
+      const resetsAt = normalizeResetTimestamp(value.resetsAt);
+      const used = percent(value.usedPercent);
+      const remaining = percent(value.remainingPercent) ?? (used === null ? null : 100 - used);
+      const valid = fresh && resetsAt !== null && Date.parse(resetsAt) > now;
+      return { windowDurationMins: value.windowDurationMins, remainingPercent: valid ? remaining : null,
+        usedPercent: valid && remaining !== null ? 100 - remaining : null, resetsAt };
+    };
+    return { primary: window(raw?.primary), secondary: window(raw?.secondary), checkedAt,
+      source: typeof raw?.source === 'string' ? raw.source : null, error: fresh ? null : '사용량 확인 불가' };
+  };
+  const rawAccounts = Array.isArray(data?.accounts) ? data.accounts : [];
+  return { ...status, accounts: status.accounts.map(account => {
+    const exactName = account.accountId;
+    const matches = rawAccounts.filter(raw => raw?.name === exactName);
+    const raw = matches.length === 1 && status.accounts.filter(a => a.accountId === exactName).length === 1 ? matches[0] : null;
+    const pools = { ordinary: pool(raw?.ordinary), reserve: pool(raw?.reserve) };
+    const windows = [pools.ordinary.primary, pools.ordinary.secondary];
+    const find = mins => windows.find(w => w?.windowDurationMins === mins);
+    const five = find(300), week = find(10080);
+    const quota = { unified5h: five?.remainingPercent ?? null, unified7d: week?.remainingPercent ?? null,
+      unified5hReset: five?.resetsAt ?? null, unified7dReset: week?.resetsAt ?? null };
+    const quotaAvailable = windows.some(w => w?.remainingPercent != null);
+    return { ...account, quota, pools, quotaAvailable, error: quotaAvailable ? null : '사용량 확인 불가' };
+  }) };
 }
 
 /**
@@ -452,7 +489,8 @@ export function startServer({
   host = '127.0.0.1',
   port = 3470,
   upstream = DEFAULT_UPSTREAM,
-  resetHandlers = createResetHandlers()
+  resetHandlers = null,
+  activityReader = null
 } = {}) {
   const boundHost = host || '127.0.0.1';
   if (boundHost !== '127.0.0.1') {
@@ -460,6 +498,20 @@ export function startServer({
   }
 
   const targetUpstream = validateUpstreamUrl(upstream || DEFAULT_UPSTREAM);
+  resetHandlers ??= createResetHandlers({ upstream: targetUpstream });
+  activityReader ??= createActivityReader({ upstream: targetUpstream });
+
+  const quotaUrl = new URL('/teamcodex/quota/status', targetUpstream).href;
+  let quotaCache = null, quotaFetchedAt = 0, quotaPending = null;
+  function readQuota() {
+    if (quotaFetchedAt && Date.now() - quotaFetchedAt < 10000) return Promise.resolve(quotaCache);
+    if (!quotaPending) quotaPending = fetchUpstreamStatus(quotaUrl, 2000).then(result => {
+      quotaCache = result.ok ? result.data : null;
+      quotaFetchedAt = Date.now();
+      return quotaCache;
+    }).finally(() => { quotaPending = null; });
+    return quotaPending;
+  }
 
   async function handleRequest(req, res) {
     let reqUrl;
@@ -473,6 +525,13 @@ export function startServer({
     const pathname = reqUrl.pathname;
     const address = server.address();
     const actualPort = typeof address === 'object' && address ? address.port : port;
+
+    if (pathname === '/api/reset/status') {
+      if (req.method !== 'GET') { res.writeHead(405, { ...COMMON_HEADERS, 'Content-Type': 'application/json; charset=utf-8' }); res.end(JSON.stringify({ ok: false, error: 'Method Not Allowed' })); return; }
+      if (!isTrustedResetRequest(req, boundHost, actualPort)) { res.writeHead(403, { ...COMMON_HEADERS, 'Content-Type': 'application/json; charset=utf-8' }); res.end(JSON.stringify({ ok: false, error: 'Forbidden' })); return; }
+      const result = await resetHandlers.status();
+      res.writeHead(200, { ...COMMON_HEADERS, 'Content-Type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(result)); return;
+    }
 
     if (pathname === '/api/reset/prepare' || pathname === '/api/reset/consume') {
       if (req.method !== 'POST') {
@@ -564,7 +623,7 @@ export function startServer({
     }
 
     if (pathname === '/api/status') {
-      const upstreamRes = await fetchUpstreamStatus(targetUpstream, 3000);
+      const [upstreamRes, quotaData] = await Promise.all([fetchUpstreamStatus(targetUpstream, 3000), readQuota()]);
       let payload;
       if (!upstreamRes.ok) {
         payload = createStatusPayload({
@@ -576,10 +635,23 @@ export function startServer({
           accounts: []
         });
       } else {
-        payload = normalizeStatus(upstreamRes.data);
+        payload = mergeQuotaStatus(normalizeStatus(upstreamRes.data), quotaData);
       }
       res.writeHead(200, { ...COMMON_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify(payload));
+      return;
+    }
+
+    if (pathname === '/api/activity') {
+      if (req.method !== 'GET') {
+        res.writeHead(405, { ...COMMON_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ state: 'unknown', tasks: [], checkedAt: new Date().toISOString() }));
+        return;
+      }
+      res.writeHead(200, { ...COMMON_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+      let activity;
+      try { activity = await activityReader(); } catch { activity = unknownActivity(); }
+      res.end(JSON.stringify(activity));
       return;
     }
 
