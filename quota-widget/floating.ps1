@@ -469,7 +469,7 @@ $formHeight = $padding * 2 + $iconSize + $btnHeight + 42
 
 $form = New-Object Windows.Forms.Form
 $form.FormBorderStyle = [Windows.Forms.FormBorderStyle]::None
-$form.ShowInTaskbar = $false
+$form.ShowInTaskbar = $true
 $form.TopMost = $true
 $form.StartPosition = [Windows.Forms.FormStartPosition]::Manual
 $form.Size = New-Object Drawing.Size $formWidth, $formHeight
