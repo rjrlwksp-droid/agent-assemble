@@ -2,7 +2,7 @@
 // grader/aa-audit.mjs — Automated adversarial audit via LOCAL codex (read-only).
 //
 // Purpose: replace the manual copy-paste audit relay. This submits the full
-// rounds-1..6 context + the current AA Governor v1 P0 target to the local codex
+// optional audit history + the current standalone AA target to the local codex
 // CLI, runs it READ-ONLY inside the live AA repo (so it audits actual source, not
 // claims), captures the adversarial verdict, and saves it to docs/audits/.
 //
@@ -10,14 +10,14 @@
 // Read-only sandbox — codex cannot mutate the repo.
 //
 // Usage:
-//   node grader/aa-audit.mjs [--report <file>] [--out <file>] [--model <m>] [--effort <e>]
+//   node grader/aa-audit.mjs [--context <file>] [--report <file>] [--out <file>] [--model <m>] [--effort <e>]
 //   node grader/aa-audit.mjs --dry-run      # assemble + resolve codex, DO NOT dispatch
 //   AA_AUDIT_MODEL=gpt-5.6-terra AA_AUDIT_EFFORT=high node grader/aa-audit.mjs
 //
 // Exit: 0 if codex produced a report (or --dry-run succeeded); non-zero on failure.
 
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
-import { join, dirname, resolve } from 'node:path';
+import { join, dirname, resolve, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 
@@ -35,10 +35,11 @@ function arg(name, def) {
 }
 
 // ─── Context sources (default paths; overridable) ────────────────────────────
-const ROUNDS_SUMMARY = arg('rounds', process.env.AA_AUDIT_ROUNDS ||
-  'C:/Users/허동호/Documents/카카오톡 받은 파일/AA_HARNESS_ROUNDS_1_TO_6_FULL_SUMMARY.md');
-const PASEO_DOC = arg('paseo', process.env.AA_AUDIT_PASEO ||
-  'C:/Users/허동호/Documents/Codex/2026-08-24/1/PASEO_AA_ORACLE_ARCHITECTURE_AND_CLAUDE_HANDOFF.md');
+const ROUNDS_SUMMARY = arg('rounds', process.env.AA_AUDIT_ROUNDS || '');
+// --paseo/AA_AUDIT_PASEO remain explicit compatibility aliases; neither has a default.
+const LEGACY_CONTEXT = arg('paseo', process.env.AA_AUDIT_PASEO || '');
+const AUDIT_CONTEXT = arg('context', process.env.AA_AUDIT_CONTEXT || LEGACY_CONTEXT ||
+  join(REPO, 'docs', 'standalone-aa.md'));
 const REPORT = arg('report', ''); // optional: PM's own status/claim report to be attacked
 
 function readOr(path, label) {
@@ -57,8 +58,8 @@ const COMMIT_COUNT = gitLine(['rev-list', '--count', 'HEAD']);
 const STATUS = gitLine(['status', '--short']) || '(clean)';
 const RECENT = gitLine(['log', '--oneline', '-8']);
 
-const roundsCtx = readOr(ROUNDS_SUMMARY, 'rounds 1-6 summary');
-const paseoCtx = readOr(PASEO_DOC, 'PASEO Governor v1 target');
+const roundsCtx = ROUNDS_SUMMARY ? readOr(ROUNDS_SUMMARY, 'optional audit history') : '(no optional audit history provided)';
+const auditCtx = readOr(AUDIT_CONTEXT, 'standalone AA audit context');
 const reportCtx = REPORT ? readOr(REPORT, 'PM report') : '(no separate PM report; audit the live source directly)';
 
 // ─── Adversarial auditor prompt ──────────────────────────────────────────────
@@ -74,28 +75,27 @@ git status:    ${STATUS.replace(/\n/g, '\n               ')}
 recent log:
 ${RECENT}
 
-=== CONTEXT: Rounds 1-6 audit history (do NOT re-litigate items already CLOSED here;
-    focus your effort on what is still open and on NEW defects) ===
+=== OPTIONAL PRIOR AUDIT HISTORY (verify it; do not take it on faith) ===
 ${roundsCtx}
 
-=== TARGET: AA Governor v1 — the ONLY scope that matters now ===
-The design/handoff below (§10.4 lists 7 directly-reproduced defects A-G; §11 lists the
-P0 close-out list). Audit the CURRENT code against these. For anything the design claims
-was reproduced, re-reproduce it yourself against the real source.
-${paseoCtx}
+=== TARGET: STANDALONE AA ===
+Audit the CURRENT code against every boundary, dependency, and acceptance statement in
+this caller-selected context. The repository source remains authoritative.
+${auditCtx}
 
 === PM's own report (attack it; the PM over-claims) ===
 ${reportCtx}
 
 === YOUR TASK ===
-Go through the source. For EACH of §10.4 defects A-G, and EACH §11 P0 item (P0-1..P0-10):
-  1. Name the exact file(s) and function(s) that would implement it.
-  2. Read them. State a verdict: CLOSED | PARTIAL | OPEN.
-     - CLOSED requires you to cite file:line proving the fix AND a concrete passing check.
+Go through the source. For EACH concrete requirement or claim in the target context:
+  1. Name the exact file(s) and function(s) that implement it.
+  2. Read them. State a verdict: VERIFIED | PARTIAL | OPEN.
+     - VERIFIED requires you to cite file:line proving the behavior AND a concrete passing check.
      - OPEN/PARTIAL requires a concrete reproduction: exact input -> actual wrong output,
        or the exact missing code path. No hand-waving.
   3. If OPEN/PARTIAL, give the smallest concrete change that would close it.
-Then hunt for NEW defects the design did not list (severity, file:line, reproduction).
+Then inspect the tested runtime/audit path for mandatory external orchestrator documents,
+imports, or executables, and hunt for new defects (severity, file:line, reproduction).
 
 Rules:
 - Cite file:line for every factual claim. A claim without a citation is discarded.
@@ -104,16 +104,23 @@ Rules:
 - Do not reward intent or documentation. Only code behavior counts.
 
 === OUTPUT (markdown) ===
-# AA Governor v1 — Independent Audit
-## Per-defect (A-G)
-## Per-P0 (P0-1..P0-10)
+# Standalone AA — Independent Audit
+## Target requirements
+## Runtime dependency audit
 ## New defects
 ## Scorecard
 - table: item | verdict | evidence (file:line) | fix
 ## OVERALL
-- "P0 OPEN: <n>, PARTIAL: <n>, CLOSED: <n>"
-- "VERDICT: ACCEPT" only if every P0 is CLOSED; otherwise "VERDICT: REJECT"
+- "OPEN: <n>, PARTIAL: <n>, VERIFIED: <n>"
+- "VERDICT: ACCEPT" only if every target requirement is VERIFIED; otherwise "VERDICT: REJECT"
 - one-paragraph rationale.`;
+
+const contextDisplay = AUDIT_CONTEXT.startsWith(REPO) ? relative(REPO, AUDIT_CONTEXT) : AUDIT_CONTEXT;
+if (DRY) {
+  log(`DRY-RUN ok: HEAD=${HEAD.slice(0, 7)} count=${COMMIT_COUNT} status="${STATUS}" context=${contextDisplay} — codex NOT dispatched`);
+  process.stdout.write(`DRY_OK::context=${contextDisplay} prompt=${prompt.length}B\n`);
+  process.exit(0);
+}
 
 // ─── Resolve local codex ─────────────────────────────────────────────────────
 const codexDir = resolveCodexDir();
@@ -136,14 +143,8 @@ args.push('-');
 
 const env = { ...process.env, PATH: [codexDir, process.env.PATH || ''].filter(Boolean).join(process.platform === 'win32' ? ';' : ':') };
 
-log(`context: rounds=${roundsCtx.length}B paseo=${paseoCtx.length}B report=${reportCtx.length}B prompt=${prompt.length}B`);
+log(`context: rounds=${roundsCtx.length}B target=${auditCtx.length}B report=${reportCtx.length}B prompt=${prompt.length}B`);
 log(`codex: ${invocation.bin} ${[...invocation.prefix, ...args].join(' ')}`);
-
-if (DRY) {
-  log(`DRY-RUN ok: HEAD=${HEAD.slice(0, 7)} count=${COMMIT_COUNT} status="${STATUS}" — codex NOT dispatched`);
-  process.stdout.write(`DRY_OK::prompt=${prompt.length}B model=${model} effort=${effort}\n`);
-  process.exit(0);
-}
 
 log(`dispatching audit -> codex exec -C ${REPO} -s read-only -m ${model} (effort ${effort})`);
 

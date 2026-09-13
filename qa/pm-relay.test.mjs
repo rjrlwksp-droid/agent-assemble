@@ -211,15 +211,24 @@ test('default provider reaches status adapter without opt-in configuration', asy
   let f;
   try {
     globalThis.fetch = async (url) => {
-      assert.equal(url, 'http://127.0.0.1:3457/teamclaude/status');
       observations++;
-      return new Response(JSON.stringify({ accounts: [{ name: 'codex-1', status: 'active', quota: { unified5h: 0.2, unified7d: 0.3 } }] }));
+      if (url === 'http://127.0.0.1:3457/teamcodex/status') {
+        return new Response(JSON.stringify({ accounts: [{ name: 'codex-1', enabled: true, status: 'active' }] }));
+      }
+      assert.equal(url, 'http://127.0.0.1:3457/teamcodex/quota/status');
+      const checkedAt = Date.now();
+      const resetsAt = checkedAt + 3_600_000;
+      return new Response(JSON.stringify({ checkedAt, accounts: [{ name: 'codex-1', ordinary: {
+        primary: { windowDurationMins: 300, remainingPercent: 80, usedPercent: 20, checkedAt, resetsAt },
+        secondary: { windowDurationMins: 10080, remainingPercent: 70, usedPercent: 30, checkedAt, resetsAt },
+        checkedAt, error: null,
+      } }] }));
     };
     f = await fixture(() => ok(), { operating_model: true, quotaProvider: undefined });
   } finally { globalThis.fetch = original; }
   try {
     const response = await f.post(); assert.equal(response.status, 200); await response.text();
-    assert.equal(observations, 1);
+    assert.equal(observations, 2);
     assert.equal(resolveSession(f.root, 'conversation').telemetry_status.source, 'provider');
     assert.deepEqual(f.leases.snapshot(), {});
   } finally { await f.close(); }
