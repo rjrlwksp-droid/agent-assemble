@@ -12,7 +12,10 @@ import {
 } from 'node:fs';
 import { delimiter, dirname, join } from 'node:path';
 import { tmpdir, homedir } from 'node:os';
+import { fileURLToPath } from 'node:url';
+import { readFileSync } from 'node:fs';
 import { capEffort } from './effort-policy.mjs';
+import { resolveModels } from '../bridge/tools/resolve-models.mjs';
 
 const HOME = process.env.USERPROFILE || process.env.HOME || homedir();
 const AGY_BIN_DIR = process.env.AA_AGY_DIR
@@ -24,6 +27,8 @@ export const AGY_BIN = process.env.AA_AGY_BIN
 const rawPrintTimeout = process.env.AA_AGY_PRINT_TIMEOUT;
 export const AGY_PRINT_TIMEOUT = (!rawPrintTimeout || rawPrintTimeout === '0' || rawPrintTimeout === '0s') ? '24h' : rawPrintTimeout;
 export const AGY_IDLE_MS = Number(process.env.AA_AGY_IDLE_MS ?? 0);
+const ALIAS_TTL_MS = 5 * 60 * 1000;
+const ROUTING_PATH = join(dirname(fileURLToPath(import.meta.url)), '..', 'bridge', 'routing.json');
 
 // ─── regexes (shared with aa-mcp.mjs via export) ────────────────────────────
 export const QUOTA_RE = /rate.?limit|usage limit reached|insufficient_quota|quota (?:depleted|exhausted|exceeded|reached)|credits? (?:depleted|exhausted|exceeded)|you'?ve hit your (?:usage|rate) limit|402|requires_payment_method/i;
@@ -339,6 +344,47 @@ export function supportsAgyEffort(cliModel) {
   return true;
 }
 
+export function isModelAlias(cliModel) {
+  return typeof cliModel === 'string' && cliModel.trim().startsWith('@');
+}
+
+function loadRoutingAliases() {
+  try { return JSON.parse(readFileSync(ROUTING_PATH, 'utf8')).aliases || {}; } catch { return {}; }
+}
+
+export async function resolveAgyModel(cliModel, options = {}) {
+  if (!isModelAlias(cliModel)) {
+    return { requested: cliModel, resolved: cliModel, source: 'literal', stale: false, observed_at: null };
+  }
+  const aliases = options.aliases || loadRoutingAliases();
+  const spec = aliases[cliModel];
+  if (!spec || typeof spec !== 'object') {
+    throw new Error(`Unknown model alias '${cliModel}' — not in bridge/routing.json aliases`);
+  }
+  const result = await resolveModels(
+    { aliases: { [cliModel]: spec } },
+    {
+      agyBin: options.agyBin || AGY_BIN,
+      cachePath: options.cachePath,
+      ttlMs: options.ttlMs ?? ALIAS_TTL_MS,
+      timeoutMs: options.timeoutMs,
+      refresh: options.refresh,
+      models: options.models,
+      allowStaleCache: false,
+      strictCatalog: true,
+    }
+  );
+  if (!result.resolved || result.unresolved.includes(cliModel) || !result.resolved[cliModel]) {
+    throw new Error(`Failed to resolve model alias '${cliModel}': ${result.reason || 'no unambiguous match (empty/ambiguous/offline-stale)'}`);
+  }
+  return {
+    requested: cliModel,
+    resolved: result.resolved[cliModel],
+    source: result.source,
+    stale: result.stale,
+    observed_at: result.fetched_at,
+  };
+}
 export function buildAgyArgv(tier, prompt, worktree) {
   const normEffort = normalizeAgyEffort(tier.effort);
   if (normEffort === undefined) {
@@ -390,6 +436,23 @@ export async function dispatchAgy(tier, task, cwd, sessionId, computeDiff, optio
     }
   }
 
+  let modelResolution = { requested: tier.cliModel, resolved: tier.cliModel, source: 'literal', stale: false, observed_at: null };
+  if (isModelAlias(tier.cliModel)) {
+    try {
+      modelResolution = await resolveAgyModel(tier.cliModel, { agyBin: AGY_BIN });
+    } catch (err) {
+      return {
+        result: { code: -1, stdout: '', stderr: err.message, timedOut: false, idleTimedOut: false, ms: 0 },
+        worktree: null,
+        branch: null,
+        verdict: { verdict: 'FAILED', reason: `model alias resolution failed: ${err.message}`, reset_hint: null },
+        diffInfo: { diff: '', files: [] },
+        rawTail: err.message,
+        model_resolution: { requested: tier.cliModel, resolved: null, source: null, stale: null, observed_at: null, error: err.message },
+      };
+    }
+  }
+  const resolvedTier = modelResolution.source === 'literal' ? tier : { ...tier, cliModel: modelResolution.resolved };
   const { worktree, branch } = options.inPlace
     ? { worktree: cwd, branch: null }
     : await createWorktree(cwd, sessionId, tier.id);
@@ -402,11 +465,11 @@ export async function dispatchAgy(tier, task, cwd, sessionId, computeDiff, optio
     `When finished, include RESULT_OK::${sessionId} in your final response.`,
   ].join('\n');
 
-  const args = buildAgyArgv(tier, prompt, worktree);
+  const args = buildAgyArgv(resolvedTier, prompt, worktree);
   const normEffort = normalizeAgyEffort(tier.effort);
   const effectiveEffort = args.includes('--effort') ? normEffort : null;
 
-  log(`dispatch ${tier.id} via agy --model ${tier.cliModel}${effectiveEffort ? ` --effort ${effectiveEffort}` : ''}`);
+  log(`dispatch ${tier.id} via agy --model ${resolvedTier.cliModel}${modelResolution.source !== 'literal' ? ` (alias ${tier.cliModel} -> ${modelResolution.source}${modelResolution.stale ? '/stale' : ''})` : ''}${effectiveEffort ? ` --effort ${effectiveEffort}` : ''}`);
 
   const result = await runPty(AGY_BIN, args, {
     cwd: worktree,
@@ -431,5 +494,6 @@ export async function dispatchAgy(tier, task, cwd, sessionId, computeDiff, optio
     rawTail: clean.split('\n').slice(-8).join('\n'),
     requested_effort: tier.effort ?? null,
     effective_effort: effectiveEffort,
+    model_resolution: modelResolution,
   };
 }

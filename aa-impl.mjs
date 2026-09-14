@@ -33,15 +33,12 @@ import {
   AGY_BIN,
   stripAnsi,
   runProc,
-  dispatchAgy,
 } from './adapters/agy.mjs';
 
-import { dispatchClaude } from './adapters/claude.mjs';
 import { reserveRelay, RELAY_TOOL } from './pm-relay/control.mjs';
 import { capEffort, capTier, isLunaModel } from './adapters/effort-policy.mjs';
 import { classifyRisk } from './bridge/policy/risk.mjs';
 import { readJsonFile, writeJsonFileAtomic } from './core/state-store.mjs';
-import { createAccountLeases } from './core/account-leases.mjs';
 import { createTeamcodexQuotaProvider } from './pm-relay/quota-adapter.mjs';
 import { planWorkers, contractPrompt } from './core/operating-model.mjs';
 import { DEFAULT_STATE_DIR as PM_STATE_DIR, resolveSession as resolvePmSession } from './pm-relay/state.mjs';
@@ -81,6 +78,16 @@ export async function resolveCodexDir() {
 
 async function dispatchCodex(...args) {
   const { dispatchCodex: fn } = await importAdapter('./adapters/codex.mjs');
+  return fn(...args);
+}
+
+async function dispatchAgy(...args) {
+  const { dispatchAgy: fn } = await importAdapter('./adapters/agy.mjs');
+  return fn(...args);
+}
+
+async function dispatchClaude(...args) {
+  const { dispatchClaude: fn } = await importAdapter('./adapters/claude.mjs');
   return fn(...args);
 }
 
@@ -730,6 +737,7 @@ async function dispatchChainEntry(entry, agentId, task, cwd, sessionId, timerOpt
   const tierId = `${agentId}${accountSuffix}-${vendor}-${(model || '').replace(/[^a-zA-Z0-9]/g, '_').slice(0, 20)}`;
   const destBefore = await inspectDestRepo(cwd);
   const baseCommit = continuation?.baseCommit || destBefore.head;
+  const diffFromTaskBase = worktree => computeDiff(worktree, baseCommit);
   const coderTask = composeCoderPrompt(continuation ? composeQuotaContinuationTask(task, continuation, entry) : task);
   const finalize = async dispatched => {
     const destAfter = await inspectDestRepo(cwd);
@@ -757,7 +765,7 @@ async function dispatchChainEntry(entry, agentId, task, cwd, sessionId, timerOpt
       cliModel: cliModel || model || '',
       effort: effort || null,
     };
-    return finalize(await dispatchAgy(tierObj, coderTask, cwd, sessionId, computeDiff, timerOpts));
+    return finalize(await dispatchAgy(tierObj, coderTask, cwd, sessionId, diffFromTaskBase, timerOpts));
   }
 
   if (vendor === 'codex') {
@@ -772,10 +780,7 @@ async function dispatchChainEntry(entry, agentId, task, cwd, sessionId, timerOpt
       teamcodex: CONFIG?.teamcodex || null,
     };
     const dispatchCwd = continuation?.worktree || cwd;
-    const diffFromOriginalBase = continuation
-      ? worktree => computeDiff(worktree, baseCommit)
-      : computeDiff;
-    return finalize(await dispatchCodex(tierObj, coderTask, dispatchCwd, sessionId, diffFromOriginalBase, {
+    return finalize(await dispatchCodex(tierObj, coderTask, dispatchCwd, sessionId, diffFromTaskBase, {
       ...timerOpts,
       inPlace: Boolean(continuation),
     }));
@@ -783,7 +788,7 @@ async function dispatchChainEntry(entry, agentId, task, cwd, sessionId, timerOpt
 
   if (vendor === 'claude') {
     const tierObj = { id: tierId, vendor, model: model || null, effort: effort || null };
-    return finalize(await dispatchClaude(tierObj, coderTask, cwd, sessionId, computeDiff, timerOpts));
+    return finalize(await dispatchClaude(tierObj, coderTask, cwd, sessionId, diffFromTaskBase, timerOpts));
   }
 
   return finalize({
@@ -800,6 +805,7 @@ export function shouldFailover(verdict) {
   return ['QUOTA_EXHAUSTED', 'TIMEOUT', 'DEAD', 'SILENT_BAIL', 'TRANSIENT', 'ACCOUNT_LOCKED'].includes(verdict);
 }
 
+const { createAccountLeases } = await importAdapter('./core/account-leases.mjs');
 const accountLeases = createAccountLeases();
 const liveQuotaProvider = () => createTeamcodexQuotaProvider()();
 export function tryLockAccountId(accountId, taskId) {
@@ -877,6 +883,31 @@ function publicChain(chain = []) {
   return chain.map(({ codex_home: _codexHome, ...entry }) => entry);
 }
 
+function modelResultFields(entry, out, { chain = false } = {}) {
+  const resolution = out?.model_resolution;
+  const configured = entry?.model || null;
+  if (!resolution || typeof resolution !== 'object') {
+    return chain ? { model: configured } : { model_used: configured };
+  }
+  const requested = resolution.requested ?? configured;
+  const resolved = typeof resolution.resolved === 'string' && resolution.resolved.trim() ? resolution.resolved : null;
+  return chain
+    ? { model: resolved, requested_model: requested, resolved_model: resolved, model_resolution: resolution }
+    : { model_used: resolved, requested_model: requested, resolved_model: resolved, model_resolution: resolution };
+}
+
+function isPmAgent(agent, def = CONFIG?.agents?.[agent]) {
+  return agent === 'pm' || def?.role === 'pm' || def?.role === 'orchestrator';
+}
+
+function pmRouteRequired() {
+  return {
+    status: 'PM_ROUTE_REQUIRED',
+    verdict: 'BLOCKED',
+    error: 'PM is the current desktop conversation owner and cannot be launched through AA worker dispatch.',
+  };
+}
+
 // ─── aa_hierarchy ─────────────────────────────────────────────────────────────
 function getHierarchy() {
   if (CONFIG_ERROR) return { error: CONFIG_ERROR };
@@ -890,6 +921,8 @@ function getHierarchy() {
       account_pool: def.chain?.[0]?.account_pool || null,
       role: def.role,
       review_only: def.review_only || false,
+      dispatchable: !isPmAgent(id, def),
+      route_kind: isPmAgent(id, def) ? 'desktop_pm' : 'worker',
       chain: publicChain(def.chain),
       delegates_to: def.delegates_to || [],
     });
@@ -911,6 +944,8 @@ function getAgents() {
     account_pool: def.chain?.[0]?.account_pool || null,
     role: def.role,
     review_only: def.review_only || false,
+    dispatchable: !isPmAgent(id, def),
+    route_kind: isPmAgent(id, def) ? 'desktop_pm' : 'worker',
     chain: publicChain(def.chain),
   }));
   return { agents };
@@ -1054,13 +1089,7 @@ export async function operatingPlan(args, { quotaProvider = liveQuotaProvider, r
 
 export async function delegateTask(args) {
   if (CONFIG_ERROR) return { error: CONFIG_ERROR };
-  if (args?.agent === 'pm') {
-    return {
-      status: 'PM_ROUTE_REQUIRED',
-      verdict: 'BLOCKED',
-      error: 'PM is the current desktop conversation owner; use pm-relay account routing, not aa_delegate subprocess dispatch.',
-    };
-  }
+  if (isPmAgent(args?.agent)) return pmRouteRequired();
 
   let { agent, task, cwd } = args;
   if (!agent) return { error: 'Missing required arg: agent' };
@@ -1348,7 +1377,7 @@ export async function delegateTask(args) {
       vendor: entry.vendor,
       account_id: entry.account_id || null,
       account_pool: entry.account_pool || null,
-      model: entry.model || null,
+      ...modelResultFields(entry, out, { chain: true }),
       effort: entry.effort || null,
       status,
       verdict,
@@ -1451,7 +1480,8 @@ export async function delegateTask(args) {
   const candidateCommit = out.worktree
     ? await runGit(out.worktree, ['rev-parse', 'HEAD'])
     : null;
-  const authorIdentity = reviewIdentity(entry);
+  const finalModelFields = modelResultFields(entry, out);
+  const authorIdentity = reviewIdentity({ ...entry, model: finalModelFields.model_used });
   const recover_cmd  = out.worktree
     ? `node "${join(HERE, 'bridge', 'tools', 'aa-recover.mjs')}" --worktree "${out.worktree}" --dest "${cwd}" --apply`
     : null;
@@ -1470,7 +1500,7 @@ export async function delegateTask(args) {
     vendor_used: entry.vendor,
     account_id_used: entry.account_id || null,
     account_pool: entry.account_pool || null,
-    model_used: entry.model || null,
+    ...finalModelFields,
     effort_used: entry.effort || null,
     override_applied: overrideApplied,
     effective_chain: publicChain(effectiveChain).map((e, i) => ({ tier_index: Number(args.tier ?? 0) + i, ...e })),
@@ -1516,15 +1546,14 @@ export async function delegateTask(args) {
       author_vendor: entry.vendor,
       author_backend: authorIdentity.backend,
       author_family: authorIdentity.family,
-      author_model: authorIdentity.model || entry.model || null,
+      author_model: authorIdentity.model || finalModelFields.model_used,
+      author_requested_model: finalModelFields.requested_model,
+      author_model_resolution: finalModelFields.model_resolution,
     });
   return result;
 }
 
-// aa_dispatch 는 비블로킹이라 같은 에이전트를 겹쳐 띄워도 PM 턴이 묶이지 않는다.
-// task_id 가 TASK_SEQ + pid 로 유일하므로 worktree 도 충돌하지 않는다(500회 실측).
-// 반면 aa_delegate_many 는 블로킹이라 같은 쿼터 풀을 이중 소모하며 대기하므로 중복을 계속 금지한다.
-export function validateDispatchBatch(tasks) {
+function validateBatchShape(tasks) {
   if (!Array.isArray(tasks) || tasks.length === 0) {
     throw new Error('tasks must be a non-empty array');
   }
@@ -1533,27 +1562,61 @@ export function validateDispatchBatch(tasks) {
   }
 }
 
-export function validateManyTasks(tasks) {
-  if (!Array.isArray(tasks) || tasks.length === 0) {
-    throw new Error('tasks must be a non-empty array');
-  }
-  if (tasks.length > 4) {
-    throw new Error('tasks may contain at most 4 items');
-  }
-
+function validateDistinctAgents(tasks, toolName) {
   const agents = new Set();
   for (const task of tasks) {
     const agent = task?.agent;
     if (agents.has(agent)) {
-      throw new Error(`Duplicate agent '${agent}' is not allowed in aa_delegate_many`);
+      throw new Error(`Duplicate agent '${agent}' is not allowed in ${toolName}`);
     }
     agents.add(agent);
   }
 }
 
+function validateWorkerTaskArgs(args) {
+  if (CONFIG_ERROR) throw new Error(CONFIG_ERROR);
+  if (!args || typeof args !== 'object' || Array.isArray(args)) throw new Error('Each task must be an object');
+  if (!args.agent) throw new Error('Missing required arg: agent');
+  if (!args.task) throw new Error('Missing required arg: task');
+  if (!args.cwd) throw new Error('Missing required arg: cwd');
+  const def = CONFIG.agents[args.agent];
+  if (!def) throw new Error(`Agent '${args.agent}' is not defined in config`);
+  if (isPmAgent(args.agent, def)) return pmRouteRequired();
+  const override = buildOverriddenChain(def.chain || [], {
+    tier: Number(args.tier ?? 0),
+    vendor: args.vendor || null,
+    model: args.model || null,
+    effort: args.effort || null,
+  });
+  if (override.error) throw new Error(override.error);
+  return null;
+}
+
+function preflightBatch(tasks, toolName) {
+  validateBatchShape(tasks);
+  validateDistinctAgents(tasks, toolName);
+  let routeError = null;
+  for (const task of tasks) {
+    const taskRouteError = validateWorkerTaskArgs(task);
+    if (!routeError && taskRouteError) routeError = taskRouteError;
+  }
+  return routeError;
+}
+
+export function validateDispatchBatch(tasks) {
+  const routeError = preflightBatch(tasks, 'aa_dispatch');
+  if (routeError) throw Object.assign(new Error(routeError.error), routeError);
+}
+
+export function validateManyTasks(tasks) {
+  const routeError = preflightBatch(tasks, 'aa_delegate_many');
+  if (routeError) throw Object.assign(new Error(routeError.error), routeError);
+}
+
 async function delegateManyTasks(args) {
   const tasks = args?.tasks;
-  validateManyTasks(tasks);
+  const routeError = preflightBatch(tasks, 'aa_delegate_many');
+  if (routeError) return routeError;
   const settled = await Promise.allSettled(tasks.map(task => delegateTask(task)));
   return settled.map((outcome, index) => outcome.status === 'fulfilled'
     ? { index, ok: true, result: outcome.value }
@@ -1564,22 +1627,12 @@ async function delegateManyTasks(args) {
 export { reserveRelay as reserve_delegate, reserveRelay as reserveDelegate, reserveRelay as reserve_relay } from './pm-relay/control.mjs';
 
 // ─── Non-blocking dispatch lifecycle ─────────────────────────────────────────
-function validateDispatchTaskArgs(args) {
-  if (CONFIG_ERROR) throw new Error(CONFIG_ERROR);
-  if (!args || typeof args !== 'object' || Array.isArray(args)) throw new Error('Each task must be an object');
-  if (!args.agent) throw new Error('Missing required arg: agent');
-  if (!args.task) throw new Error('Missing required arg: task');
-  if (!args.cwd) throw new Error('Missing required arg: cwd');
-  if (args.pm_session_id && args.steerable) throw new Error('Managed PM dispatch requires the isolated worker/QA path; steerable dispatch is unavailable');
-  const def = CONFIG.agents[args.agent];
-  if (!def) throw new Error(`Agent '${args.agent}' is not defined in config`);
-  const override = buildOverriddenChain(def.chain || [], {
-    tier: Number(args.tier ?? 0),
-    vendor: args.vendor || null,
-    model: args.model || null,
-    effort: args.effort || null,
-  });
-  if (override.error) throw new Error(override.error);
+function validateDispatchTaskArgs(args, steerableDefault = false) {
+  const routeError = validateWorkerTaskArgs(args);
+  if (routeError) throw Object.assign(new Error(routeError.error), routeError);
+  if (args.pm_session_id && Boolean(args.steerable ?? steerableDefault)) {
+    throw new Error('Managed PM dispatch requires the isolated worker/QA path; steerable dispatch is unavailable');
+  }
 }
 
 export function isProcessAlive(pid) {
@@ -1838,17 +1891,19 @@ async function listThreadsTask() {
 async function dispatchTasks(args) {
   const many = Array.isArray(args) ? args : args?.tasks;
   const tasks = Array.isArray(many) ? many : [args];
-  if (Array.isArray(many)) validateDispatchBatch(tasks);
-  for (const task of tasks) validateDispatchTaskArgs(task);
+  if (Array.isArray(many)) {
+    const routeError = preflightBatch(tasks, 'aa_dispatch');
+    if (routeError) return routeError;
+    for (const task of tasks) validateDispatchTaskArgs(task, args?.steerable);
+  } else {
+    const routeError = validateWorkerTaskArgs(args);
+    if (routeError) return routeError;
+    validateDispatchTaskArgs(args);
+  }
 
   const dispatched = [];
   for (const task of tasks) {
-    // The PM chain follows the live Codex fleet. A quota-exhausted account
-    // must not remain the apparent front door while a later account is ready.
-    // An explicit tier still wins, so reviews/continuations can pin a tier.
-    const effectiveTask = task.agent === 'pm' && task.tier === undefined
-      ? { ...task, tier: selectLivePmTier() }
-      : task;
+    const effectiveTask = task;
     const wantSteerable = Boolean(effectiveTask.steerable ?? args?.steerable);
     if (wantSteerable && effectiveTask.pm_session_id) throw new Error('Managed PM dispatch requires the isolated worker/QA path');
     const startVendor = getStartTierVendor(effectiveTask);
@@ -2898,7 +2953,8 @@ async function fastReviewTask(args, internalCtx = null) {
   } else {
     reviewVerdict = parseReviewVerdict(out.result?.stdout, executionStatus);
   }
-  const reviewerIdentity = dispatchedIdentity;
+  const reviewModelFields = modelResultFields(entry, out);
+  const reviewerIdentity = reviewIdentity({ ...entry, model: reviewModelFields.model_used });
   const diversityOk = authorIdentity ? reviewDiversityOk(authorIdentity, reviewerIdentity) : null;
   if (diversityOk === false && risk !== 'LOW' && !route.fallback_same_family) reviewVerdict = 'INDETERMINATE';
 
@@ -2926,7 +2982,7 @@ async function fastReviewTask(args, internalCtx = null) {
       tier: route.tier,
       vendor: entry.vendor,
       family: reviewerIdentity.family,
-      model: entry.model || null,
+      ...modelResultFields(entry, out, { chain: true }),
       execution_status: executionStatus,
       review_verdict: reviewVerdict,
       exit_reason: safeExitReason,
@@ -2978,7 +3034,10 @@ async function fastReviewTask(args, internalCtx = null) {
     reviewer_vendor: entry.vendor,
     reviewer_backend: reviewerIdentity.backend,
     reviewer_family: reviewerIdentity.family,
-    reviewer_model: entry.model || null,
+    reviewer_model: reviewModelFields.model_used,
+    requested_model: reviewModelFields.requested_model,
+    resolved_model: reviewModelFields.resolved_model,
+    model_resolution: reviewModelFields.model_resolution,
     rubric_sha256: createHash('sha256').update(String(focus || '')).digest('hex'),
     deterministic_checks_receipt_sha256: detHash,
     author_vendor: authorVendor || null,
@@ -2988,7 +3047,7 @@ async function fastReviewTask(args, internalCtx = null) {
     mode: 'fast',
     policy: { min_severity: args.min_severity || 'LOW', lenses: args.lenses || null },
     required_pass_success: (reviewVerdict === 'PASS' || reviewVerdict === 'WARNING') && executionStatus === 'OK',
-    passes: [{ role: args.phase || 'fast', agent: agentId, provider: entry.vendor, backend: reviewerIdentity.backend, family: reviewerIdentity.family, model: entry.model || null, execution_status: executionStatus, adapter: out.review_adapter || null, requested_capabilities: out.requested_capabilities || null, effective_capabilities: out.effective_capabilities || null, attempt_evidence: out.attempt_evidence || null, raw_sha256: createHash('sha256').update(rawReview).digest('hex') }],
+    passes: [{ role: args.phase || 'fast', agent: agentId, provider: entry.vendor, backend: reviewerIdentity.backend, family: reviewerIdentity.family, model: reviewModelFields.model_used, requested_model: reviewModelFields.requested_model, model_resolution: reviewModelFields.model_resolution, execution_status: executionStatus, adapter: out.review_adapter || null, requested_capabilities: out.requested_capabilities || null, effective_capabilities: out.effective_capabilities || null, attempt_evidence: out.attempt_evidence || null, raw_sha256: createHash('sha256').update(rawReview).digest('hex') }],
     raw_finding_count: parsedFindings.findings.length,
     deduped_finding_count: parsedFindings.findings.length,
     confirmed_finding_count: 0,
@@ -3032,7 +3091,7 @@ async function fastReviewTask(args, internalCtx = null) {
     review_agent: agentId,
     review_tier: route.tier,
     vendor_used: entry.vendor,
-    model_used: entry.model || null,
+    ...reviewModelFields,
     effort_used: entry.effort || route.effort || null,
     override_applied: effectiveOverrideApplied,
     review_target: target,
@@ -3270,7 +3329,7 @@ async function reviewTask(args = {}) {
 export const TOOLS = [
   {
     name: 'aa_operating_plan',
-    description: 'Validate confirmed PM requirements and plan the five registered worker candidates using fresh observed quota. Does not dispatch; missing routes/telemetry remain unavailable.',
+    description: 'Validate confirmed PM requirements and plan configured dispatchable worker candidates using fresh observed quota. Does not dispatch; missing routes/telemetry remain unavailable.',
     inputSchema: { type: 'object', properties: { pm_session_id: { type: 'string' } }, required: ['pm_session_id'] },
   },
   {
@@ -3280,7 +3339,7 @@ export const TOOLS = [
   },
   {
     name: 'aa_agents',
-    description: 'Returns flat list of defined agents with their chain and review_only flags.',
+    description: 'Returns flat list of defined agents with chain, role, review_only, dispatchable, and route_kind metadata. The desktop PM is not dispatchable as a worker.',
     inputSchema: { type: 'object', properties: {} },
   },
   {

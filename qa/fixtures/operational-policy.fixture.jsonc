@@ -69,7 +69,7 @@
       "chain": [
         {
           "vendor": "antigravity",
-          "model": "Gemini 3.6 Flash (High)",
+          "model": "@gemini-flash-latest-high",
           "effort": "medium",
           "max_effort": "medium"
         }
@@ -91,7 +91,7 @@
       "chain": [
         {
           "vendor": "antigravity",
-          "model": "Claude Sonnet 4.6 (Thinking)",
+          "model": "@claude-latest-thinking",
           "effort": "medium",
           "max_effort": "medium"
         }

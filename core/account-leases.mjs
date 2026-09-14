@@ -36,20 +36,26 @@ export function createAccountLeases(root = DEFAULT_LEASE_PATH) {
       try {
         writeFileSync(join(prepared, marker), JSON.stringify({ account, owner, pid: process.pid, locked_at: new Date().toISOString() }), { flag: 'wx', mode: 0o600 });
         for (let attempt = 0; attempt < 10; attempt++) {
-          const row = read(path);
-          if (row) {
-            if (alive(row.pid)) return row.owner === owner && row.pid === process.pid;
-            remove(path, row);
-          } else {
-            // Recover a reaper that died after unlinking its dead marker.
-            // A newly published live generation is nonempty, so cannot be removed.
-            try { rmdirSync(path); } catch (error) {
-              if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(error.code)) throw error;
+          try {
+            const row = read(path);
+            if (row) {
+              if (alive(row.pid)) return row.owner === owner && row.pid === process.pid;
+              remove(path, row);
+            } else {
+              // Recover a reaper that died after unlinking its dead marker.
+              // A newly published live generation is nonempty, so cannot be removed.
+              try { rmdirSync(path); } catch (error) {
+                if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(error.code)) throw error;
+              }
             }
-          }
-          try { renameSync(prepared, path); return true; }
-          catch (error) {
-            if (!['EEXIST', 'ENOTEMPTY', 'EPERM', 'EACCES', 'ENOENT'].includes(error.code)) throw error;
+            try { renameSync(prepared, path); return true; }
+            catch (error) {
+              if (!['EEXIST', 'ENOTEMPTY', 'EPERM', 'EACCES', 'ENOENT'].includes(error.code)) throw error;
+            }
+          } catch (error) {
+            // Windows deletion contention can deny reads/unlinks/rmdir briefly.
+            // Retry from a fresh generation; access denial never grants a lease.
+            if (!['EPERM', 'EACCES'].includes(error.code)) throw error;
           }
         }
         return false; // contention or filesystem failure never permits dispatch

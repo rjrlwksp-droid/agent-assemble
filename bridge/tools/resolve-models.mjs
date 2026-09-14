@@ -168,6 +168,58 @@ export function modelMatchesAlias(model, spec) {
   return true;
 }
 
+function strictVersion(text) {
+  const value = String(text || '');
+  const dotted = value.match(/\b\d+(?:\.\d+)+\b/);
+  if (dotted) return dotted[0].split('.').map(Number);
+  const dashed = value.match(/(?:^|-)(\d+(?:-\d+)+)(?:-|$)/);
+  if (dashed) return dashed[1].split('-').map(Number);
+  const integer = value.match(/\b\d+\b/);
+  if (integer) return [Number(integer[0])];
+  return null;
+}
+
+function fieldMatchesAlias(text, spec, keys = ['family', 'variant', 'level']) {
+  const tokens = String(text || '').toLowerCase().split(/[\s()_/,.-]+/).filter(Boolean);
+  return keys.every(key => !spec[key]
+    || tokens.includes(String(spec[key]).toLowerCase()));
+}
+
+function catalogLevelMatches(model, expectedLevel) {
+  if (!expectedLevel) return true;
+  const levelTokens = new Set(['low', 'medium', 'high', 'thinking']);
+  const explicitLevels = `${model?.slug || ''} ${model?.displayName || ''}`
+    .toLowerCase().split(/[\s()_/,.-]+/).filter(token => levelTokens.has(token));
+  const expected = String(expectedLevel).toLowerCase();
+  return explicitLevels.includes(expected) && explicitLevels.every(level => level === expected);
+}
+
+function strictCatalogMatch(model, spec) {
+  if (spec.vendor && String(spec.vendor).toLowerCase() !== 'antigravity') return false;
+  const slugVersion = strictVersion(model?.slug);
+  const displayVersion = strictVersion(model?.displayName);
+  return fieldMatchesAlias(model?.slug, spec, ['family', 'variant'])
+    && fieldMatchesAlias(model?.displayName, spec, ['family', 'variant'])
+    && catalogLevelMatches(model, spec.level)
+    && slugVersion !== null
+    && displayVersion !== null
+    && slugVersion.some(n => n > 0)
+    && displayVersion.some(n => n > 0)
+    && compareVersions(slugVersion, displayVersion) === 0;
+}
+
+// Coalesces concurrent `agy models` fetches for the same binary/timeout so a
+// fan-out of parallel alias resolutions (e.g. aa_delegate_many) issues one
+// subprocess instead of one per caller.
+const inFlightFetches = new Map();
+function fetchLiveModelsCoalesced(agyBin, timeoutMs) {
+  const key = `${agyBin}::${timeoutMs}`;
+  if (inFlightFetches.has(key)) return inFlightFetches.get(key);
+  const pending = fetchLiveModels(agyBin, timeoutMs).finally(() => { inFlightFetches.delete(key); });
+  inFlightFetches.set(key, pending);
+  return pending;
+}
+
 /**
  * Fetches live models output from `agy models`.
  */
@@ -257,6 +309,11 @@ function writeCache(cachePath, data) {
  *
  * @param {object|string} routing - routing configuration object or path
  * @param {object|Array} [optionsOrModels={}] - options object or injected models array
+ * @param {boolean} [optionsOrModels.allowStaleCache=true] - when false, a failed live fetch
+ *   does NOT fall back to a stale cache entry (any age) — it fails explicitly instead. This
+ *   keeps the default 6h bridge semantics (allowStaleCache defaults true) while letting
+ *   bounded-freshness callers (e.g. @-alias resolution before a dispatch) opt into a hard
+ *   failure rather than silently running with a stale model list.
  * @returns {Promise<{ resolved: Record<string, string>|null, stale: boolean, fetched_at: string|null, source: "live"|"cache"|"injected"|null, unresolved: string[], reason?: string }>}
  */
 export async function resolveModels(routing, optionsOrModels = {}) {
@@ -273,6 +330,7 @@ export async function resolveModels(routing, optionsOrModels = {}) {
     const ttlMs = options.ttlMs ?? DEFAULT_TTL_MS;
     const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     const refresh = Boolean(options.refresh);
+    const allowStaleCache = options.allowStaleCache !== false;
 
     let routingObj = routing;
     if (typeof routing === 'string') {
@@ -314,7 +372,7 @@ export async function resolveModels(routing, optionsOrModels = {}) {
         fetchedAt = cached.fetched_at;
       } else {
         try {
-          const stdout = await fetchLiveModels(agyBin, timeoutMs);
+          const stdout = await fetchLiveModelsCoalesced(agyBin, timeoutMs);
           const parsed = parseModels(stdout);
           if (parsed.length === 0) {
             throw new Error('agy models returned empty list');
@@ -326,7 +384,7 @@ export async function resolveModels(routing, optionsOrModels = {}) {
           writeCache(cachePath, { fetched_at: fetchedAt, models: modelsList });
         } catch (err) {
           errorReason = err.message;
-          if (cached && Array.isArray(cached.models) && cached.models.length > 0) {
+          if (allowStaleCache && cached && Array.isArray(cached.models) && cached.models.length > 0) {
             modelsList = cached.models;
             source = 'cache';
             stale = true;
@@ -338,7 +396,9 @@ export async function resolveModels(routing, optionsOrModels = {}) {
               fetched_at: null,
               source: null,
               unresolved: aliasKeys,
-              reason: `agy execution failed and no cache available: ${errorReason}`,
+              reason: allowStaleCache
+                ? `agy execution failed and no cache available: ${errorReason}`
+                : `agy execution failed and stale-cache fallback is disabled (bounded freshness): ${errorReason}`,
             };
           }
         }
@@ -355,7 +415,17 @@ export async function resolveModels(routing, optionsOrModels = {}) {
         continue;
       }
 
-      const matched = modelsList.filter(m => modelMatchesAlias(m, spec));
+      let matched;
+      if (options.strictCatalog) {
+        const related = modelsList.filter(m => fieldMatchesAlias(m?.slug, spec) || fieldMatchesAlias(m?.displayName, spec));
+        if (related.some(m => !strictCatalogMatch(m, spec))) {
+          unresolved.push(key);
+          continue;
+        }
+        matched = [...new Map(related.map(m => [`${m.slug}\0${m.displayName}`, m])).values()];
+      } else {
+        matched = modelsList.filter(m => modelMatchesAlias(m, spec));
+      }
       if (matched.length === 0) {
         unresolved.push(key);
         continue;
@@ -368,6 +438,18 @@ export async function resolveModels(routing, optionsOrModels = {}) {
       });
 
       const best = matched[0];
+      const second = matched[1];
+      if (second) {
+        const bestVersion = extractVersion(best.slug, best.displayName);
+        const secondVersion = extractVersion(second.slug, second.displayName);
+        const isDistinctEntry = best.slug !== second.slug || best.displayName !== second.displayName;
+        if (isDistinctEntry && compareVersions(bestVersion, secondVersion) === 0) {
+          // Two distinct catalog entries tie for the highest version at this
+          // family/variant/level — never guess which one the caller meant.
+          unresolved.push(key);
+          continue;
+        }
+      }
       resolved[key] = best.displayName || best.slug;
     }
 
