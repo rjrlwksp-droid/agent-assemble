@@ -7,6 +7,7 @@
 import { capTier } from './effort-policy.mjs';
 import {
   QUOTA_RE,
+  RATE_LIMITED_RE,
   DEAD_RE,
   TRANSIENT_RE,
   RESET_RE,
@@ -50,7 +51,7 @@ export function classifyClaude(res, diffInfo) {
     : lines.slice(-40).join('\n');
 
   // 4. Classify errors in bounded region only.
-  if (QUOTA_RE.test(errorRegion) || /resource_exhausted|exhausted your capacity|limit reached/i.test(errorRegion)) {
+  if (QUOTA_RE.test(errorRegion) || /resource_exhausted|exhausted your capacity|(?:usage|quota) limit reached/i.test(errorRegion)) {
     const m = errorRegion.match(RESET_RE);
     return {
       verdict: 'QUOTA_EXHAUSTED',
@@ -58,6 +59,7 @@ export function classifyClaude(res, diffInfo) {
       reset_hint: m ? m[1].trim() : null,
     };
   }
+  if (RATE_LIMITED_RE.test(errorRegion)) return { verdict: 'RATE_LIMITED', reason: 'claude rate limited (429)', reset_hint: null };
   if (DEAD_RE.test(errorRegion) || /login|sign.?in|auth|oauth|permission_denied|forbidden|\b403\b/i.test(errorRegion)) {
     return { verdict: 'DEAD', reason: 'claude auth failed or login required', reset_hint: null };
   }
@@ -120,7 +122,7 @@ export async function dispatchClaude(tier, task, cwd, sessionId, computeDiff, op
         worktree: null, branch: null,
         verdict: { verdict: 'FAILED', reason: `worktree creation failed: ${e.message}`, reset_hint: null },
         diffInfo: { diff: '', files: [] },
-        rawTail: '',
+        rawTail: '', process_started: false,
       };
     }
   }
@@ -152,7 +154,7 @@ export async function dispatchClaude(tier, task, cwd, sessionId, computeDiff, op
       worktree, branch,
       verdict: { verdict: 'DEAD', reason: 'claude CLI not found — install @anthropic-ai/claude-code and ensure claude is on PATH', reset_hint: null },
       diffInfo: { diff: '', files: [] },
-      rawTail: stripAnsi(res.stderr).split('\n').slice(-8).join('\n'),
+      rawTail: stripAnsi(res.stderr).split('\n').slice(-8).join('\n'), process_started: res.process_started === true,
     };
   }
 
@@ -171,5 +173,6 @@ export async function dispatchClaude(tier, task, cwd, sessionId, computeDiff, op
     verdict,
     diffInfo,
     rawTail: clean.split('\n').slice(-8).join('\n'),
+    process_started: res.process_started === true,
   };
 }

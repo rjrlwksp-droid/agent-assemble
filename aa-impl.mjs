@@ -58,6 +58,10 @@ const HEARTBEAT_MS = 10_000;
 const COLLECT_TIMEOUT_MAX_MS = 120_000;
 const QUOTA_COOLDOWN_DEFAULT_MS = 5 * 60_000;
 const QUOTA_COOLDOWN_MAX_MS = 7 * 24 * 60 * 60_000;
+// No TTL is specified by docs/2026-09-21-quota-continuation-diagnosis.md P0-3
+// (it only requires *a* TTL exists). Default: 6x QUOTA_COOLDOWN_DEFAULT_MS,
+// treating an auth failure as more conservative to re-probe than quota.
+const DEAD_TTL_MS = Math.max(1_000, Math.min(QUOTA_COOLDOWN_MAX_MS, Number.isFinite(Number(process.env.AA_DEAD_TTL_MS)) && Number(process.env.AA_DEAD_TTL_MS) > 0 ? Number(process.env.AA_DEAD_TTL_MS) : 30 * 60_000));
 export const AUTO_COMMIT_MAX_FILES = Number(process.env.AA_AUTOCOMMIT_MAX_FILES || 100);
 export const AUTO_COMMIT_MAX_BYTES = Number(process.env.AA_AUTOCOMMIT_MAX_BYTES || 10 * 1024 * 1024);
 
@@ -796,13 +800,13 @@ async function dispatchChainEntry(entry, agentId, task, cwd, sessionId, timerOpt
     worktree: null, branch: null,
     verdict: { verdict: 'DEAD', reason: `Unknown vendor '${vendor}'`, reset_hint: null },
     diffInfo: { diff: '', files: [] },
-    rawTail: '',
+    rawTail: '', process_started: false,
   });
 }
 
 // ─── shouldFailover ───────────────────────────────────────────────────────────
 export function shouldFailover(verdict) {
-  return ['QUOTA_EXHAUSTED', 'TIMEOUT', 'DEAD', 'SILENT_BAIL', 'TRANSIENT', 'ACCOUNT_LOCKED'].includes(verdict);
+  return ['QUOTA_EXHAUSTED', 'TIMEOUT', 'DEAD', 'SILENT_BAIL', 'TRANSIENT', 'ACCOUNT_LOCKED', 'RATE_LIMITED'].includes(verdict);
 }
 
 const { createAccountLeases } = await importAdapter('./core/account-leases.mjs');
@@ -818,10 +822,12 @@ export function accountLockSnapshot() {
   return accountLeases.snapshot();
 }
 
+function isDeadStillSkipped(s, now) { const d = Date.parse(s.dead_until || ''); const n = now instanceof Date ? now.getTime() : Date.parse(now); return Number.isFinite(d) && Number.isFinite(n) && d > n; }
 export function shouldSkipKnownState(state, now = new Date()) {
   if (typeof state === 'string') return state === 'COOLDOWN' || state === 'DEAD' || state === 'SUNSET';
   if (!state) return false;
-  if (state.state === 'DEAD' || state.state === 'SUNSET') return true;
+  if (state.state === 'SUNSET') return true;
+  if (state.state === 'DEAD') return isDeadStillSkipped(state, now);
   if (state.state !== 'COOLDOWN' || !state.cooldown_until) return false;
   const cooldownUntil = Date.parse(state.cooldown_until);
   const nowMs = now instanceof Date ? now.getTime() : Date.parse(now);
@@ -835,6 +841,7 @@ function verdictToStatus(verdict) {
   if (verdict === 'DEAD') return 'BACKEND_AUTH_FAILED';
   if (verdict === 'SUNSET') return 'SUNSET';
   if (verdict === 'ACCOUNT_LOCKED') return 'ACCOUNT_LOCKED';
+  if (verdict === 'RATE_LIMITED') return 'RATE_LIMITED';
   return 'FAILED';
 }
 
@@ -859,12 +866,12 @@ export function quotaCooldownUntil(resetHint, now = new Date()) {
   return new Date(nowMs + durationMs).toISOString();
 }
 
-function updateAgentState(agentId, entry, verdict, resetHint, state = STATE) {
+function updateAgentState(agentId, entry, verdict, resetHint, state = STATE, reason = null) {
   const key = accountStateKey(agentId, entry);
   const be = state.agents[key] || (state.agents[key] = newAvailabilityState(agentId, entry));
   be.last_verdict = verdict;
   if (verdict === 'OK') {
-    be.state = 'AVAILABLE'; be.last_ok_ts = new Date().toISOString(); be.consecutive_fails = 0; be.reset_eta = null; be.cooldown_until = null;
+    be.state = 'AVAILABLE'; be.last_ok_ts = new Date().toISOString(); be.consecutive_fails = 0; be.reset_eta = null; be.cooldown_until = null; be.dead_until = null;
   } else if (verdict === 'SUNSET') {
     be.state = 'SUNSET';
   } else if (verdict === 'QUOTA_EXHAUSTED') {
@@ -874,6 +881,7 @@ function updateAgentState(agentId, entry, verdict, resetHint, state = STATE) {
     be.state = 'AVAILABLE'; be.consecutive_fails += 1; be.reset_eta = null; be.cooldown_until = null;
   } else if (verdict === 'DEAD') {
     be.state = 'DEAD'; be.consecutive_fails += 1;
+    be.dead_until = new Date(Date.now() + DEAD_TTL_MS).toISOString(); be.last_checked_at = new Date().toISOString(); be.dead_reason = reason || null;
   } else {
     be.consecutive_fails += 1;
   }
@@ -1169,6 +1177,7 @@ export async function delegateTask(args) {
   const started = Date.now();
   const chainAttempts = [];
   let last = null;
+  let lastActualEntryOut = null;
   let continuation = null;
   let continuationUsed = false;
 
@@ -1210,21 +1219,24 @@ export async function delegateTask(args) {
       });
       last = { taskId, status, verdict, entry, out, agent };
       updateState(state => {
-        updateAgentState(agent, entry, verdict, null, state);
+        updateAgentState(agent, entry, verdict, null, state, exitReason);
       });
+      chainAttempts.at(-1).process_started = false;
       log(`chain[${globalTierIdx}] ${agent} sunset_after reached, stopping chain without fallback`);
       break;
     }
 
     const stateKey = accountStateKey(agent, entry);
     let knownState = STATE.agents?.[stateKey];
-    if (knownState?.state === 'COOLDOWN' && !shouldSkipKnownState(knownState, now)) {
+    const dvStateExpirable = s => s?.state === 'COOLDOWN' || s?.state === 'DEAD';
+    if (dvStateExpirable(knownState) && !shouldSkipKnownState(knownState, now)) {
       updateState(state => {
         const expired = state.agents?.[stateKey];
-        if (expired?.state === 'COOLDOWN' && !shouldSkipKnownState(expired, now)) {
-          expired.state = 'AVAILABLE';
+        if (dvStateExpirable(expired) && !shouldSkipKnownState(expired, now)) {
+          expired.state = expired.state === 'DEAD' ? 'UNKNOWN' : 'AVAILABLE';
           expired.cooldown_until = null;
           expired.reset_eta = null;
+          expired.dead_until = null;
         }
       });
       knownState = STATE.agents?.[stateKey];
@@ -1281,6 +1293,7 @@ export async function delegateTask(args) {
           source_process_terminated: skippedContinuation.sourceProcessTerminated,
         } : {}),
       });
+      chainAttempts.at(-1).process_started = false;
       last = { taskId, status, verdict, entry, out, agent };
       log(`skip unavailable chain[${globalTierIdx}], trying next tier`);
       continue;
@@ -1333,6 +1346,7 @@ export async function delegateTask(args) {
           escape_detail: null,
         };
         chainAttempts.push(chainAttempt);
+        chainAttempt.process_started = false;
         last = { taskId, status, verdict, entry, out, agent };
         log(`chain[${globalTierIdx}] ${agent} account '${entry.account_id}' is locked, failing over`);
         const willFailover = i < effectiveChain.length - 1;
@@ -1396,11 +1410,12 @@ export async function delegateTask(args) {
         source_process_terminated: continuingHere.sourceProcessTerminated,
       } : {}),
     };
+    chainAttempt.process_started = out.process_started === true;
     chainAttempts.push(chainAttempt);
 
     const willFailover = status !== 'SUCCESS' && shouldFailover(verdict) && i < effectiveChain.length - 1;
     updateState(state => {
-      updateAgentState(agent, entry, verdict, out.verdict.reset_hint, state);
+      updateAgentState(agent, entry, verdict, out.verdict.reset_hint, state, out.verdict.reason);
       const current = state.tasks[taskId] || {};
       const terminal = isKillProtected(current);
       if (terminal) return;
@@ -1416,6 +1431,7 @@ export async function delegateTask(args) {
     });
 
     last = { taskId, status, verdict, entry, out, agent };
+    if (chainAttempt.process_started) lastActualEntryOut = { entry, out };
 
     const nextEntry = effectiveChain[i + 1];
     const sourceProcessTerminated = Number.isInteger(out.result.code)
@@ -1465,8 +1481,9 @@ export async function delegateTask(args) {
 
   if (!last) return { error: 'No chain entries available.' };
 
-  const { out, status: terminalStatus, verdict: terminalVerdict, entry } = last;
-  const status = continuationUsed && terminalVerdict === 'QUOTA_EXHAUSTED' && out.diffInfo.files.length > 0
+  const { out: terminalOut, status: terminalStatus, verdict: terminalVerdict, entry } = last;
+  const out = !terminalOut.worktree && lastActualEntryOut ? lastActualEntryOut.out : terminalOut;
+  const status = (continuationUsed || out === lastActualEntryOut?.out) && terminalVerdict === 'QUOTA_EXHAUSTED' && out.diffInfo.files.length > 0
     ? 'PARTIAL'
     : terminalStatus;
   updateTaskState(taskId, current => isKillProtected(current)
@@ -1480,8 +1497,11 @@ export async function delegateTask(args) {
   const candidateCommit = out.worktree
     ? await runGit(out.worktree, ['rev-parse', 'HEAD'])
     : null;
-  const finalModelFields = modelResultFields(entry, out);
-  const authorIdentity = reviewIdentity({ ...entry, model: finalModelFields.model_used });
+  const lastAttempt = chainAttempts.at(-1);
+  const executedFinal = chainAttempts.some(a => a.process_started === true);
+  const identityEntry = lastActualEntryOut?.entry || null;
+  const finalModelFields = lastActualEntryOut ? modelResultFields(lastActualEntryOut.entry, lastActualEntryOut.out) : { model_used: null, requested_model: null, resolved_model: null, model_resolution: null };
+  const authorIdentity = reviewIdentity(identityEntry ? { ...identityEntry, model: finalModelFields.model_used } : {});
   const recover_cmd  = out.worktree
     ? `node "${join(HERE, 'bridge', 'tools', 'aa-recover.mjs')}" --worktree "${out.worktree}" --dest "${cwd}" --apply`
     : null;
@@ -1497,11 +1517,16 @@ export async function delegateTask(args) {
     verdict: terminalVerdict,
     task_id: taskId,
     agent,
-    vendor_used: entry.vendor,
-    account_id_used: entry.account_id || null,
-    account_pool: entry.account_pool || null,
+    vendor_used: identityEntry?.vendor || null,
+    account_id_used: identityEntry?.account_id || null,
+    account_pool: identityEntry?.account_pool || null,
     ...finalModelFields,
-    effort_used: entry.effort || null,
+    executed: executedFinal,
+    executed_model: finalModelFields.model_used,
+    executed_account: identityEntry?.account_id || null,
+    final_attempt_status: lastAttempt?.skipped ? 'SKIPPED_KNOWN_STATE' : status,
+    skipped_all: chainAttempts.length > 0 && chainAttempts.every(a => a.skipped === true || a.verdict === 'SUNSET' || a.verdict === 'ACCOUNT_LOCKED'),
+    effort_used: identityEntry?.effort || null,
     override_applied: overrideApplied,
     effective_chain: publicChain(effectiveChain).map((e, i) => ({ tier_index: Number(args.tier ?? 0) + i, ...e })),
     review_only_warning: def.review_only
@@ -1543,7 +1568,7 @@ export async function delegateTask(args) {
       result,
       base_sha: out.baseCommit || null,
       candidate_sha: candidateCommit?.code === 0 ? candidateCommit.stdout.trim() : null,
-      author_vendor: entry.vendor,
+      author_vendor: identityEntry?.vendor || null,
       author_backend: authorIdentity.backend,
       author_family: authorIdentity.family,
       author_model: authorIdentity.model || finalModelFields.model_used,
@@ -2997,7 +3022,7 @@ async function fastReviewTask(args, internalCtx = null) {
     updateState(state => {
       const providerStateVerdict = executionStatus === 'OK' ? 'OK' : (out?.verdict?.verdict || 'FAILED');
       const providerResetHint = executionStatus === 'OK' ? null : (out?.verdict?.reset_hint || null);
-      updateAgentState(agentId, entry, providerStateVerdict, providerResetHint, state);
+      updateAgentState(agentId, entry, providerStateVerdict, providerResetHint, state, out?.verdict?.reason || null);
       state.tasks[taskId] = {
         ...(state.tasks[taskId] || {}), status: 'RUNNING', attempts: chainAttempts.length,
         chain_attempts: chainAttempts, updated_ts: new Date().toISOString(),
@@ -3075,7 +3100,7 @@ async function fastReviewTask(args, internalCtx = null) {
   updateState(state => {
     const providerStateVerdict = executionStatus === 'OK' ? 'OK' : (out?.verdict?.verdict || 'FAILED');
     const providerResetHint = executionStatus === 'OK' ? null : (out?.verdict?.reset_hint || null);
-    updateAgentState(agentId, entry, providerStateVerdict, providerResetHint, state);
+    updateAgentState(agentId, entry, providerStateVerdict, providerResetHint, state, out?.verdict?.reason || null);
     state.tasks[taskId] = {
       ...(state.tasks[taskId] || {}),
       status, worktree: target, branch: out.branch,

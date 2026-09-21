@@ -25,6 +25,7 @@ export async function dispatchAgy(tier, task, cwd, sessionId, computeDiff, optio
     verdict: { verdict: 'OK', reason: 'fake adapter ${version}', reset_hint: null },
     diffInfo: { diff: '', files: [] },
     rawTail: '${version}',
+    process_started: true,
     review_adapter: 'native',
     model_resolution: {
       requested: tier.model || null,
@@ -47,6 +48,7 @@ function fakeClaudeSource(version) {
     verdict: { verdict: 'OK', reason: 'fake adapter ${version}', reset_hint: null },
     diffInfo: { diff: '', files: [] },
     rawTail: '${version}',
+    process_started: true,
     model_resolution: { requested: tier.model || null, resolved: 'claude-${version}', source: 'adapter_catalog', observed_at: '2026-09-14T00:00:00.000Z', stale: false }
   };
 }

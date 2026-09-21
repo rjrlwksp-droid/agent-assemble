@@ -12,6 +12,9 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { classifyAgy, RATE_LIMITED_RE } from '../adapters/agy.mjs';
+import { classifyCodexDirect } from '../adapters/codex.mjs';
+import { classifyClaude } from '../adapters/claude.mjs';
 
 const implementationUrl = new URL('../aa-impl.mjs', import.meta.url);
 
@@ -244,6 +247,139 @@ test('explicit TeamCodex quota continues in-place, preserves partial work, and k
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
     }
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('bare 429 classifies RATE_LIMITED and is failover-eligible; explicit quota text still wins QUOTA_EXHAUSTED', async () => {
+  const bare429 = { code: 1, stdout: '', stderr: '429 Too Many Requests', timedOut: false, idleTimedOut: false };
+  assert.equal(classifyCodexDirect(bare429, { files: [] }).verdict, 'RATE_LIMITED');
+  assert.equal(classifyAgy(bare429, { files: [] }).verdict, 'RATE_LIMITED');
+  assert.equal(RATE_LIMITED_RE.test('too many requests'), true);
+  const { shouldFailover } = await import(`${implementationUrl.href}?p0rl=${Date.now()}-${Math.random()}`);
+  assert.equal(shouldFailover('RATE_LIMITED'), true);
+  const explicitQuota = { code: 1, stdout: '', stderr: "HTTP 429\nYou've hit your usage limit; resets in 30m", timedOut: false, idleTimedOut: false };
+  assert.equal(classifyCodexDirect(explicitQuota, { files: [] }).verdict, 'QUOTA_EXHAUSTED');
+  assert.equal(classifyAgy(explicitQuota, { files: [] }).verdict, 'QUOTA_EXHAUSTED');
+});
+
+test('phrase "rate limit exceeded" / "rate_limit_exceeded" alone classifies RATE_LIMITED, not QUOTA_EXHAUSTED', () => {
+  const phrased = { code: 1, stdout: '', stderr: '429 rate limit exceeded', timedOut: false, idleTimedOut: false };
+  const snake = { code: 1, stdout: '', stderr: 'rate_limit_exceeded', timedOut: false, idleTimedOut: false };
+  for (const res of [phrased, snake]) {
+    assert.equal(classifyCodexDirect(res, { files: [] }).verdict, 'RATE_LIMITED');
+    assert.equal(classifyAgy(res, { files: [] }).verdict, 'RATE_LIMITED');
+    assert.equal(classifyClaude(res, { files: [] }).verdict, 'RATE_LIMITED');
+  }
+});
+
+test('an all-skipped known-state chain reports executed:false and never fabricates a model_used', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'aa-quota-p0-skip-'));
+  const priorEnv = Object.fromEntries(['AA_CONFIG', 'AA_STATE'].map(k => [k, process.env[k]]));
+  try {
+    const repo = createRepo(root, 'skip-repo');
+    const config = {
+      version: 2,
+      entry: 'pm',
+      agents: {
+        pm: { role: 'orchestrator', delegates_to: ['coder-cx-skip'], chain: [{ vendor: 'claude' }] },
+        'coder-cx-skip': {
+          role: 'worker',
+          chain: [
+            { vendor: 'codex', account_id: 'codex-skip-a', codex_home: 'C:/CodexAccounts/skip-a', model: 'gpt-5.6-terra' },
+            { vendor: 'codex', account_id: 'codex-skip-b', codex_home: 'C:/CodexAccounts/skip-b', model: 'gpt-5.6-luna' },
+          ],
+        },
+      },
+    };
+    const future = new Date(Date.now() + 3_600_000).toISOString();
+    const state = {
+      agents: {
+        'coder-cx-skip::codex-skip-a': { agent: 'coder-cx-skip', account_id: 'codex-skip-a', vendor: 'codex', model: 'gpt-5.6-terra', state: 'COOLDOWN', cooldown_until: future, consecutive_fails: 1 },
+        'coder-cx-skip::codex-skip-b': { agent: 'coder-cx-skip', account_id: 'codex-skip-b', vendor: 'codex', model: 'gpt-5.6-luna', state: 'DEAD', dead_until: future, consecutive_fails: 1 },
+      },
+      tasks: {},
+      quota_events: [],
+    };
+    const configPath = join(root, 'aa.jsonc');
+    const statePath = join(root, 'state.json');
+    writeFileSync(configPath, JSON.stringify(config, null, 2), 'utf8');
+    writeFileSync(statePath, JSON.stringify(state, null, 2), 'utf8');
+    process.env.AA_CONFIG = configPath;
+    process.env.AA_STATE = statePath;
+    const impl = await import(`${implementationUrl.href}?p0skip=${Date.now()}-${Math.random()}`);
+    const result = await impl.delegateTask({ agent: 'coder-cx-skip', cwd: repo, task: 'must never launch a process' });
+    assert.equal(result.executed, false);
+    assert.equal(result.executed_model, null);
+    assert.equal(result.executed_account, null);
+    assert.equal(result.model_used, null);
+    assert.equal(result.skipped_all, true);
+    assert.equal(result.final_attempt_status, 'SKIPPED_KNOWN_STATE');
+    assert.equal(result.chain_attempts.length, 2);
+    assert.equal(result.chain_attempts.every(a => a.skipped === true), true);
+  } finally {
+    for (const [k, v] of Object.entries(priorEnv)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('a DEAD tier past its TTL runs once (bounded revalidation) and recovers to AVAILABLE on success', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'aa-quota-p0-dead-'));
+  const priorEnv = Object.fromEntries(['AA_CONFIG', 'AA_STATE', 'AA_CODEX_DIR'].map(k => [k, process.env[k]]));
+  let repo, result;
+  try {
+    repo = createRepo(root, 'dead-repo');
+    const binDir = join(root, 'fake-codex');
+    mkdirSync(binDir);
+    const binPath = join(binDir, 'codex');
+    writeFileSync(binPath, `#!/usr/bin/env node
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+let p = '';
+process.stdin.setEncoding('utf8');
+for await (const c of process.stdin) p += c;
+const a = process.argv.slice(2);
+const t = a[a.indexOf('-C') + 1];
+writeFileSync(join(t, 'revalidated.txt'), 'ok');
+process.stdout.write('RESULT_OK::p0-revalidate');
+`, 'utf8');
+    chmodSync(binPath, 0o755);
+    process.env.AA_CODEX_DIR = binDir;
+    const config = {
+      version: 2,
+      entry: 'pm',
+      agents: {
+        pm: { role: 'orchestrator', delegates_to: ['coder-cx-dead'], chain: [{ vendor: 'claude' }] },
+        'coder-cx-dead': { role: 'worker', chain: [{ vendor: 'codex', account_id: 'codex-dead', codex_home: 'C:/CodexAccounts/dead', model: 'gpt-5.6-terra' }] },
+      },
+    };
+    const past = new Date(Date.now() - 60_000).toISOString();
+    const state = {
+      agents: {
+        'coder-cx-dead::codex-dead': { agent: 'coder-cx-dead', account_id: 'codex-dead', vendor: 'codex', model: 'gpt-5.6-terra', state: 'DEAD', dead_until: past, consecutive_fails: 3 },
+      },
+      tasks: {},
+      quota_events: [],
+    };
+    const configPath = join(root, 'aa.jsonc');
+    const statePath = join(root, 'state.json');
+    writeFileSync(configPath, JSON.stringify(config, null, 2), 'utf8');
+    writeFileSync(statePath, JSON.stringify(state, null, 2), 'utf8');
+    process.env.AA_CONFIG = configPath;
+    process.env.AA_STATE = statePath;
+    const impl = await import(`${implementationUrl.href}?p0dead=${Date.now()}-${Math.random()}`);
+    result = await impl.delegateTask({ agent: 'coder-cx-dead', cwd: repo, task: 'revalidate expired DEAD tier' });
+    assert.equal(result.status, 'SUCCESS');
+    assert.equal(result.executed, true);
+    assert.equal(result.executed_account, 'codex-dead');
+    assert.equal(result.chain_attempts.length, 1);
+    assert.equal(result.chain_attempts[0].skipped, undefined);
+    const ledger = JSON.parse(readFileSync(statePath, 'utf8'));
+    assert.equal(ledger.agents['coder-cx-dead::codex-dead'].state, 'AVAILABLE');
+    assert.equal(ledger.agents['coder-cx-dead::codex-dead'].dead_until, null);
+  } finally {
+    cleanupWorktree(repo, result);
+    for (const [k, v] of Object.entries(priorEnv)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
     rmSync(root, { recursive: true, force: true });
   }
 });

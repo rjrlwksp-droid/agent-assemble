@@ -9,6 +9,7 @@ import { capTier } from './effort-policy.mjs';
 
 import {
   QUOTA_RE,
+  RATE_LIMITED_RE,
   DEAD_RE,
   TRANSIENT_RE,
   RESET_RE,
@@ -172,6 +173,9 @@ export function classifyCodexDirect(res, diffInfo, options = {}) {
       reset_hint: m ? m[1].trim() : null,
     };
   }
+  if (RATE_LIMITED_RE.test(errorRegion)) {
+    return { verdict: 'RATE_LIMITED', reason: 'codex rate limited (429), no quota-exhausted marker', reset_hint: null };
+  }
   if (DEAD_RE.test(errorRegion) || /login|sign.?in|auth|oauth|permission_denied|forbidden|\b403\b/i.test(errorRegion)) {
     return { verdict: 'DEAD', reason: 'codex auth failed or login required', reset_hint: null };
   }
@@ -211,7 +215,7 @@ export async function dispatchCodex(tier, task, cwd, sessionId, computeDiff, opt
       worktree: null, branch: null,
       verdict: { verdict: 'DEAD', reason: 'codex_home must be an absolute path', reset_hint: null },
       diffInfo: { diff: '', files: [] },
-      rawTail: '',
+      rawTail: '', process_started: false,
     };
   }
   const codexDir = resolveCodexDir();
@@ -230,7 +234,7 @@ export async function dispatchCodex(tier, task, cwd, sessionId, computeDiff, opt
       worktree: null, branch: null,
       verdict: { verdict: 'DEAD', reason: 'codex CLI not found', reset_hint: null },
       diffInfo: { diff: '', files: [] },
-      rawTail: '',
+      rawTail: '', process_started: false,
     };
   }
 
@@ -247,7 +251,7 @@ export async function dispatchCodex(tier, task, cwd, sessionId, computeDiff, opt
         worktree: null, branch: null,
         verdict: { verdict: 'FAILED', reason: `worktree creation failed: ${e.message}`, reset_hint: null },
         diffInfo: { diff: '', files: [] },
-        rawTail: '',
+        rawTail: '', process_started: false,
       };
     }
   }
@@ -275,7 +279,7 @@ export async function dispatchCodex(tier, task, cwd, sessionId, computeDiff, opt
         worktree, branch,
         verdict: { verdict: 'FAILED', reason: 'TeamCodex pool is disabled or not configured', reset_hint: null },
         diffInfo: { diff: '', files: [] },
-        rawTail: '',
+        rawTail: '', process_started: false,
       };
     }
   }
@@ -361,7 +365,7 @@ export async function dispatchCodex(tier, task, cwd, sessionId, computeDiff, opt
         worktree, branch,
         verdict: { verdict: 'FAILED', reason: `TeamCodex proxy configuration failed: ${e.message}`, reset_hint: null },
         diffInfo: { diff: '', files: [] },
-        rawTail: '',
+        rawTail: '', process_started: false,
       };
     }
   }
@@ -382,6 +386,7 @@ export async function dispatchCodex(tier, task, cwd, sessionId, computeDiff, opt
   const isAbnormalExit = res.timedOut || res.idleTimedOut
     || initialVerdict.verdict === 'DEAD'
     || initialVerdict.verdict === 'QUOTA_EXHAUSTED'
+    || initialVerdict.verdict === 'RATE_LIMITED'
     || initialVerdict.verdict === 'TRANSIENT';
 
   if (options.reviewMode && reviewAdapter === 'native' && res.code === 2 && !isAbnormalExit) {
@@ -462,6 +467,7 @@ export async function dispatchCodex(tier, task, cwd, sessionId, computeDiff, opt
     downgrade_reason: downgradeReason,
     attempt_evidence: attemptEvidence,
     rawTail: clean.split('\n').slice(-8).join('\n'),
+    process_started: res.process_started === true,
     requested_capabilities: requestedCapabilities,
     effective_capabilities: effectiveCapabilities,
   };

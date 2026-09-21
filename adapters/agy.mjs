@@ -31,9 +31,13 @@ const ALIAS_TTL_MS = 5 * 60 * 1000;
 const ROUTING_PATH = join(dirname(fileURLToPath(import.meta.url)), '..', 'bridge', 'routing.json');
 
 // ─── regexes (shared with aa-mcp.mjs via export) ────────────────────────────
-export const QUOTA_RE = /rate.?limit|usage limit reached|insufficient_quota|quota (?:depleted|exhausted|exceeded|reached)|credits? (?:depleted|exhausted|exceeded)|you'?ve hit your (?:usage|rate) limit|402|requires_payment_method/i;
+export const QUOTA_RE = /usage limit reached|insufficient_quota|quota (?:depleted|exhausted|exceeded|reached)|credits? (?:depleted|exhausted|exceeded)|you'?ve hit your usage limit|402|requires_payment_method/i;
 export const DEAD_RE  = /unauthorized|\b401\b|not logged in|please (?:re-?)?login|auth(?:entication)? (?:failed|required)/i;
 export const TRANSIENT_RE = /econnreset|etimedout|network|temporarily|\b503\b|\b502\b|overloaded|capacity/i;
+// Bare 429/"Too Many Requests"/"rate limit"/"rate_limit_exceeded" alone is not
+// evidence of account-wide quota exhaustion; keep it out of QUOTA_RE (see
+// docs/2026-09-21-quota-continuation-diagnosis.md P0-1).
+export const RATE_LIMITED_RE = /\b429\b|too many requests|rate.?limit/i;
 export const RESET_RE = /reset[s]?\s+(?:at|in)\s+([^\n.]+)/i;
 
 // ─── helpers ────────────────────────────────────────────────────────────────
@@ -118,8 +122,10 @@ export function runProc(bin, args, { cwd, env, wallMs, idleMs, stdin, watchDir, 
     let timedOut = false, idleTimedOut = false, done = false, stdinError = null;
     let stdinPending = stdin != null;
     let stdinTimer = null;
+    let processStarted = false;
 
     const child = spawn(bin, args, { cwd, env, windowsHide: true });
+    child.on('spawn', () => { processStarted = true; });
 
     // EPIPE is asynchronous on Windows when a CLI exits before consuming stdin.
     // Always consume it so a prompt fallback cannot terminate this process.
@@ -173,7 +179,7 @@ export function runProc(bin, args, { cwd, env, wallMs, idleMs, stdin, watchDir, 
         stdinError = new Error('child exited before stdin was written');
         stderr += '\n[stdin error] child exited before stdin was written';
       }
-      resolve({ code: stdinError ? -1 : code, stdout, stderr, timedOut, idleTimedOut, ms: Date.now() - started });
+      resolve({ code: stdinError ? -1 : code, stdout, stderr, timedOut, idleTimedOut, ms: Date.now() - started, process_started: processStarted });
     };
 
     child.stdout.setEncoding('utf8');
@@ -201,13 +207,14 @@ export async function runPty(bin, args, { cwd, env, wallMs, idleMs, watchDir }) 
     let stdout = '';
     let timedOut = false, idleTimedOut = false, done = false;
 
-    const term = pty.spawn(bin, args, {
+    let term;
+    try { term = pty.spawn(bin, args, {
       name: 'xterm-256color',
       cols: 120,
       rows: 40,
       cwd,
       env,
-    });
+    }); } catch (err) { resolve({ code: -1, stdout: '', stderr: `[spawn error] ${err.message}`, timedOut: false, idleTimedOut: false, ms: Date.now() - started, process_started: false }); return; }
 
     const finish = code => {
       if (done) return;
@@ -215,7 +222,7 @@ export async function runPty(bin, args, { cwd, env, wallMs, idleMs, watchDir }) 
       if (wall) clearTimeout(wall);
       if (idle) clearTimeout(idle);
       if (heartbeat) clearInterval(heartbeat);
-      resolve({ code, stdout, stderr: '', timedOut, idleTimedOut, ms: Date.now() - started });
+      resolve({ code, stdout, stderr: '', timedOut, idleTimedOut, ms: Date.now() - started, process_started: true });
     };
 
     const kill = () => { try { term.kill(); } catch { /* best effort */ } };
@@ -279,7 +286,7 @@ export function classifyAgy(result, diffInfo) {
   if (/MODEL_CAPACITY_EXHAUSTED|\b503\b|overloaded|temporarily unavailable/i.test(errorRegion)) {
     return { verdict: 'TRANSIENT', reason: 'agy transient service capacity failure', reset_hint: null };
   }
-  if (QUOTA_RE.test(errorRegion) || /resource_exhausted|exhausted your capacity|limit reached/i.test(errorRegion)) {
+  if (QUOTA_RE.test(errorRegion) || /resource_exhausted|exhausted your capacity|(?:usage|quota) limit reached/i.test(errorRegion)) {
     const match = errorRegion.match(RESET_RE);
     return {
       verdict: 'QUOTA_EXHAUSTED',
@@ -289,6 +296,9 @@ export function classifyAgy(result, diffInfo) {
   }
   if (TRANSIENT_RE.test(errorRegion)) {
     return { verdict: 'TRANSIENT', reason: 'agy transient service or network failure', reset_hint: null };
+  }
+  if (RATE_LIMITED_RE.test(errorRegion)) {
+    return { verdict: 'RATE_LIMITED', reason: 'agy rate limited (429), no quota-exhausted marker', reset_hint: null };
   }
 
   // 5. exit 0 but no success signal — silent bail.
@@ -417,7 +427,7 @@ export async function dispatchAgy(tier, task, cwd, sessionId, computeDiff, optio
       branch: null,
       verdict: { verdict: 'DEAD', reason: 'agy CLI not installed', reset_hint: null },
       diffInfo: { diff: '', files: [] },
-      rawTail: '',
+      rawTail: '', process_started: false,
     };
   }
 
@@ -431,7 +441,7 @@ export async function dispatchAgy(tier, task, cwd, sessionId, computeDiff, optio
         branch: null,
         verdict: { verdict: 'FAILED', reason: errMsg, reset_hint: null },
         diffInfo: { diff: '', files: [] },
-        rawTail: errMsg,
+        rawTail: errMsg, process_started: false,
       };
     }
   }
@@ -447,7 +457,7 @@ export async function dispatchAgy(tier, task, cwd, sessionId, computeDiff, optio
         branch: null,
         verdict: { verdict: 'FAILED', reason: `model alias resolution failed: ${err.message}`, reset_hint: null },
         diffInfo: { diff: '', files: [] },
-        rawTail: err.message,
+        rawTail: err.message, process_started: false,
         model_resolution: { requested: tier.cliModel, resolved: null, source: null, stale: null, observed_at: null, error: err.message },
       };
     }
@@ -492,6 +502,7 @@ export async function dispatchAgy(tier, task, cwd, sessionId, computeDiff, optio
     verdict,
     diffInfo,
     rawTail: clean.split('\n').slice(-8).join('\n'),
+    process_started: result.process_started === true,
     requested_effort: tier.effort ?? null,
     effective_effort: effectiveEffort,
     model_resolution: modelResolution,
