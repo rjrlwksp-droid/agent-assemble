@@ -16,6 +16,20 @@ import { fileURLToPath } from 'node:url';
 import { readFileSync } from 'node:fs';
 import { capEffort } from './effort-policy.mjs';
 import { resolveModels } from '../bridge/tools/resolve-models.mjs';
+import {
+  QUOTA_RE,
+  DEAD_RE,
+  TRANSIENT_RE,
+  RATE_LIMITED_RE,
+  RESET_RE,
+  stripAnsi,
+  buildErrorRegion,
+} from './error-classifier.mjs';
+
+// Re-exported for backward compatibility: other modules (tests, agy.mjs
+// consumers) import these regexes and helpers directly from this file. The
+// canonical definitions live in error-classifier.mjs.
+export { QUOTA_RE, DEAD_RE, TRANSIENT_RE, RATE_LIMITED_RE, RESET_RE, stripAnsi, buildErrorRegion };
 
 const HOME = process.env.USERPROFILE || process.env.HOME || homedir();
 const AGY_BIN_DIR = process.env.AA_AGY_DIR
@@ -29,23 +43,6 @@ export const AGY_PRINT_TIMEOUT = (!rawPrintTimeout || rawPrintTimeout === '0' ||
 export const AGY_IDLE_MS = Number(process.env.AA_AGY_IDLE_MS ?? 0);
 const ALIAS_TTL_MS = 5 * 60 * 1000;
 const ROUTING_PATH = join(dirname(fileURLToPath(import.meta.url)), '..', 'bridge', 'routing.json');
-
-// ─── regexes (shared with aa-mcp.mjs via export) ────────────────────────────
-export const QUOTA_RE = /usage limit reached|insufficient_quota|quota (?:depleted|exhausted|exceeded|reached)|credits? (?:depleted|exhausted|exceeded)|you'?ve hit your usage limit|402|requires_payment_method/i;
-export const DEAD_RE  = /unauthorized|\b401\b|not logged in|please (?:re-?)?login|auth(?:entication)? (?:failed|required)/i;
-export const TRANSIENT_RE = /econnreset|etimedout|network|temporarily|\b503\b|\b502\b|overloaded|capacity/i;
-// Bare 429/"Too Many Requests"/"rate limit"/"rate_limit_exceeded" alone is not
-// evidence of account-wide quota exhaustion; keep it out of QUOTA_RE (see
-// docs/2026-09-21-quota-continuation-diagnosis.md P0-1).
-export const RATE_LIMITED_RE = /\b429\b|too many requests|rate.?limit/i;
-export const RESET_RE = /reset[s]?\s+(?:at|in)\s+([^\n.]+)/i;
-
-// ─── helpers ────────────────────────────────────────────────────────────────
-export function stripAnsi(text) {
-  return String(text || '')
-    .replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g, '')
-    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '');
-}
 
 function log(...parts) {
   process.stderr.write(`[aa-agy] ${parts.join(' ')}\n`);
@@ -248,8 +245,6 @@ export async function runPty(bin, args, { cwd, env, wallMs, idleMs, watchDir }) 
 // legitimately discuss "auth", "403", "rate limit", etc.) from triggering
 // spurious failover — an actual past production bug.
 export function classifyAgy(result, diffInfo) {
-  const text = stripAnsi(`${result.stdout}\n${result.stderr}`);
-
   // 1. TIMEOUT wins unconditionally.
   if (result.timedOut || result.idleTimedOut) {
     return {
@@ -271,13 +266,9 @@ export function classifyAgy(result, diffInfo) {
     };
   }
 
-  // 3. Narrow error-signal region to avoid false positives from agent content.
-  //    Use last ~40 lines, or text from the last RESULT_OK:: onward if present.
-  const lines = text.split('\n');
-  const lastResultOkIdx = text.lastIndexOf('RESULT_OK::');
-  const errorRegion = lastResultOkIdx !== -1
-    ? text.slice(lastResultOkIdx)
-    : lines.slice(-40).join('\n');
+  // 3. Stderr-first bounded evidence region (real provider errors land on
+  //    stderr; stdout is agent/task echo). See buildErrorRegion doc comment.
+  const errorRegion = buildErrorRegion(result.stdout, result.stderr);
 
   // 4. DEAD / TRANSIENT / QUOTA — applied only to bounded errorRegion.
   if (DEAD_RE.test(errorRegion) || /login|sign.?in|auth|oauth|permission_denied|forbidden|\b403\b/i.test(errorRegion)) {

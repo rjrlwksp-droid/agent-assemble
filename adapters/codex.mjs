@@ -14,6 +14,9 @@ import {
   TRANSIENT_RE,
   RESET_RE,
   stripAnsi,
+  buildErrorRegion,
+} from './error-classifier.mjs';
+import {
   runProc,
   createWorktree,
 } from './agy.mjs';
@@ -100,8 +103,6 @@ function isNodeShebangScript(path) {
 // IMPORTANT: exit 0 && (RESULT_OK:: || diff) is checked BEFORE error regexes,
 // mirroring classifyAgy to avoid false failover from agent-written task content.
 export function classifyCodexDirect(res, diffInfo, options = {}) {
-  const rawText = stripAnsi(`${res.stdout}\n${res.stderr}`);
-
   // 1. TIMEOUT wins unconditionally.
   if (res.timedOut || res.idleTimedOut) {
     return {
@@ -157,12 +158,9 @@ export function classifyCodexDirect(res, diffInfo, options = {}) {
     }
   }
 
-  // 3. Bounded errorRegion — last 40 lines to avoid false positives from task content.
-  const lines = rawText.split('\n');
-  const lastResultOkIdx = rawText.lastIndexOf('RESULT_OK::');
-  const errorRegion = lastResultOkIdx !== -1
-    ? rawText.slice(lastResultOkIdx)
-    : lines.slice(-40).join('\n');
+  // 3. Stderr-first bounded evidence region (see agy.mjs buildErrorRegion):
+  //    task/prompt echo in stdout is not provider error evidence.
+  const errorRegion = buildErrorRegion(res.stdout, res.stderr);
 
   // 4. Classify errors in bounded region only.
   if (QUOTA_RE.test(errorRegion)) {
