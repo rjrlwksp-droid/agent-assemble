@@ -61,6 +61,8 @@
 
 이번 수정은 잘못된 한도 판정, 일반 429 뒤 기존 chain 승계 중단, 오래된 DEAD 차단, 실행 여부 오표시를 해결하는 범위다. 원래 진단의 P1인 account/model scope를 공유하는 health store와 다른 agent·계정의 successor를 새로 예약하는 scheduler는 구현하지 않았다. 모든 계정 간 자동 승계가 완성됐다고 보고하지 않는다.
 
+2026-09-22 후속: 위 문단은 P0 완료 시점의 범위다. P1 공유 health·계정 간 successor와 부분 작업 보존은 `4d8eb98`에서 독립 리뷰 및 통합 게이트를 통과해 main에 반영했다. 검증과 운영 적용의 범위는 [P1 구현·통합 기록](2026-09-22-quota-successor-p1.md)을 따른다.
+
 로그인, quota reset, proxy 재시작, 비활성 PM relay 활성화는 수행하지 않았다. 작업 전부터 있던 quota-widget 변경 9개는 통합 후 SHA-256이 기준값과 모두 일치함을 확인했다.
 
 관련 기록: [수정 전 진단과 정정](2026-09-21-quota-continuation-diagnosis.md), [분류기 구현 검증 이력](2026-09-21-quota-classification-hardening.md).
