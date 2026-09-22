@@ -39,8 +39,10 @@ import { reserveRelay, RELAY_TOOL } from './pm-relay/control.mjs';
 import { capEffort, capTier, isLunaModel } from './adapters/effort-policy.mjs';
 import { classifyRisk } from './bridge/policy/risk.mjs';
 import { readJsonFile, writeJsonFileAtomic } from './core/state-store.mjs';
-import { createTeamcodexQuotaProvider } from './pm-relay/quota-adapter.mjs';
-import { planWorkers, contractPrompt } from './core/operating-model.mjs';
+import { createTeamcodexQuotaProvider } from './pm-relay/quota-adapter.mjs?p1=20260922';
+import { planWorkers, contractPrompt } from './core/operating-model.mjs?p1=20260922';
+import { migrateLegacyHealth, applicableHealth, recordHealth, modelFamily, sharedSuccessAt } from './core/account-health.mjs';
+import { buildCandidateSchedule, nextRetryAt, resolvePmPrimaryAccount } from './core/candidate-scheduler.mjs';
 import { DEFAULT_STATE_DIR as PM_STATE_DIR, resolveSession as resolvePmSession } from './pm-relay/state.mjs';
 
 const HOME = process.env.USERPROFILE || process.env.HOME || homedir();
@@ -431,8 +433,8 @@ export function saveState(s) {
 let STATE = loadState();
 
 function accountStateKey(agentId, entry = {}) {
-  if (entry.account_pool) return `${agentId}::${entry.account_pool}::${entry.account_id || 'pool'}`;
-  if (entry.account_id) return `${agentId}::${entry.account_id}`;
+  if (entry.account_pool) return `${agentId}::${entry.account_pool}::${entry.account_id || 'pool'}::${modelFamily(entry)}`;
+  if (entry.account_id) return `${agentId}::${entry.account_id}::${modelFamily(entry)}`;
   const vendor = normalizeVendor(entry.vendor) || 'unknown';
   const model = entry.model || 'default';
   return `${agentId}::${vendor}::${model}`;
@@ -457,13 +459,16 @@ function newAvailabilityState(agentId, entry = {}, chainLength = 1) {
 
 function ensureConfiguredAgentStates(state) {
   state.agents ||= {};
+  migrateLegacyHealth(state);
   if (!CONFIG) return state;
   for (const [agentId, def] of Object.entries(CONFIG.agents)) {
     if (def.role === 'orchestrator' || def.role === 'pm') continue;
     const first = def.chain?.[0] || {};
     const key = accountStateKey(agentId, first);
     if (!state.agents[key]) {
-      const legacy = state.agents[agentId];
+      const oldAccountKey = first.account_pool ? `${agentId}::${first.account_pool}::${first.account_id || 'pool'}`
+        : first.account_id ? `${agentId}::${first.account_id}` : null;
+      const legacy = (oldAccountKey && state.agents[oldAccountKey]) || state.agents[agentId];
       const legacyMatches = legacy
         && (!legacy.vendor || normalizeVendor(legacy.vendor) === normalizeVendor(first.vendor))
         && (!legacy.model || !first.model || legacy.model === first.model);
@@ -482,9 +487,9 @@ export function updateState(mutator) {
     // written -- the existing (possibly still-corrupt) file is left exactly
     // as it was rather than being replaced with an emptied-out default.
     const fresh = loadStateUnlocked();
-    fresh.agents = { ...(STATE.agents || {}), ...(fresh.agents || {}) };
+    fresh.agents = fresh.agents || {};
     fresh.tasks = fresh.tasks || {};
-    fresh.account_locks = { ...(STATE.account_locks || {}), ...(fresh.account_locks || {}) };
+    fresh.account_locks = fresh.account_locks || {};
     fresh.quota_events = fresh.quota_events || [];
     ensureConfiguredAgentStates(fresh);
     const result = mutator(fresh);
@@ -719,11 +724,70 @@ async function inspectDestRepo(cwd) {
   };
 }
 
+export async function continuationBaseMatches(worktree, baseCommit) {
+  if (!worktree || !baseCommit) return false;
+  const currentHead = await runGit(worktree, ['rev-parse', 'HEAD']);
+  return currentHead.code === 0 && currentHead.stdout.trim() === baseCommit;
+}
+
+// Checks that the worktree HEAD is reachable from (a descendant of) baseCommit
+// through a straight-line ancestry, allowing for source commits added during the
+// source process's run. Used internally for succession validation so that
+// committed partial work is not rejected as drift.
+export async function continuationAncestryOk(worktree, baseCommit) {
+  if (!worktree || !baseCommit) return false;
+  const currentHead = await runGit(worktree, ['rev-parse', 'HEAD']);
+  if (currentHead.code !== 0) return false;
+  const head = currentHead.stdout.trim();
+  if (head === baseCommit) return true;
+  const ancestor = await runGit(worktree, ['merge-base', '--is-ancestor', baseCommit, head]);
+  return ancestor.code === 0;
+}
+
+async function captureContinuationSource(worktree, baseCommit) {
+  const [head, branch, diff, status, tree] = await Promise.all([
+    runGit(worktree, ['rev-parse', 'HEAD']),
+    runGit(worktree, ['symbolic-ref', '--quiet', '--short', 'HEAD']),
+    computeDiff(worktree, baseCommit),
+    runGit(worktree, ['status', '--porcelain=v1', '-z', '--untracked-files=all']),
+    snapshotReviewTree(worktree, { scope: 'source' }),
+  ]);
+  if (head.code || branch.code || status.code) throw new Error('Unable to capture continuation source');
+  return { head: head.stdout.trim(), branch: branch.stdout.trim(), base: baseCommit,
+    diff_hash: createHash('sha256').update(diff.diff || '').digest('hex'), working_state: status.stdout, tree };
+}
+
+async function continuationSourceMatches(source) {
+  if (!source.snapshot || !await continuationAncestryOk(source.worktree, source.baseCommit)) return false;
+  const current = await captureContinuationSource(source.worktree, source.baseCommit);
+  return JSON.stringify(current) === JSON.stringify(source.snapshot);
+}
+
+function routeAvailability(state, agent, entry, now = Date.now()) {
+  let personal = state.agents?.[accountStateKey(agent, entry)];
+  const legacyKey = entry.account_pool ? `${agent}::${entry.account_pool}::${entry.account_id || 'pool'}` : `${agent}::${entry.account_id}`;
+  const legacy = state.agents?.[legacyKey];
+  if (!personal && legacy && (legacy.model === entry.model || legacy.legacy_route_model === entry.model)) personal = legacy;
+  const shared = applicableHealth(state, entry, { now });
+  if (shared) return { ...personal, state: shared.verdict === 'DEAD' ? 'DEAD' : 'COOLDOWN',
+    last_verdict: shared.verdict, cooldown_until: shared.expires_at, dead_until: shared.expires_at,
+    reset_eta: shared.reset_at, shared_health: shared };
+  const recovered = sharedSuccessAt(state, entry) >= (Date.parse(personal?.last_fail_ts || '') || 1);
+  if (personal && (personal.health_managed || recovered || !shouldSkipKnownState(personal, new Date(now)))) {
+    return { ...personal, state: personal.state === 'SUNSET' ? 'SUNSET' : 'AVAILABLE', cooldown_until: null, dead_until: null, reset_eta: null };
+  }
+  return personal;
+}
+
+function freshRouteAvailability(agent, entry, now) {
+  return withStateLock(() => routeAvailability(ensureConfiguredAgentStates(loadStateUnlocked()), agent, entry, now));
+}
+
 function composeQuotaContinuationTask(task, continuation, entry) {
   const changedFiles = continuation.files?.length ? continuation.files.join(', ') : '(inspect git status/diff)';
   return [
     '[AA QUOTA CONTINUATION]',
-    `The previous TeamCodex account '${continuation.accountId}' (${continuation.model || 'default model'}) ended with explicit QUOTA_EXHAUSTED and its process has exited.`,
+    `The previous TeamCodex account '${continuation.accountId}' (${continuation.model || 'default model'}) ended with ${continuation.verdict || 'QUOTA_EXHAUSTED'} and its process has exited.`,
     `You now own continuation on account '${entry.account_id}' (${entry.model || 'default model'}) in the SAME isolated worktree.`,
     'Before editing, inspect the existing git status/diff and CHECKPOINT.md if present.',
     `Existing changed files reported by the source attempt: ${changedFiles}`,
@@ -885,6 +949,12 @@ function updateAgentState(agentId, entry, verdict, resetHint, state = STATE, rea
   } else {
     be.consecutive_fails += 1;
   }
+  if (entry.account_id) {
+    const legacyKey = entry.account_pool
+      ? `${agentId}::${entry.account_pool}::${entry.account_id || 'pool'}`
+      : `${agentId}::${entry.account_id}`;
+    state.agents[legacyKey] = { ...be, legacy_route_model: entry.model || null };
+  }
 }
 
 function publicChain(chain = []) {
@@ -964,6 +1034,7 @@ function getQuotaStatus(args) {
   if (CONFIG_ERROR) return { error: CONFIG_ERROR };
   STATE = ensureConfiguredAgentStates(loadState());
   const targetAgent = args?.agent;
+  const now = Date.now();
   const live = [];
   for (const [agentId, def] of Object.entries(CONFIG.agents)) {
     if (def.role === 'orchestrator' || def.role === 'pm') continue;
@@ -971,8 +1042,8 @@ function getQuotaStatus(args) {
     const first = def.chain?.[0] || {};
     const key = accountStateKey(agentId, first);
     const chainLength = def.chain?.length || 1;
-    const known = STATE.agents[key] || {};
-    const current = {
+    const known = routeAvailability(STATE, agentId, first, now) || {};
+    let current = {
       ...newAvailabilityState(agentId, first, chainLength),
       ...known,
       agent: agentId,
@@ -982,6 +1053,20 @@ function getQuotaStatus(args) {
       model: first.model || null,
       chain_length: chainLength,
     };
+    // Merge shared account_health: an alias on the same physical route inherits
+    // the route's health even when the alias itself has no personal history.
+    const sharedHealth = applicableHealth(STATE, first, { routeId: `${agentId}:0`, now });
+    if (sharedHealth) {
+      current = {
+        ...current,
+        state: sharedHealth.verdict === 'DEAD' ? 'DEAD' : 'COOLDOWN',
+        last_verdict: sharedHealth.verdict,
+        cooldown_until: sharedHealth.expires_at,
+        dead_until: sharedHealth.verdict === 'DEAD' ? sharedHealth.expires_at : current.dead_until,
+        reset_eta: sharedHealth.reset_at || null,
+        shared_health: sharedHealth,
+      };
+    }
     if (current.state === 'COOLDOWN' && !shouldSkipKnownState(current)) {
       live.push({
         ...current,
@@ -1005,7 +1090,11 @@ function getQuotaStatus(args) {
     }
   }
   if (targetAgent && live.length === 0) return { error: `Agent ${targetAgent} not found in config` };
-  return { agents: live };
+  const shared_health = Object.values(STATE.account_health || {}).filter(row => {
+    const expiry = Date.parse(row.expires_at || '');
+    return Number.isFinite(expiry) && expiry > now;
+  });
+  return { agents: live, shared_health, health_schema: STATE.health_schema || 1 };
 }
 
 // ─── buildOverriddenChain ─────────────────────────────────────────────────────
@@ -1095,6 +1184,25 @@ export async function operatingPlan(args, { quotaProvider = liveQuotaProvider, r
     locks: leases.snapshot() });
 }
 
+function persistEmptySchedule(taskId, cwd, agent, managedRoute, overrideApplied, schedule) {
+  const result = {
+    status: 'WAITING_FOR_SUCCESSOR', operating_route: managedRoute, verdict: null, task_id: taskId,
+    agent, vendor_used: null, account_id_used: null, account_pool: null,
+    model_used: null, requested_model: null, resolved_model: null, model_resolution: null,
+    executed: false, executed_model: null, executed_account: null,
+    final_attempt_status: 'WAITING_FOR_SUCCESSOR', skipped_all: true, effort_used: null,
+    override_applied: overrideApplied, effective_chain: [], candidate_exclusions: schedule.exclusions,
+    chain_attempts: [], next_retry_at: null,
+  };
+  const persisted = updateTaskState(taskId, current => isKillProtected(current)
+    ? current
+    : { ...current, status: result.status, cwd, agent, phase: 'COMPLETED',
+        created_ts: current.created_ts || new Date().toISOString(),
+        updated_ts: new Date().toISOString(), ended_ts: new Date().toISOString(),
+        result, chain_attempts: [] });
+  return isKillProtected(persisted) ? (persisted.result || { status: persisted.status, task_id: taskId }) : result;
+}
+
 export async function delegateTask(args) {
   if (CONFIG_ERROR) return { error: CONFIG_ERROR };
   if (isPmAgent(args?.agent)) return pmRouteRequired();
@@ -1107,8 +1215,10 @@ export async function delegateTask(args) {
   const def = CONFIG.agents[agent];
   if (!def) return { error: `Agent '${agent}' is not defined in config` };
   let managedRoute = null;
+  let pmSession = null;
   if (args.pm_session_id) {
     const session = resolvePmSession(PM_STATE_DIR, args.pm_session_id);
+    pmSession = session;
     if (!session || resolve(session.cwd) !== resolve(cwd)) return { error: 'PM session workspace mismatch' };
     const plan = await operatingPlan(args);
     managedRoute = plan.workers?.find(worker => worker.agent === agent && worker.status === 'ready');
@@ -1140,6 +1250,8 @@ export async function delegateTask(args) {
   });
   if (overrideResult.error) return { error: overrideResult.error };
   let { effectiveChain, overrideApplied } = overrideResult;
+  if (args.model) effectiveChain = effectiveChain.filter(entry => entry.model === args.model);
+  if (args.vendor) effectiveChain = effectiveChain.filter(entry => entry.vendor === normalizeVendor(args.vendor));
   if (managedRoute) {
     effectiveChain = [effectiveChain[0]];
     if (managedRoute.account && !managedRoute.reserve) {
@@ -1151,6 +1263,29 @@ export async function delegateTask(args) {
     effectiveChain = [effectiveChain[0]];
   }
 
+  STATE = ensureConfiguredAgentStates(loadState());
+  let telemetry = {};
+  const hasTeamcodexCandidate = Object.values(CONFIG.agents).some(candidate => candidate.chain?.some(entry => entry.vendor === 'codex' && entry.account_pool === 'teamcodex'));
+  if (hasTeamcodexCandidate) {
+    try { telemetry = await liveQuotaProvider(); } catch { telemetry = {}; }
+  }
+  const schedule = buildCandidateSchedule({
+    requestedAgent: agent,
+    requestedTier: Number(args.tier ?? 0),
+    requestedChain: effectiveChain,
+    agents: CONFIG.agents,
+    state: STATE,
+    telemetry,
+    now: args.now ? Date.parse(args.now) : Date.now(),
+    activePmAccount: pmSession?.active_account || null,
+    primaryPmAccount: pmSession?.active_account || CONFIG.pm_primary_account || resolvePmPrimaryAccount(CONFIG.agents, CONFIG.teamcodex?.pm_primary_account || null),
+    explicitVendor: args.vendor ? normalizeVendor(args.vendor) : null,
+    explicitModel: args.model || null,
+    explicitEffort: args.effort || null,
+    singleTierOnly: Boolean(args.__single_tier_only),
+  });
+  effectiveChain = schedule.candidates;
+
   // Resolve timeouts from config (0 means unlimited)
   const cfgTimeouts = CONFIG.timeouts || {};
   const timerOpts = {
@@ -1160,6 +1295,7 @@ export async function delegateTask(args) {
 
   const taskId = args.__task_id || newTaskId();
   const sessionId = taskId.replace(/[^a-zA-Z0-9_-]/g, '');
+  if (effectiveChain.length === 0) return persistEmptySchedule(taskId, cwd, agent, managedRoute, overrideApplied, schedule);
   const initialState = updateTaskState(taskId, current => isKillProtected(current)
     ? current
     : {
@@ -1179,12 +1315,13 @@ export async function delegateTask(args) {
   let last = null;
   let lastActualEntryOut = null;
   let continuation = null;
-  let continuationUsed = false;
 
   for (let i = 0; i < effectiveChain.length; i++) {
     const entry = effectiveChain[i];
-    const globalTierIdx = Number(args.tier ?? 0) + i;
-    log(`chain[${globalTierIdx}] ${agent} vendor=${entry.vendor} model=${entry.model || '(default)'}`);
+    const candidateAgent = entry.candidate_agent || agent;
+    const globalTierIdx = entry.candidate_tier ?? (Number(args.tier ?? 0) + i);
+    const routeId = `${candidateAgent}:${globalTierIdx}`;
+    log(`chain[${globalTierIdx}] ${candidateAgent} vendor=${entry.vendor} model=${entry.model || '(default)'}`);
     const now = args.now ? new Date(args.now) : (process.env.AA_NOW ? new Date(process.env.AA_NOW) : new Date());
     if (isSunset(entry, now)) {
       const verdict = 'SUNSET';
@@ -1217,39 +1354,23 @@ export async function delegateTask(args) {
         escaped: false,
         escape_detail: null,
       });
-      last = { taskId, status, verdict, entry, out, agent };
+      last = { taskId, status, verdict, entry, out, agent: candidateAgent };
       updateState(state => {
-        updateAgentState(agent, entry, verdict, null, state, exitReason);
+        updateAgentState(candidateAgent, entry, verdict, null, state, exitReason);
       });
       chainAttempts.at(-1).process_started = false;
       log(`chain[${globalTierIdx}] ${agent} sunset_after reached, stopping chain without fallback`);
       break;
     }
 
-    const stateKey = accountStateKey(agent, entry);
-    let knownState = STATE.agents?.[stateKey];
-    const dvStateExpirable = s => s?.state === 'COOLDOWN' || s?.state === 'DEAD';
-    if (dvStateExpirable(knownState) && !shouldSkipKnownState(knownState, now)) {
-      updateState(state => {
-        const expired = state.agents?.[stateKey];
-        if (dvStateExpirable(expired) && !shouldSkipKnownState(expired, now)) {
-          expired.state = expired.state === 'DEAD' ? 'UNKNOWN' : 'AVAILABLE';
-          expired.cooldown_until = null;
-          expired.reset_eta = null;
-          expired.dead_until = null;
-        }
-      });
-      knownState = STATE.agents?.[stateKey];
-    }
-    const managedReserve = managedRoute && /luna/i.test(entry.model || '')
-      && (managedRoute.reserve || chainAttempts.at(-1)?.verdict === 'QUOTA_EXHAUSTED');
-    if (shouldSkipKnownState(knownState, now) && !(managedReserve && knownState.last_verdict === 'QUOTA_EXHAUSTED')) {
+    const knownState = freshRouteAvailability(candidateAgent, entry, now.getTime());
+    if (shouldSkipKnownState(knownState, now)) {
       const verdict = knownState.state === 'DEAD' ? 'DEAD' : knownState.state === 'SUNSET' ? 'SUNSET' : 'QUOTA_EXHAUSTED';
       const status = verdictToStatus(verdict);
       const skippedContinuation = continuation
         && entry.vendor === 'codex'
         && entry.account_pool === 'teamcodex'
-        && entry.account_id !== continuation.accountId
+        && (entry.account_id !== continuation.accountId || modelFamily(entry) !== continuation.family)
         && resolve(continuation.worktree) !== resolve(cwd)
         ? continuation
         : null;
@@ -1270,6 +1391,10 @@ export async function delegateTask(args) {
       };
       chainAttempts.push({
         tier_index: globalTierIdx,
+        source_agent: candidateAgent,
+        source_tier: globalTierIdx,
+        successor_order: entry.successor_order ?? i,
+        candidate_origin: entry.candidate_origin || 'requested_chain',
         vendor: entry.vendor,
         account_id: entry.account_id || null,
         account_pool: entry.account_pool || null,
@@ -1291,10 +1416,11 @@ export async function delegateTask(args) {
           continuation_owner_to: entry.account_id,
           continuation_same_worktree: true,
           source_process_terminated: skippedContinuation.sourceProcessTerminated,
+          continuation_generation: skippedContinuation.generation,
         } : {}),
       });
       chainAttempts.at(-1).process_started = false;
-      last = { taskId, status, verdict, entry, out, agent };
+      last = { taskId, status, verdict, entry, out, agent: candidateAgent };
       log(`skip unavailable chain[${globalTierIdx}], trying next tier`);
       continue;
     }
@@ -1331,6 +1457,10 @@ export async function delegateTask(args) {
         };
         const chainAttempt = {
           tier_index: globalTierIdx,
+          source_agent: candidateAgent,
+          source_tier: globalTierIdx,
+          successor_order: entry.successor_order ?? i,
+          candidate_origin: entry.candidate_origin || 'requested_chain',
           vendor: entry.vendor,
           account_id: entry.account_id || null,
           account_pool: entry.account_pool || null,
@@ -1347,8 +1477,8 @@ export async function delegateTask(args) {
         };
         chainAttempts.push(chainAttempt);
         chainAttempt.process_started = false;
-        last = { taskId, status, verdict, entry, out, agent };
-        log(`chain[${globalTierIdx}] ${agent} account '${entry.account_id}' is locked, failing over`);
+        last = { taskId, status, verdict, entry, out, agent: candidateAgent };
+        log(`chain[${globalTierIdx}] ${candidateAgent} account '${entry.account_id}' is locked, failing over`);
         const willFailover = i < effectiveChain.length - 1;
         updateState(state => {
           const current = state.tasks[taskId] || {};
@@ -1367,20 +1497,52 @@ export async function delegateTask(args) {
       }
     }
 
+    if (shouldSkipKnownState(freshRouteAvailability(candidateAgent, entry, now.getTime()), now)) {
+      if (entry.account_id) unlockAccountId(entry.account_id, taskId);
+      i--;
+      continue;
+    }
+
     const continuingHere = continuation
       && entry.vendor === 'codex'
       && entry.account_pool === 'teamcodex'
-      && entry.account_id !== continuation.accountId
+      && (entry.account_id !== continuation.accountId || modelFamily(entry) !== continuation.family)
       && resolve(continuation.worktree) !== resolve(cwd)
       ? continuation
       : null;
     continuation = null;
     let out;
     try {
-      out = await dispatchChainEntry(entry, agent, task, cwd, sessionId, timerOpts, continuingHere);
+      if (continuingHere) {
+        if (!(await continuationSourceMatches(continuingHere))) {
+          out = {
+            result: { code: -1, stdout: '', stderr: 'CONTINUATION_BASE_MISMATCH', timedOut: false, idleTimedOut: false, ms: 0 },
+            worktree: continuingHere.worktree, branch: continuingHere.branch,
+            verdict: { verdict: 'FAILED', reason: 'CONTINUATION_BASE_MISMATCH', reset_hint: null },
+            diffInfo: await computeDiff(continuingHere.worktree, continuingHere.baseCommit), rawTail: 'CONTINUATION_BASE_MISMATCH',
+            baseCommit: continuingHere.baseCommit, escaped: false, escapeDetail: null, process_started: false,
+          };
+        } else {
+          out = await dispatchChainEntry(entry, candidateAgent, task, cwd, sessionId, timerOpts, continuingHere);
+        }
+      } else {
+        out = await dispatchChainEntry(entry, candidateAgent, task, cwd, sessionId, timerOpts, null);
+      }
+      if (out?.process_started && ['QUOTA_EXHAUSTED', 'RATE_LIMITED'].includes(out.verdict.verdict)
+        && Number.isInteger(out.result.code) && !out.result.timedOut && !out.result.idleTimedOut && out.worktree && out.baseCommit && !out.escaped) {
+        out.sourceSnapshot = await captureContinuationSource(out.worktree, out.baseCommit);
+      }
     } finally {
-      if (entry.account_id) {
-        unlockAccountId(entry.account_id, taskId);
+      try {
+        if (out) updateState(state => {
+          updateAgentState(candidateAgent, entry, out.verdict.verdict, out.verdict.reset_hint, state, out.verdict.reason);
+          const personal = state.agents[accountStateKey(candidateAgent, entry)];
+          if (personal) personal.health_managed = out.process_started === true;
+          recordHealth(state, { entry, scope: out.verdict.quota_scope, routeId, verdict: out.verdict.verdict,
+            resetHint: out.verdict.reset_hint, reason: out.verdict.reason, processStarted: out.process_started === true });
+        });
+      } finally {
+        if (entry.account_id) unlockAccountId(entry.account_id, taskId);
       }
     }
     const verdict = out.verdict.verdict;
@@ -1388,6 +1550,10 @@ export async function delegateTask(args) {
 
     const chainAttempt = {
       tier_index: globalTierIdx,
+      source_agent: candidateAgent,
+      source_tier: globalTierIdx,
+      successor_order: entry.successor_order ?? i,
+      candidate_origin: entry.candidate_origin || 'requested_chain',
       vendor: entry.vendor,
       account_id: entry.account_id || null,
       account_pool: entry.account_pool || null,
@@ -1408,6 +1574,7 @@ export async function delegateTask(args) {
         continuation_owner_to: entry.account_id,
         continuation_same_worktree: Boolean(out.worktree) && resolve(out.worktree) === resolve(continuingHere.worktree),
         source_process_terminated: continuingHere.sourceProcessTerminated,
+        continuation_generation: continuingHere.generation,
       } : {}),
     };
     chainAttempt.process_started = out.process_started === true;
@@ -1415,7 +1582,6 @@ export async function delegateTask(args) {
 
     const willFailover = status !== 'SUCCESS' && shouldFailover(verdict) && i < effectiveChain.length - 1;
     updateState(state => {
-      updateAgentState(agent, entry, verdict, out.verdict.reset_hint, state, out.verdict.reason);
       const current = state.tasks[taskId] || {};
       const terminal = isKillProtected(current);
       if (terminal) return;
@@ -1430,14 +1596,14 @@ export async function delegateTask(args) {
       };
     });
 
-    last = { taskId, status, verdict, entry, out, agent };
+    last = { taskId, status, verdict, entry, out, agent: candidateAgent };
     if (chainAttempt.process_started) lastActualEntryOut = { entry, out };
 
     const nextEntry = effectiveChain[i + 1];
     const sourceProcessTerminated = Number.isInteger(out.result.code)
       && !out.result.timedOut
       && !out.result.idleTimedOut;
-    const canContinueQuota = verdict === 'QUOTA_EXHAUSTED'
+    const canContinueQuota = ['QUOTA_EXHAUSTED', 'RATE_LIMITED'].includes(verdict)
       && sourceProcessTerminated
       && !out.escaped
       && out.worktree
@@ -1449,7 +1615,7 @@ export async function delegateTask(args) {
       && nextEntry?.vendor === 'codex'
       && nextEntry?.account_pool === 'teamcodex'
       && nextEntry?.account_id
-      && nextEntry.account_id !== entry.account_id
+      && (nextEntry.account_id !== entry.account_id || modelFamily(nextEntry) !== modelFamily(entry))
       && !isSunset(nextEntry, now);
     if (canContinueQuota) {
       Object.assign(chainAttempt, {
@@ -1458,8 +1624,13 @@ export async function delegateTask(args) {
         continuation_owner_from: entry.account_id,
         continuation_owner_to: nextEntry.account_id,
         source_process_terminated: true,
+        continuation_generation: (continuingHere?.generation || 0) + 1,
       });
+      const sourceSnapshot = out.sourceSnapshot;
+      chainAttempt.source_snapshot = sourceSnapshot;
       continuation = {
+        snapshot: sourceSnapshot,
+        verdict,
         worktree: out.worktree,
         branch: out.branch,
         baseCommit: out.baseCommit,
@@ -1467,13 +1638,14 @@ export async function delegateTask(args) {
         tierIndex: globalTierIdx,
         accountId: entry.account_id,
         model: entry.model || null,
+        family: modelFamily(entry),
+        generation: (continuingHere?.generation || 0) + 1,
         sourceProcessTerminated: true,
       };
-      continuationUsed = true;
     }
 
     if (status === 'SUCCESS') break;
-    if (managedRoute ? verdict !== 'QUOTA_EXHAUSTED' : !shouldFailover(verdict)) break;
+    if (managedRoute ? !['QUOTA_EXHAUSTED', 'RATE_LIMITED'].includes(verdict) : !shouldFailover(verdict)) break;
     if (i < effectiveChain.length - 1) {
       log(`failover: ${verdict} on chain[${globalTierIdx}], trying chain[${globalTierIdx + 1}]`);
     }
@@ -1483,12 +1655,13 @@ export async function delegateTask(args) {
 
   const { out: terminalOut, status: terminalStatus, verdict: terminalVerdict, entry } = last;
   const out = !terminalOut.worktree && lastActualEntryOut ? lastActualEntryOut.out : terminalOut;
-  const status = (continuationUsed || out === lastActualEntryOut?.out) && terminalVerdict === 'QUOTA_EXHAUSTED' && out.diffInfo.files.length > 0
-    ? 'PARTIAL'
-    : terminalStatus;
-  updateTaskState(taskId, current => isKillProtected(current)
+  const waitable = ['QUOTA_EXHAUSTED', 'RATE_LIMITED', 'ACCOUNT_LOCKED', 'DEAD'].includes(terminalVerdict)
+    && chainAttempts.every(attempt => attempt.skipped || ['QUOTA_EXHAUSTED', 'RATE_LIMITED', 'ACCOUNT_LOCKED', 'DEAD'].includes(attempt.verdict));
+  const status = waitable ? 'WAITING_FOR_SUCCESSOR' : terminalStatus;
+  const preFinalState = updateTaskState(taskId, current => isKillProtected(current)
     ? current
     : { ...current, phase: 'FINALIZING', heartbeat_ts: new Date().toISOString(), updated_ts: new Date().toISOString() });
+  if (isKillProtected(preFinalState)) return preFinalState.result || { status: preFinalState.status, task_id: taskId };
   const escapedAttempts = chainAttempts.filter(attempt => attempt.escaped);
   const escaped = escapedAttempts.length > 0;
   const escapeDetail = escapedAttempts.map(attempt => attempt.escape_detail).filter(Boolean).join(' ');
@@ -1528,7 +1701,11 @@ export async function delegateTask(args) {
     skipped_all: chainAttempts.length > 0 && chainAttempts.every(a => a.skipped === true || a.verdict === 'SUNSET' || a.verdict === 'ACCOUNT_LOCKED'),
     effort_used: identityEntry?.effort || null,
     override_applied: overrideApplied,
-    effective_chain: publicChain(effectiveChain).map((e, i) => ({ tier_index: Number(args.tier ?? 0) + i, ...e })),
+    effective_chain: publicChain(effectiveChain).map((e, i) => ({ tier_index: e.candidate_tier ?? (Number(args.tier ?? 0) + i), ...e })),
+    candidate_exclusions: schedule.exclusions,
+    next_retry_at: status === 'WAITING_FOR_SUCCESSOR'
+      ? nextRetryAt(effectiveChain.map(candidate => applicableHealth(loadState(), candidate)))
+      : null,
     review_only_warning: def.review_only
       ? `WARNING: agent '${agent}' is marked review_only. Source-modification tasks should not be delegated here.`
       : undefined,
@@ -1551,13 +1728,13 @@ export async function delegateTask(args) {
     raw_tail: out.rawTail,
     note: `${escaped ? 'WARNING: 격리 이탈 감지: 코더 실행 중 dest main 이 변경됨. ' : ''}${status === 'SUCCESS'
       ? 'Task completed. Review file_diff, then run merge_cmd (aa-recover) to keep isolated changes.'
-      : status === 'PARTIAL'
-        ? 'All continuation tiers exhausted quota. Partial changes are preserved in the original isolated worktree.'
+      : status === 'WAITING_FOR_SUCCESSOR'
+        ? 'No eligible successor remained after one bounded pass. Partial work and retry evidence are preserved.'
         : chainAttempts.length > 1
         ? `All ${chainAttempts.length} chain tiers failed. See chain_attempts for details.`
         : 'Task failed. Inspect raw_tail and exit_reason for details.'}`,
   };
-  updateTaskState(taskId, current => isKillProtected(current)
+  const finalizedTask = updateTaskState(taskId, current => isKillProtected(current)
     ? current
     : {
       ...current,
@@ -1575,6 +1752,9 @@ export async function delegateTask(args) {
       author_requested_model: finalModelFields.requested_model,
       author_model_resolution: finalModelFields.model_resolution,
     });
+  if (isKillProtected(finalizedTask)) {
+    return finalizedTask.result || { status: finalizedTask.status, task_id: taskId };
+  }
   return result;
 }
 
@@ -2384,11 +2564,12 @@ export function selectReviewRoute({
   const candidates = [];
   for (const [agentId, def] of Object.entries(config.agents)) {
     if (agentId === config.entry) continue;
+    if (def.disabled === true || def.enabled === false) continue;
     if (def.role === 'orchestrator' || def.role === 'pm') continue;
     const chain = def.chain || [];
     for (let tIdx = 0; tIdx < chain.length; tIdx++) {
       const tierEntry = chain[tIdx];
-      if (isSunset(tierEntry)) continue;
+      if (isSunset(tierEntry) || tierEntry.disabled === true || tierEntry.enabled === false) continue;
       const tierId = reviewIdentity(tierEntry);
       candidates.push({
         agent: agentId,
@@ -2404,8 +2585,8 @@ export function selectReviewRoute({
   }
 
   const availableCandidates = candidates.filter(c => {
-    const key = accountStateKey(c.agent, c.rawEntry);
-    const agentState = state?.agents?.[key]?.state || state?.agents?.[c.agent]?.state || 'AVAILABLE';
+    const availability = routeAvailability(state || {}, c.agent, c.rawEntry);
+    const agentState = availability?.state || state?.agents?.[c.agent]?.state || 'AVAILABLE';
     return agentState === 'AVAILABLE';
   });
 

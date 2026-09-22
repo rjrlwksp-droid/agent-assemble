@@ -8,6 +8,8 @@
 
 `2ccb1e4`와 `7e83c83`에서 429 분류, 잘못된 quota/auth 판정, DEAD 만료, 실행 여부 보고와 부분 산출물 보존을 수정했다. 최종 QA는 227개 중 226개 통과·기존 skip 1개이며, 수정 후 실제 Codex 2 실행도 성공했다. [최종 수정·검증 기록](2026-09-22-quota-false-positive-resolution.md)에 근거와 남은 P1 범위를 정리했다. 아래 코드 위치와 관측은 수정 전 조사 시점의 기록이다.
 
+P1 구현 후보에서는 provider/pool/account/scope/model-family 공유 health와 등록 worker 간 bounded successor scheduler를 추가했다. 일반 429는 계속 `RATE_LIMITED`이며 quota health를 만들지 않는다. 상세 계약과 fake-provider 검증 범위는 [P1 구현 기록](2026-09-22-quota-successor-p1.md)에 정리했다. 이 문단은 후보 구현 기록이며 PM의 독립 검증·통합 또는 운영 배포를 뜻하지 않는다.
+
 대상: `C:\Users\허동호\AA` (`HEAD 3250976e5b1c07db88f99be9df5512eaeac2e984`)
 
 목적: 한 계정·모델의 실패 뒤 다음 실행이 자연스럽게 이어지지 않는 원인을 고정하고 개선 순서를 정한다.

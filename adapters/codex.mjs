@@ -15,7 +15,8 @@ import {
   RESET_RE,
   stripAnsi,
   buildErrorRegion,
-} from './error-classifier.mjs';
+} from './error-classifier.mjs?v=p1-scope-20260922';
+import { extractQuotaScope } from './quota-scope.mjs';
 import {
   runProc,
   createWorktree,
@@ -169,6 +170,7 @@ export function classifyCodexDirect(res, diffInfo, options = {}) {
       verdict: 'QUOTA_EXHAUSTED',
       reason: 'codex quota marker detected',
       reset_hint: m ? m[1].trim() : null,
+      quota_scope: extractQuotaScope(errorRegion),
     };
   }
   if (RATE_LIMITED_RE.test(errorRegion)) {

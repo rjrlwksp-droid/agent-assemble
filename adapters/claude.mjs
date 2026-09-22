@@ -13,7 +13,8 @@ import {
   RESET_RE,
   stripAnsi,
   buildErrorRegion,
-} from './error-classifier.mjs';
+} from './error-classifier.mjs?v=p1-scope-20260922';
+import { extractQuotaScope } from './quota-scope.mjs';
 import {
   runProc,
   createWorktree,
@@ -54,6 +55,7 @@ export function classifyClaude(res, diffInfo) {
       verdict: 'QUOTA_EXHAUSTED',
       reason: 'claude quota marker detected',
       reset_hint: m ? m[1].trim() : null,
+      quota_scope: extractQuotaScope(errorRegion),
     };
   }
   if (RATE_LIMITED_RE.test(errorRegion)) return { verdict: 'RATE_LIMITED', reason: 'claude rate limited (429)', reset_hint: null };

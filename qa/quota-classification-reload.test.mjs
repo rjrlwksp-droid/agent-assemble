@@ -58,3 +58,31 @@ test('codex/claude classifier reload survives a stale cached pre-fix agy.mjs mod
     assert.equal(r.verdict, 'TRANSIENT', `${r.name} classifier must reload with current behavior (got ${r.verdict}), not throw or fall back to stale cached agy.mjs exports`);
   }
 });
+
+test('runtime dependency imports bypass warmed pre-P1 disabled policy', async () => {
+  const { readFileSync } = await import('node:fs');
+  const root = mkdtempSync(join(tmpdir(), 'aa-p1-runtime-regress-'));
+  for (const file of ['core/operating-model.mjs','adapters/effort-policy.mjs','pm-relay/quota-adapter.mjs']) {
+    mkdirSync(dirname(join(root,file)),{recursive:true});
+    writeFileSync(join(root,file),execFileSync('git',['-C',REPO_ROOT,'show',`33b5986:${file}`],{windowsHide:true}));
+  }
+  mkdirSync(join(root,'quota-widget'));
+  writeFileSync(join(root,'quota-widget/server.mjs'),'export const normalizeStatus=x=>x, normalizeResetTimestamp=x=>x, normalizeAccountName=x=>x;');
+  writeFileSync(join(root,'pm-relay/state.mjs'),'export const ACCOUNTS=["codex-1","codex-2","codex-3","codex-4"];');
+  await import(pathToFileURL(join(root,'core/operating-model.mjs')).href);
+  await import(pathToFileURL(join(root,'pm-relay/quota-adapter.mjs')).href);
+  for(const file of ['core/operating-model.mjs','core/account-health.mjs','core/candidate-scheduler.mjs','pm-relay/quota-adapter.mjs']) copyFileSync(join(REPO_ROOT,file),join(root,file));
+  const source=readFileSync(join(REPO_ROOT,'aa-impl.mjs'),'utf8');
+  const dependency=name=>{
+    const spec=[...source.matchAll(/from\s+['"]([^'"]+)['"]/g)].map(x=>x[1]).find(x=>x.includes(name));
+    assert.ok(spec); return import(new URL(spec,pathToFileURL(join(root,'aa-impl.mjs'))).href);
+  };
+  const operating=await dependency('core/operating-model.mjs'), quota=await dependency('pm-relay/quota-adapter.mjs');
+  const scheduler=await import(pathToFileURL(join(root,'core/candidate-scheduler.mjs')).href);
+  const now=Date.now(),sample={source:'offline',observed_at:new Date(now).toISOString(),status:'disabled'};
+  assert.equal(operating.quotaState(sample,now).status,'disabled');
+  assert.equal(quota.mapStatusToTelemetry({accounts:[{name:'Codex 1',enabled:false}]},'offline',sample.observed_at)['codex-1'].status,'disabled');
+  const entry={vendor:'codex',account_pool:'teamcodex',account_id:'codex-1',model:'gpt-5.6-sol'};
+  const plan=scheduler.buildCandidateSchedule({requestedAgent:'a',requestedChain:[entry],agents:{a:{role:'worker',chain:[entry]}},state:{},telemetry:{'codex-1':sample},now});
+  assert.equal(plan.candidates.length,0); assert.ok(plan.exclusions.some(x=>x.reason==='fresh telemetry disabled'));
+});

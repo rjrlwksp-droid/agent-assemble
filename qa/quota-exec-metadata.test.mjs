@@ -182,7 +182,7 @@ test('real quota failure on tier 1 followed by known-state skip on tier 2 preser
     assert.equal(calls.length, 1, 'only tier 1 (codex-exm2) actually spawned a process');
     assert.equal(calls[0].account, 'codex-exm2');
 
-    assert.equal(result.status, 'PARTIAL');
+    assert.equal(result.status, 'WAITING_FOR_SUCCESSOR');
     assert.equal(result.verdict, 'QUOTA_EXHAUSTED');
     assert.equal(result.executed, true, 'tier 1 was an actual attempt, so executed must be true even though the chain ends on a skip');
     assert.equal(result.executed_model, 'gpt-5.6-sol');

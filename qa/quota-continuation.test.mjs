@@ -208,7 +208,8 @@ test('explicit TeamCodex quota continues in-place, preserves partial work, and k
       agent: 'coder-cx-2', cwd: exhaustedRepo, task: 'MODE_ALL_EXHAUSTED_9173: preserve partial work',
     });
     results.push([exhaustedRepo, exhausted]);
-    assert.equal(exhausted.status, 'PARTIAL');
+    assert.equal(exhausted.status, 'WAITING_FOR_SUCCESSOR');
+    assert.equal(typeof exhausted.next_retry_at, 'string');
     assert.equal(exhausted.verdict, 'QUOTA_EXHAUSTED');
     assert.notEqual(exhausted.status, 'SUCCESS');
     assert.equal(existsSync(join(exhausted.worktree, 'A.txt')), true);

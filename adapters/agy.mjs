@@ -24,7 +24,8 @@ import {
   RESET_RE,
   stripAnsi,
   buildErrorRegion,
-} from './error-classifier.mjs';
+} from './error-classifier.mjs?v=p1-scope-20260922';
+import { extractQuotaScope } from './quota-scope.mjs';
 
 // Re-exported for backward compatibility: other modules (tests, agy.mjs
 // consumers) import these regexes and helpers directly from this file. The
@@ -283,6 +284,7 @@ export function classifyAgy(result, diffInfo) {
       verdict: 'QUOTA_EXHAUSTED',
       reason: 'agy quota/capacity marker detected',
       reset_hint: match ? match[1].trim() : null,
+      quota_scope: extractQuotaScope(errorRegion),
     };
   }
   if (TRANSIENT_RE.test(errorRegion)) {

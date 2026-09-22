@@ -75,7 +75,8 @@ export function mapStatusToTelemetry(status, source, observedAt = null) {
   const telemetry = {};
   for (const account of status?.accounts || []) {
     const id = DISPLAY_TO_ACCOUNT[account?.name];
-    if (!id || !ACCOUNTS.includes(id) || !account.enabled) continue;
+    if (!id || !ACCOUNTS.includes(id)) continue;
+    if (account.enabled === false) { telemetry[id] = { source, observed_at, status: 'disabled' }; continue; }
     const health = STATUS[account.status] || 'unavailable';
     const remaining_5h = account.quota?.unified5h;
     const remaining_7d = account.quota?.unified7d;
@@ -94,7 +95,9 @@ function mapOrdinary(statusPayload, quotaPayload, source) {
   for (let index = 0; index < statusPayload.accounts.length; index++) {
     const account = statusPayload.accounts[index];
     const id = statusIds[index];
-    if (account?.enabled !== true || !ACCOUNTS.includes(id)) continue;
+    if (!ACCOUNTS.includes(id)) continue;
+    if (account?.enabled === false) { telemetry[id] = { source, observed_at: sourceTimestamp(statusPayload, quotaPayload, quotaById.get(id)), status: 'disabled' }; continue; }
+    if (account?.enabled !== true) continue;
     const health = STATUS[account.status] || 'unavailable';
     const quotaAccount = quotaById.get(id);
     const ordinary = ordinaryObservation(quotaAccount);

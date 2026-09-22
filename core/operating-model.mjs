@@ -26,7 +26,7 @@ export function quotaState(sample, now = Date.now(), maxAgeMs = 60_000) {
   if (!sample || !sample.source || !Number.isFinite(Date.parse(sample.observed_at))) return unavailable('missing observation provenance');
   const age = now - Date.parse(sample.observed_at);
   if (age < 0 || age > maxAgeMs) return unavailable('stale or future observation');
-  if (['account_locked', 'rate_limited', 'connection_failed', 'quota_exhausted'].includes(sample.status)) {
+  if (['disabled', 'account_locked', 'rate_limited', 'connection_failed', 'quota_exhausted'].includes(sample.status)) {
     return { status: sample.status, remaining: sample.status === 'quota_exhausted' ? 0 : null };
   }
   if (sample.status !== 'healthy') return unavailable('health unavailable');
@@ -57,7 +57,7 @@ export function planWorkers({ agents, current, telemetry = {}, availability = {}
   if (!PM_ACCOUNTS.includes(current)) return { status: 'unavailable', reason: 'active PM identity required', workers: [] };
   const workers = [];
   for (const account of PM_ACCOUNTS.filter(id => id !== current)) {
-    const found = Object.entries(agents).find(([, def]) => def.role === 'worker' && !def.review_only && def.chain?.[0]?.account_id === account);
+    const found = Object.entries(agents).find(([, def]) => def.role === 'worker' && !def.review_only && def.enabled !== false && !def.disabled && def.chain?.[0]?.account_id === account);
     if (!found) { workers.push({ account, status: 'unavailable', reason: 'slot not registered' }); continue; }
     const [agent, def] = found;
     const lock = locks[account];
@@ -65,7 +65,7 @@ export function planWorkers({ agents, current, telemetry = {}, availability = {}
     const observation = quotaState(telemetry[account], now);
     const reserve = observation.status === 'quota_exhausted';
     const entries = def.chain.filter(entry => entry.vendor === 'codex' && entry.account_id === account
-      && isLunaModel(entry) === reserve);
+      && entry.enabled !== false && !entry.disabled && isLunaModel(entry) === reserve);
     const entry = entries[contract.difficulty >= 4 ? entries.length - 1 : 0];
     const routeAllowed = observation.status === 'healthy' || reserve;
     if (!routeAllowed || !entry) {

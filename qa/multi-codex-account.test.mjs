@@ -54,11 +54,11 @@ test('Codex 1/2/3 expose independent live quota without codex_home leakage', asy
     const hierarchy = await handleToolCall('aa_hierarchy');
     const quota = await handleToolCall('aa_quota');
     assert.deepEqual(quota.agents.map((item) => item.account_id), ['codex-1', 'codex-2', 'codex-3']);
-    assert.deepEqual(quota.agents.map((item) => item.state), ['COOLDOWN', 'AVAILABLE', 'AVAILABLE']);
+    assert.deepEqual(quota.agents.map((item) => item.state), ['AVAILABLE', 'AVAILABLE', 'AVAILABLE'], 'legacy cooldown for another model is not promoted to current-family health');
     assert.equal(quota.agents[0].model, 'gpt-5.6-terra');
     assert.equal(quota.agents[0].chain_length, 1);
     assert.equal(quota.agents[0].reset_eta, null, 'relative reset hints are not exposed as a current ETA');
-    assert.equal(quota.agents[0].reset_hint, '30m');
+    assert.equal(quota.agents[0].reset_hint, undefined);
     assert.equal(quota.agents.some((item) => item.agent === 'obsolete'), false);
     const publicJson = JSON.stringify({ listed, hierarchy, quota });
     assert.equal(publicJson.includes('codex_home'), false);

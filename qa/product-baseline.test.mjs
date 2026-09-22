@@ -78,10 +78,12 @@ test('reads isolated availability states and has no persisted running work', { c
     assert.deepEqual(quota.agents.map(({ agent, state }) => [agent, state]), [
       ['worker-a', 'AVAILABLE'],
       ['worker-b', 'COOLDOWN'],
-      ['reviewer', 'DEAD'],
+      ['reviewer', 'AVAILABLE'],
     ]);
     assert.deepEqual(await handleToolCall('aa_quota', { agent: 'worker-b' }), {
       agents: [quota.agents[1]],
+      shared_health: [],
+      health_schema: 1,
     });
     assert.deepEqual(await handleToolCall('aa_status', {}), []);
     const persistedState = JSON.parse(fs.readFileSync(statePath, 'utf8'));

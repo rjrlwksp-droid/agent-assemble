@@ -1,3 +1,5 @@
+import { terminalEnvelope } from './quota-scope.mjs';
+
 // adapters/error-classifier.mjs — shared provider-error classification
 // primitives for agy/codex/claude adapters.
 //
@@ -19,7 +21,7 @@ export function stripAnsi(text) {
 // Bare "402" is NOT included: it matches any 3-digit substring (request ids,
 // ports, line numbers) with no relation to payment. Only genuine HTTP 402 /
 // "payment required" framing counts as quota evidence.
-export const QUOTA_RE = /usage limit reached|insufficient_quota|quota (?:depleted|exhausted|exceeded|reached)|credits? (?:depleted|exhausted|exceeded)|you'?ve hit your usage limit|payment required|\bhttp(?:\/(?:1(?:\.\d)?|2))?\s+402\b|requires_payment_method/i;
+export const QUOTA_RE = /usage limit reached|insufficient_quota|quota (?:depleted|exhausted|exceeded|reached)|credits? (?:depleted|exhausted|exceeded)|you[\u2019']?ve hit your usage limit|payment required|\bhttp(?:\/(?:1(?:\.\d)?|2))?\s+402\b|requires_payment_method/i;
 export const DEAD_RE  = /unauthorized|\b401\b|not logged in|please (?:re-?)?login|auth(?:entication)? (?:failed|required)/i;
 export const TRANSIENT_RE = /econnreset|etimedout|network|temporarily|\b503\b|\b502\b|overloaded|capacity/i;
 // Bare 429/"Too Many Requests"/"rate limit"/"rate_limit_exceeded" alone is not
@@ -39,13 +41,9 @@ const LOG_PREFIX_RE = /^(?:(?:\[\d{4}-\d\d-\d\d[^\]]*\]|\d{4}-\d\d-\d\d(?:[T ][^
 // They must not by themselves stand in for provider-availability evidence,
 // even if they also happen to carry an ERROR/WARN prefix.
 const TOOL_NAMESPACE_RE = /\b(?:mcp|rmcp|tool)(?:[-_][\w]+)?(?:::{1,2}[\w.-]+|:)/i;
-// A quoted "error" string (e.g. a structured `{"type":"error", ...}` payload)
-// is the CLI/tool self-labeling the line as an error event, the same kind of
-// explicit framing an "ERROR:" prefix provides for plain-text output.
-const QUOTED_ERROR_RE = /^\s*\{(?=[^\r\n]*"(?:type|event)"\s*:\s*"error\b)[^\r\n]*\}\s*$/i;
-
 function isFramedLine(line) {
-  return LOG_PREFIX_RE.test(line) || QUOTED_ERROR_RE.test(line);
+  if (LOG_PREFIX_RE.test(line)) return true;
+  try { return terminalEnvelope(JSON.parse(line)) !== null; } catch { return false; }
 }
 
 // Patterns that, elsewhere in this file or in the adapters, are treated as
@@ -83,7 +81,14 @@ function filterTerminalEvidence(text) {
   const kept = [];
   let inEcho = false;
   for (const raw of lines) {
-    const line = raw.trim();
+    let line = raw.trim();
+    if (/^[\[{]/.test(line) && !LOG_PREFIX_RE.test(line)) {
+      try {
+        const envelope = terminalEnvelope(JSON.parse(line));
+        if (!envelope) continue;
+        line = JSON.stringify(envelope);
+      } catch { continue; }
+    }
     if (!line) continue;
     if (ROLE_MARKER_RE.test(line)) { inEcho = true; continue; }
     if (inEcho) {
@@ -91,7 +96,7 @@ function filterTerminalEvidence(text) {
     }
     if (TOOL_NAMESPACE_RE.test(line)) continue;
     if (!isFramedLine(line) && !isValidUnframedEvidence(line)) continue;
-    kept.push(raw);
+    kept.push(line);
   }
   return kept.join('\n');
 }
@@ -111,3 +116,8 @@ export function buildErrorRegion(stdout, stderr, opts) {
   if (filteredStderr.trim()) return filteredStderr;
   return filterTerminalEvidence(tail(stdout));
 }
+
+// extractQuotaScope now lives in ./quota-scope.mjs (reload-safe); re-exported
+// here so a late-bound import of this symbol from error-classifier.mjs
+// observes the canonical behavior instead of a stale duplicate.
+export { extractQuotaScope } from './quota-scope.mjs';
