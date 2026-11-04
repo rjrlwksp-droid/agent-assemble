@@ -1,9 +1,6 @@
 ﻿# Assumptions (explicit, per AA Coder Charter):
-# - quota-widget/tray.ps1 does not exist in this worktree (only on an unmerged sibling branch);
-#   its API/logo drawing logic was read there for reuse and is reimplemented here standalone,
-#   without modifying or creating tray.ps1.
-# - "Existing files must not be modified" is honored: only this new file and docs/quota-widget.md change.
-# - Server contract (GET /api/status) is unchanged from quota-widget/server.mjs.
+# - A status response is authoritative for account membership only when ok is true and accounts is an array.
+# - Failed or malformed status responses retain the last known membership but render its quota unavailable.
 [CmdletBinding()]
 param(
     [string]$StatusUrl = 'http://127.0.0.1:3470/api/status',
@@ -19,7 +16,6 @@ Add-Type -AssemblyName System.Net.Http
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-$AccountCount = 4
 
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName System.Windows.Forms
@@ -117,16 +113,27 @@ function Get-DurationWindow {
 
 function ConvertTo-WidgetAccounts {
     param($Status)
+    if (-not (Test-AuthoritativeStatus $Status)) { return @() }
     $rawAccounts = @(Get-PropertyValue $Status 'accounts')
     $result = @()
-    foreach ($number in 1..$AccountCount) {
-        $expectedName = "Codex $number"
-        $account = $rawAccounts | Where-Object { (Get-PropertyValue $_ 'name') -eq $expectedName } | Select-Object -First 1
+    $seen = @{}
+    foreach ($account in $rawAccounts) {
+        $accountId = [string](Get-PropertyValue $account 'accountId')
+        $name = [string](Get-PropertyValue $account 'name')
+        $numberText = $null
+        if ($accountId -match '(?i)^codex-(\d+)$') { $numberText = $Matches[1] }
+        elseif ($name -match '(?i)^Codex\s+(\d+)$') { $numberText = $Matches[1] }
+        $number = 0
+        if ($null -eq $numberText -or -not [int]::TryParse($numberText, [ref]$number) -or $number -lt 1) { continue }
+        if ([string]::IsNullOrWhiteSpace($accountId)) { $accountId = "codex-$number" }
+        if ($seen.ContainsKey($accountId)) { continue }
+        $seen[$accountId] = $true
         $plan = Get-PropertyValue $account 'plan'
         if ([string]::IsNullOrWhiteSpace([string]$plan)) { $plan = $null }
         $result += [pscustomobject]@{
             Number = $number
-            Name = $expectedName
+            AccountId = $accountId
+            Name = if ([string]::IsNullOrWhiteSpace($name)) { "Codex $number" } else { $name }
             Plan = $plan
             FiveHour = Get-DurationWindow $account 300
             Weekly = Get-DurationWindow $account 10080
@@ -134,6 +141,14 @@ function ConvertTo-WidgetAccounts {
         }
     }
     return $result
+}
+
+function Test-AuthoritativeStatus {
+    param($Status)
+    if ($null -eq $Status -or (Get-PropertyValue $Status 'ok') -ne $true) { return $false }
+    $property = $Status.PSObject.Properties['accounts']
+    if ($null -eq $property -or $null -eq $property.Value -or $property.Value -is [string]) { return $false }
+    return $property.Value -is [System.Array]
 }
 
 function Get-Status {
@@ -234,7 +249,7 @@ function Format-Tooltip {
 
 function New-QuotaIconBitmap {
     param(
-        [ValidateRange(1, 4)][int]$AccountNumber,
+        [ValidateRange(1, 2147483647)][int]$AccountNumber,
         $WeeklyUsed,
         $FiveHourUsed
     )
@@ -311,7 +326,7 @@ function New-QuotaIconBitmap {
 
 function New-ScaledQuotaIconBitmap {
     param(
-        [ValidateRange(1, 4)][int]$AccountNumber,
+        [ValidateRange(1, 2147483647)][int]$AccountNumber,
         $WeeklyUsed,
         $FiveHourUsed,
         [int]$Size = 52
@@ -387,7 +402,8 @@ if ($PreviewPath) {
     $btnHeight = 20
     $gap = 10
     $padding = 8
-    $canvasWidth = $padding * 2 + $iconSize * $accounts.Count + $gap * ($accounts.Count - 1)
+    $layoutCount = [Math]::Max(1, $accounts.Count)
+    $canvasWidth = $padding * 2 + $iconSize * $layoutCount + $gap * ($layoutCount - 1)
     $canvasHeight = $padding * 2 + $iconSize + $btnHeight + 42
     $canvas = New-Object Drawing.Bitmap $canvasWidth, $canvasHeight
     $g = [Drawing.Graphics]::FromImage($canvas)
@@ -413,7 +429,7 @@ if ($PreviewPath) {
         $rect = New-Object Drawing.RectangleF $x, $btnY, $iconSize, $btnHeight
         $g.FillRectangle($btnBgBrush, $rect)
         $g.DrawRectangle($btnBorderPen, $x, $btnY, $iconSize, $btnHeight)
-        $display = Get-ResetDisplay $resetById["codex-$($account.Number)"]
+        $display = Get-ResetDisplay $resetById[$account.AccountId]
         $textBrush = if ($display.Enabled) { $btnBrush } else { [Drawing.SystemBrushes]::GrayText }
         $g.DrawString($display.Text, $btnFont, $textBrush, $rect, $sf)
         $reserveRect = New-Object Drawing.RectangleF $x, ($btnY + $btnHeight), $iconSize, 18
@@ -464,7 +480,7 @@ $iconSize = 64
 $btnHeight = 20
 $gap = 10
 $padding = 8
-$formWidth = $padding * 2 + $iconSize * $AccountCount + $gap * ($AccountCount - 1)
+$formWidth = $padding * 2 + $iconSize
 $formHeight = $padding * 2 + $iconSize + $btnHeight + 42
 
 $form = New-Object Windows.Forms.Form
@@ -498,18 +514,10 @@ $activityLabel.Text = '작업 상태 확인 중...'
 $form.Controls.Add($activityLabel)
 
 $contextMenu = New-Object Windows.Forms.ContextMenuStrip
-$reset1Item = $contextMenu.Items.Add('Reset Codex 1')
-$reset2Item = $contextMenu.Items.Add('Reset Codex 2')
-$reset3Item = $contextMenu.Items.Add('Reset Codex 3')
-$reset4Item = $contextMenu.Items.Add('Reset Codex 4')
-[void]$contextMenu.Items.Add('-')
+$resetSeparator = $contextMenu.Items.Add('-')
 $openItem = $contextMenu.Items.Add('Open dashboard')
 $exitItem = $contextMenu.Items.Add('Exit')
 
-$reset1Item.add_Click({ Start-Process -FilePath "$baseUrl/#reset=codex-1" })
-$reset2Item.add_Click({ Start-Process -FilePath "$baseUrl/#reset=codex-2" })
-$reset3Item.add_Click({ Start-Process -FilePath "$baseUrl/#reset=codex-3" })
-$reset4Item.add_Click({ Start-Process -FilePath "$baseUrl/#reset=codex-4" })
 $openItem.add_Click({ Start-Process -FilePath $DashboardUrl })
 $exitItem.add_Click({ [Windows.Forms.Application]::ExitThread() })
 $form.ContextMenuStrip = $contextMenu
@@ -557,43 +565,94 @@ $script:resetStatusTask = $null
 $script:resetStatusClient = $null
 $script:activityTask = $null
 $script:activityClient = $null
-for ($i = 0; $i -lt $AccountCount; $i++) {
-    $number = $i + 1
-    $pictureBox = New-Object Windows.Forms.PictureBox
-    $pictureBox.Size = New-Object Drawing.Size $iconSize, $iconSize
-    $pictureBox.Location = New-Object Drawing.Point ($padding + $i * ($iconSize + $gap)), $padding
-    $pictureBox.SizeMode = [Windows.Forms.PictureBoxSizeMode]::StretchImage
-    $pictureBox.BackColor = [Drawing.Color]::Transparent
-    $pictureBox.ContextMenuStrip = $contextMenu
-    $pictureBox.add_MouseDown($dragMouseDown)
-    $pictureBox.add_MouseMove($dragMouseMove)
-    $pictureBox.add_MouseUp($dragMouseUp)
-    $form.Controls.Add($pictureBox)
-    $reserveLabel = New-Object Windows.Forms.Label
-    $reserveLabel.Text = 'Reserve ?'
-    $reserveLabel.ForeColor = [Drawing.Color]::LightSteelBlue
-    $reserveLabel.Font = New-Object Drawing.Font 'Segoe UI', 7
-    $reserveLabel.Size = New-Object Drawing.Size $iconSize, 18
-    $reserveLabel.Location = New-Object Drawing.Point ($padding + $i * ($iconSize + $gap)), ($padding + $iconSize + $btnHeight + 2)
-    $form.Controls.Add($reserveLabel)
-    $script:pictureBoxes += [pscustomobject]@{ Number = $number; PictureBox = $pictureBox; ReserveLabel = $reserveLabel }
 
-    $resetBtn = New-Object Windows.Forms.Button
-    $resetBtn.Text = '리셋 ?'
-    $resetBtn.Size = New-Object Drawing.Size $iconSize, $btnHeight
-    $resetBtn.Location = New-Object Drawing.Point ($padding + $i * ($iconSize + $gap)), ($padding + $iconSize + 2)
-    $resetBtn.FlatStyle = [Windows.Forms.FlatStyle]::Flat
-    $resetBtn.FlatAppearance.BorderSize = 1
-    $resetBtn.FlatAppearance.BorderColor = [Drawing.Color]::FromArgb(255, 120, 80, 180)
-    $resetBtn.BackColor = [Drawing.Color]::FromArgb(255, 30, 41, 59)
-    $resetBtn.ForeColor = [Drawing.Color]::FromArgb(255, 192, 132, 252)
-    $resetBtn.Font = New-Object Drawing.Font 'Segoe UI', 8, ([Drawing.FontStyle]::Bold)
-    $resetBtn.Cursor = [Windows.Forms.Cursors]::Hand
-    $resetBtn.ContextMenuStrip = $contextMenu
-    $resetBtn.Tag = "$baseUrl/#reset=codex-$number"
-    $resetBtn.add_Click({ param($sender, $e) Start-Process -FilePath $sender.Tag })
-    $form.Controls.Add($resetBtn)
-    $script:resetButtons += [pscustomobject]@{ Number = $number; Button = $resetBtn }
+function Sync-WidgetAccounts {
+    param([array]$Accounts)
+
+    $wanted = @{}
+    foreach ($account in $Accounts) { $wanted[[string]$account.AccountId] = $account }
+    foreach ($entry in @($script:pictureBoxes)) {
+        if ($wanted.ContainsKey([string]$entry.AccountId)) { continue }
+        if ($null -ne $entry.PictureBox.Image) { $entry.PictureBox.Image.Dispose(); $entry.PictureBox.Image = $null }
+        foreach ($control in @($entry.PictureBox, $entry.ReserveLabel, $entry.Button)) {
+            $toolTip.SetToolTip($control, $null)
+            $form.Controls.Remove($control)
+            $control.Dispose()
+        }
+        [void]$contextMenu.Items.Remove($entry.MenuItem)
+        $entry.MenuItem.Dispose()
+    }
+
+    $existing = @{}
+    foreach ($entry in @($script:pictureBoxes)) {
+        if ($wanted.ContainsKey([string]$entry.AccountId)) { $existing[[string]$entry.AccountId] = $entry }
+    }
+    $ordered = @()
+    foreach ($account in $Accounts) {
+        $id = [string]$account.AccountId
+        $entry = $existing[$id]
+        if ($null -eq $entry) {
+            $pictureBox = New-Object Windows.Forms.PictureBox
+            $pictureBox.Size = New-Object Drawing.Size $iconSize, $iconSize
+            $pictureBox.SizeMode = [Windows.Forms.PictureBoxSizeMode]::StretchImage
+            $pictureBox.BackColor = [Drawing.Color]::Transparent
+            $pictureBox.ContextMenuStrip = $contextMenu
+            $pictureBox.add_MouseDown($dragMouseDown)
+            $pictureBox.add_MouseMove($dragMouseMove)
+            $pictureBox.add_MouseUp($dragMouseUp)
+            $form.Controls.Add($pictureBox)
+
+            $reserveLabel = New-Object Windows.Forms.Label
+            $reserveLabel.Text = 'Reserve ?'
+            $reserveLabel.ForeColor = [Drawing.Color]::LightSteelBlue
+            $reserveLabel.Font = New-Object Drawing.Font 'Segoe UI', 7
+            $reserveLabel.Size = New-Object Drawing.Size $iconSize, 18
+            $form.Controls.Add($reserveLabel)
+
+            $resetBtn = New-Object Windows.Forms.Button
+            $resetBtn.Text = '리셋 ?'
+            $resetBtn.Size = New-Object Drawing.Size $iconSize, $btnHeight
+            $resetBtn.FlatStyle = [Windows.Forms.FlatStyle]::Flat
+            $resetBtn.FlatAppearance.BorderSize = 1
+            $resetBtn.FlatAppearance.BorderColor = [Drawing.Color]::FromArgb(255, 120, 80, 180)
+            $resetBtn.BackColor = [Drawing.Color]::FromArgb(255, 30, 41, 59)
+            $resetBtn.ForeColor = [Drawing.Color]::FromArgb(255, 192, 132, 252)
+            $resetBtn.Font = New-Object Drawing.Font 'Segoe UI', 8, ([Drawing.FontStyle]::Bold)
+            $resetBtn.Cursor = [Windows.Forms.Cursors]::Hand
+            $resetBtn.ContextMenuStrip = $contextMenu
+            $resetBtn.add_Click({ param($sender, $e) Start-Process -FilePath $sender.Tag })
+            $form.Controls.Add($resetBtn)
+
+            $menuItem = New-Object Windows.Forms.ToolStripMenuItem
+            $menuItem.add_Click({ param($sender, $e) Start-Process -FilePath $sender.Tag })
+            $entry = [pscustomobject]@{ AccountId = $id; Number = $account.Number; PictureBox = $pictureBox; ReserveLabel = $reserveLabel; Button = $resetBtn; MenuItem = $menuItem }
+        }
+        $entry.Number = $account.Number
+        $entry.Button.Tag = "$baseUrl/#reset=$id"
+        $entry.MenuItem.Text = "Reset Codex $($account.Number)"
+        $entry.MenuItem.Tag = "$baseUrl/#reset=$id"
+        $ordered += $entry
+    }
+
+    foreach ($entry in $ordered) { [void]$contextMenu.Items.Remove($entry.MenuItem) }
+    for ($i = 0; $i -lt $ordered.Count; $i++) {
+        $entry = $ordered[$i]
+        [void]$contextMenu.Items.Insert($i, $entry.MenuItem)
+        $x = $padding + $i * ($iconSize + $gap)
+        $entry.PictureBox.Location = New-Object Drawing.Point $x, $padding
+        $entry.Button.Location = New-Object Drawing.Point $x, ($padding + $iconSize + 2)
+        $entry.ReserveLabel.Location = New-Object Drawing.Point $x, ($padding + $iconSize + $btnHeight + 2)
+    }
+    $script:pictureBoxes = $ordered
+    $script:resetButtons = @($ordered | ForEach-Object { [pscustomobject]@{ AccountId = $_.AccountId; Button = $_.Button } })
+    $layoutCount = [Math]::Max(1, $ordered.Count)
+    $newWidth = $padding * 2 + $iconSize * $layoutCount + $gap * ($layoutCount - 1)
+    $workingArea = [Windows.Forms.Screen]::FromControl($form).WorkingArea
+    $form.Size = New-Object Drawing.Size $newWidth, $formHeight
+    if ($form.Right -gt $workingArea.Right) {
+        $form.Left = [Math]::Max($workingArea.Left, $workingArea.Right - $newWidth)
+    }
+    $activityLabel.Size = New-Object Drawing.Size ($newWidth - ($padding * 2)), 18
 }
 
 function Update-ResetCountsAsync {
@@ -619,7 +678,7 @@ function Complete-ResetCountsAsync {
             $byId = @{}
             foreach ($item in @($json.accounts)) { if ($item.accountId) { $byId[[string]$item.accountId] = $item } }
             foreach ($entry in $script:resetButtons) {
-                $item = $byId["codex-$($entry.Number)"]
+                $item = $byId[[string]$entry.AccountId]
                 $display = Get-ResetDisplay $item
                 $entry.Button.Text = $display.Text
                 $entry.Button.Enabled = $display.Enabled
@@ -670,9 +729,19 @@ function Complete-ActivityAsync {
 
 function Update-WidgetIcons {
     param($status)
-    $accounts = @(ConvertTo-WidgetAccounts $status)
+    $authoritative = Test-AuthoritativeStatus $status
+    if ($authoritative) {
+        $accounts = @(ConvertTo-WidgetAccounts $status)
+        Sync-WidgetAccounts $accounts
+    } else {
+        $accounts = @($script:pictureBoxes | ForEach-Object {
+            [pscustomobject]@{ AccountId = $_.AccountId; Number = $_.Number; Name = "Codex $($_.Number)"; FiveHour = $null; Weekly = $null; Reserve = $null }
+        })
+    }
+    $byId = @{}
+    foreach ($account in $accounts) { $byId[[string]$account.AccountId] = $account }
     foreach ($entry in $script:pictureBoxes) {
-        $account = $accounts[$entry.Number - 1]
+        $account = $byId[[string]$entry.AccountId]
         $bitmap = New-ScaledQuotaIconBitmap -AccountNumber $entry.Number -WeeklyUsed (Get-UsedPercent $account.Weekly) -FiveHourUsed (Get-UsedPercent $account.FiveHour) -Size $iconSize
         $oldImage = $entry.PictureBox.Image
         $entry.PictureBox.Image = $bitmap

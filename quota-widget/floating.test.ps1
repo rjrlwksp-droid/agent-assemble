@@ -41,7 +41,7 @@ function Invoke-RestMethod {
     $previewProbe.Calls.Add(([uri]$Uri).AbsolutePath)
     if ($previewProbe.Failure) { throw 'Simulated unavailable API' }
     switch (([uri]$Uri).AbsolutePath) {
-        '/api/status' { return [pscustomobject]@{ accounts = @(1..4 | ForEach-Object { [pscustomobject]@{ name = "Codex $_"; quota = [pscustomobject]@{ unified5h = 100; unified7d = 84; unified5hReset = '2026-09-11T17:33:58Z' }; pools = [pscustomobject]@{ reserve = [pscustomobject]@{ primary = [pscustomobject]@{ windowDurationMins = 10080; remainingPercent = 93; resetsAt = '2026-09-18T00:00:00Z' } } } } }) } }
+        '/api/status' { return [pscustomobject]@{ ok = $true; accounts = @(1, 2, 4 | ForEach-Object { [pscustomobject]@{ accountId = "codex-$_"; name = "Codex $_"; quota = [pscustomobject]@{ unified5h = 100; unified7d = 84; unified5hReset = '2026-09-11T17:33:58Z' }; pools = [pscustomobject]@{ reserve = [pscustomobject]@{ primary = [pscustomobject]@{ windowDurationMins = 10080; remainingPercent = 93; resetsAt = '2026-09-18T00:00:00Z' } } } } }) } }
         '/api/reset/status' { return [pscustomobject]@{ accounts = @([pscustomobject]@{ accountId = 'codex-1'; availableCount = 0 }, [pscustomobject]@{ accountId = 'codex-2'; availableCount = 3 }) } }
         '/api/activity' { return [pscustomobject]@{ state = 'idle'; active = @(); recent = @($entry) } }
         default { throw 'Unexpected endpoint' }
@@ -57,13 +57,14 @@ foreach ($failure in @($false, $true)) {
         if (($previewProbe.Calls -join ',') -ne '/api/status,/api/reset/status,/api/activity') { throw 'Preview did not fetch all three APIs' }
         $bitmap = [Drawing.Bitmap]::FromFile($preview)
         try {
-            if ($bitmap.Width -ne 302 -or $bitmap.Height -ne 142) { throw 'Preview layout differs from widget' }
+            $expectedWidth = if ($failure) { 80 } else { 228 }
+            if ($bitmap.Width -ne $expectedWidth -or $bitmap.Height -ne 142) { throw "Preview layout differs from widget: $($bitmap.Width)x$($bitmap.Height)" }
         } finally { $bitmap.Dispose() }
     } finally {
         if (Test-Path -LiteralPath $preview) { Remove-Item -LiteralPath $preview }
     }
 }
-Write-Output 'PASS: compact captions, zero disabled, reason/details retained, bounded GET preview PNG generated for success and failure without GUI'
+Write-Output 'PASS: compact captions, zero disabled, reason/details retained, bounded GET preview PNG is 228x142 for 1,2,4 and 80x142 when unavailable'
 
 if ((Format-Reserve ([pscustomobject]@{ primary = [pscustomobject]@{ windowDurationMins = 10080; remainingPercent = 93 } }) -Brief) -ne 'R 7d 93%') { throw 'Reserve duration regression' }
 if ((Format-Reserve $null -Brief) -ne 'Reserve ?') { throw 'Missing reserve regression' }
@@ -76,3 +77,91 @@ function Update-WidgetIcons { throw 'Pending request must not repaint' }
 Complete-StatusAsync
 $script:statusTask = $null
 Write-Output 'PASS: pending status task returns without blocking or repainting'
+
+# Exercise actual membership normalization, WinForms controls, icon replacement, layout, and reset targets.
+foreach ($name in @(
+    'Get-DurationWindow', 'Test-AuthoritativeStatus', 'ConvertTo-WidgetAccounts', 'Get-UsedPercent',
+    'Get-RemainingPercent', 'Format-Percentage', 'Format-WindowDetail', 'Format-RemainLabel',
+    'Format-Tooltip', 'New-QuotaIconBitmap', 'New-ScaledQuotaIconBitmap', 'Sync-WidgetAccounts',
+    'Update-WidgetIcons'
+)) {
+    $fn = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $true)
+    Invoke-Expression $fn.Extent.Text
+}
+Add-Type -AssemblyName System.Windows.Forms
+$iconSize = 64; $btnHeight = 20; $gap = 10; $padding = 8; $formHeight = 142
+$baseUrl = 'http://127.0.0.1:3470'
+$dragMouseDown = {}; $dragMouseMove = {}; $dragMouseUp = {}
+$form = New-Object Windows.Forms.Form
+$form.FormBorderStyle = [Windows.Forms.FormBorderStyle]::None
+$form.Size = New-Object Drawing.Size 80, $formHeight
+$workingArea = New-Object Drawing.Rectangle 0, 0, 1920, 1080
+$activityLabel = New-Object Windows.Forms.Label
+$form.Controls.Add($activityLabel)
+$contextMenu = New-Object Windows.Forms.ContextMenuStrip
+$resetSeparator = $contextMenu.Items.Add('-')
+[void]$contextMenu.Items.Add('Open dashboard')
+[void]$contextMenu.Items.Add('Exit')
+$toolTip = New-Object Windows.Forms.ToolTip
+$script:pictureBoxes = @(); $script:resetButtons = @()
+
+function New-MockAccount([int]$Number) {
+    [pscustomobject]@{
+        accountId = "codex-$Number"
+        name = "Codex $Number"
+        quota = [pscustomobject]@{ unified5h = 80; unified7d = 60 }
+    }
+}
+function New-MockStatus([int[]]$Numbers) {
+    [pscustomobject]@{ ok = $true; accounts = @($Numbers | ForEach-Object { New-MockAccount $_ }) }
+}
+function Assert-Membership([int[]]$Numbers, [int]$Width) {
+    $actual = @($script:pictureBoxes | ForEach-Object Number)
+    if (($actual -join ',') -ne ($Numbers -join ',')) { throw "Membership mismatch: $($actual -join ',')" }
+    if ($form.Width -ne $Width) { throw "Layout width mismatch: $($form.Width)" }
+    if ($script:resetButtons.Count -ne $Numbers.Count) { throw 'Reset button count mismatch' }
+    for ($i = 0; $i -lt $Numbers.Count; $i++) {
+        $id = "codex-$($Numbers[$i])"
+        if ($script:resetButtons[$i].AccountId -ne $id -or $script:resetButtons[$i].Button.Tag -ne "$baseUrl/#reset=$id") { throw "Wrong reset target for $id" }
+        if ($contextMenu.Items[$i].Tag -ne "$baseUrl/#reset=$id") { throw "Wrong reset menu target for $id" }
+    }
+}
+
+try {
+    Update-WidgetIcons $null
+    Assert-Membership @() 80
+    Update-WidgetIcons (New-MockStatus @(1, 2, 3, 4))
+    Assert-Membership @(1, 2, 3, 4) 302
+    $removedThree = $script:pictureBoxes[2].PictureBox
+    Update-WidgetIcons (New-MockStatus @(1, 2, 4))
+    Assert-Membership @(1, 2, 4) 228
+    if (-not $removedThree.IsDisposed) { throw 'Removed account control was not disposed' }
+    if ($toolTip.GetToolTip($script:pictureBoxes[2].PictureBox) -notlike 'Codex 4*') { throw 'Sparse account mapped by array index' }
+
+    Update-WidgetIcons (New-MockStatus @(4))
+    Assert-Membership @(4) 80
+    $removedFour = $script:pictureBoxes[0].PictureBox
+    Update-WidgetIcons (New-MockStatus @())
+    Assert-Membership @() 80
+    if (-not $removedFour.IsDisposed) { throw 'Empty membership did not dispose controls' }
+    Update-WidgetIcons (New-MockStatus @(2, 4))
+    Assert-Membership @(2, 4) 154
+
+    foreach ($bad in @($null, [pscustomobject]@{}, [pscustomobject]@{ ok = $false; accounts = @() }, [pscustomobject]@{ ok = $true; accounts = [pscustomobject]@{ name = 'not-an-array' } })) {
+        $oldImages = @($script:pictureBoxes | ForEach-Object { $_.PictureBox.Image })
+        Update-WidgetIcons $bad
+        Assert-Membership @(2, 4) 154
+        for ($i = 0; $i -lt $oldImages.Count; $i++) {
+            if ([object]::ReferenceEquals($oldImages[$i], $script:pictureBoxes[$i].PictureBox.Image)) { throw 'Failed status did not repaint unavailable icon' }
+            if ($toolTip.GetToolTip($script:pictureBoxes[$i].PictureBox) -notlike '*알 수 없음*') { throw 'Failed status did not render unavailable quota' }
+        }
+    }
+    Update-WidgetIcons (New-MockStatus @(7))
+    Assert-Membership @(7) 80
+    Update-WidgetIcons ([pscustomobject]@{ ok = $true; accounts = @([pscustomobject]@{ name = 'Codex 3' }) })
+    Assert-Membership @(3) 80
+} finally {
+    foreach ($entry in @($script:pictureBoxes)) { if ($null -ne $entry.PictureBox.Image) { $entry.PictureBox.Image.Dispose() } }
+    $toolTip.Dispose(); $contextMenu.Dispose(); $form.Dispose()
+}
+Write-Output 'PASS: cold/failure has no phantom accounts; authoritative 4->1,2,4->single->empty->re-add compacts; failures retain unavailable; ID/name fallback reset targets have no array index assumption'
