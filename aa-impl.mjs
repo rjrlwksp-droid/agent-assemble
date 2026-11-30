@@ -665,14 +665,45 @@ function changedFileSummary(worktree, porcelain) {
   return { files: files.size, bytes };
 }
 
-async function unstageProtectedPaths(worktree) {
+async function unstageProtectedPaths(worktree, baseCommit = null) {
   try {
     const head = await runGit(worktree, ['rev-parse', '--verify', '-q', 'HEAD']);
+    const paths = ['.serena', '.agents'];
+    if (process.env.PROTECTED_PATHS_OFF !== '1') {
+      const manifestPath = 'bridge/manifests/protected-paths.json';
+      const ref = baseCommit || (head.code === 0 ? 'HEAD' : null);
+      let manifestText;
+      if (ref) {
+        const shown = await runGit(worktree, ['show', `${ref}:${manifestPath}`]);
+        if (shown.code === 0) {
+          manifestText = shown.stdout;
+        } else {
+          const tree = await runGit(worktree, ['ls-tree', ref, '--', manifestPath]);
+          if (tree.code !== 0 || tree.stdout.trim()) return { ok: false, detail: shown.stderr || shown.stdout };
+        }
+      }
+      if (manifestText === undefined) {
+        try { manifestText = readFileSync(resolve(worktree, manifestPath), 'utf8'); }
+        catch (error) { if (error.code !== 'ENOENT') throw error; }
+      }
+      if (manifestText !== undefined) {
+        const manifest = JSON.parse(manifestText);
+        if (!Array.isArray(manifest?.protected) || manifest.protected.some(pattern => typeof pattern !== 'string' || !pattern.trim())) {
+          return { ok: false, detail: 'Invalid protected-paths manifest: expected an array of nonempty glob strings.' };
+        }
+        const magic = process.platform === 'win32' ? ':(glob,icase)' : ':(glob)';
+        paths.push(...[...manifest.protected, manifestPath].map(pattern => `${magic}${pattern}`));
+      }
+    }
+    const staged = await runGit(worktree, ['diff', '--cached', '--name-only', '--no-renames', '-z', '--', ...paths]);
+    if (staged.code !== 0) return { ok: false, detail: staged.stderr || staged.stdout };
+    const excludedProtected = staged.stdout.split('\0').filter(Boolean);
+    if (!excludedProtected.length) return { ok: true, excludedProtected };
     const res = head.code === 0
-      ? await runGit(worktree, ['reset', 'HEAD', '--', '.serena', '.agents'])
-      : await runGit(worktree, ['rm', '--cached', '-r', '--quiet', '--ignore-unmatch', '--', '.serena', '.agents']);
+      ? await runGit(worktree, ['reset', 'HEAD', '--', ...paths])
+      : await runGit(worktree, ['rm', '--cached', '-rf', '--quiet', '--ignore-unmatch', '--', ...paths]);
     return res.code === 0
-      ? { ok: true }
+      ? { ok: true, excludedProtected }
       : { ok: false, detail: res.stderr || res.stdout };
   } catch (e) {
     return { ok: false, detail: e?.message || String(e) };
@@ -687,39 +718,45 @@ export async function autoCommitIfNeeded(worktree, baseCommit, taskStatus) {
       log(`autocommit status failed: ${status.stderr || status.stdout}`);
       return { committedBy: 'none', warning: 'Auto-commit could not inspect worktree changes.' };
     }
-    const unstage = await unstageProtectedPaths(worktree);
-    if (!unstage.ok) {
-      log(`autocommit protected-path unstage failed: ${unstage.detail}`);
-      return { committedBy: 'none', warning: 'Auto-commit could not unstage protected-path changes.' };
-    }
     const resolvedBase = await resolveBaseCommit(worktree, baseCommit);
-    if (!status.stdout.trim()) {
+    const noAutoCommit = async warning => {
       const head = await runGit(worktree, ['rev-parse', 'HEAD']);
       return {
         committedBy: head.code === 0 && resolvedBase.baseCommit && head.stdout.trim() !== resolvedBase.baseCommit ? 'coder' : 'none',
-        warning: resolvedBase.warning,
+        warning,
       };
-    }
+    };
+    if (!status.stdout) return noAutoCommit(resolvedBase.warning);
 
     const summary = changedFileSummary(worktree, status.stdout);
-    if (summary.files === 0) {
-      const head = await runGit(worktree, ['rev-parse', 'HEAD']);
-      return {
-        committedBy: head.code === 0 && resolvedBase.baseCommit && head.stdout.trim() !== resolvedBase.baseCommit ? 'coder' : 'none',
-        warning: resolvedBase.warning,
-      };
-    }
-
-    const warning = summary.files > AUTO_COMMIT_MAX_FILES || summary.bytes > AUTO_COMMIT_MAX_BYTES
+    const summaryWarning = summary.files > AUTO_COMMIT_MAX_FILES || summary.bytes > AUTO_COMMIT_MAX_BYTES
       ? `Auto-commit includes ${summary.files} files / ${summary.bytes} bytes, exceeding AUTO_COMMIT_MAX_FILES=${AUTO_COMMIT_MAX_FILES} or AUTO_COMMIT_MAX_BYTES=${AUTO_COMMIT_MAX_BYTES}.`
       : resolvedBase.warning;
     let commit;
+    const excludedProtected = new Set();
+    const warning = () => excludedProtected.size
+      ? [summaryWarning, `Auto-commit excluded protected paths: ${[...excludedProtected].join(', ')}.`].filter(Boolean).join(' ')
+      : summaryWarning;
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const add = await runGit(worktree, ['add', '-A', '--', '.', ':!.serena', ':!.agents']);
-      commit = add.code === 0
-        ? await runGit(worktree, ['-c', 'user.name=AA AutoCommit', '-c', 'user.email=aa@local', 'commit', '--no-verify', '-m', `chore(aa): auto-commit coder changes [${taskStatus}]`])
-        : add;
-      if (commit.code === 0) return { committedBy: 'aa-autocommit', warning };
+      if (add.code !== 0) {
+        commit = add;
+        continue;
+      }
+      const unstage = await unstageProtectedPaths(worktree, resolvedBase.baseCommit);
+      if (!unstage.ok) {
+        log(`autocommit protected-path unstage failed: ${unstage.detail}`);
+        return { committedBy: 'none', warning: 'Auto-commit could not unstage protected-path changes.' };
+      }
+      for (const path of unstage.excludedProtected) excludedProtected.add(path);
+      const staged = await runGit(worktree, ['diff', '--cached', '--name-only', '-z']);
+      if (staged.code !== 0) {
+        log(`autocommit staged diff failed: ${staged.stderr || staged.stdout}`);
+        return { committedBy: 'none', warning: 'Auto-commit could not inspect staged changes.' };
+      }
+      if (!staged.stdout) return noAutoCommit(warning());
+      commit = await runGit(worktree, ['-c', 'user.name=AA AutoCommit', '-c', 'user.email=aa@local', 'commit', '--no-verify', '-m', `chore(aa): auto-commit coder changes [${taskStatus}]`]);
+      if (commit.code === 0) return { committedBy: 'aa-autocommit', warning: warning() };
     }
 
     log(`autocommit failed: ${commit.stderr || commit.stdout}`);
@@ -728,7 +765,7 @@ export async function autoCommitIfNeeded(worktree, baseCommit, taskStatus) {
     return {
       committedBy: 'none',
       fileDiff: diff.code === 0 ? diff.stdout : '',
-      warning: warning || 'Auto-commit failed; changes remain in the worktree.',
+      warning: warning() || 'Auto-commit failed; changes remain in the worktree.',
     };
   } catch (e) {
     log(`autocommit uncaught exception: ${e?.message || String(e)}`);
@@ -3153,7 +3190,7 @@ function reviewRisk(files) {
 }
 
 async function writeReviewReceipt(cwd, receipt) {
-  const gitDir = await runGit(cwd, ['rev-parse', '--git-dir']);
+  const gitDir = await runGit(cwd, ['rev-parse', '--git-common-dir']);
   if (gitDir.code !== 0) throw new Error('Unable to locate destination .git directory for review receipt.');
   const receiptDir = resolve(cwd, gitDir.stdout.trim(), 'aa-reviews');
   mkdirSync(receiptDir, { recursive: true });
@@ -3565,7 +3602,7 @@ async function fastReviewTask(args, internalCtx = null) {
   }
   let detHash = null;
   try {
-    const gd = await runGit(cwd, ['rev-parse', '--git-dir']);
+    const gd = await runGit(cwd, ['rev-parse', '--git-common-dir']);
     if (gd.code === 0) {
       const detPath = resolve(cwd, gd.stdout.trim(), 'aa-reviews', 'deterministic', `${initialDiffInfo.diff_sha256}.json`);
       if (existsSync(detPath)) detHash = createHash('sha256').update(readFileSync(detPath)).digest('hex');
@@ -3810,7 +3847,7 @@ async function deepReviewTask(args) {
   }));
   let detHash = null;
   try {
-    const gd = receiptCwd ? await runGit(receiptCwd, ['rev-parse', '--git-dir']) : { code: -1 };
+    const gd = receiptCwd ? await runGit(receiptCwd, ['rev-parse', '--git-common-dir']) : { code: -1 };
     const detPath = gd.code === 0 && diffSha ? resolve(receiptCwd, gd.stdout.trim(), 'aa-reviews', 'deterministic', `${diffSha}.json`) : null;
     if (detPath && existsSync(detPath)) detHash = createHash('sha256').update(readFileSync(detPath)).digest('hex');
   } catch { /* gate validates the deterministic receipt independently */ }
