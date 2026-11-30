@@ -426,6 +426,35 @@ export function buildAgyArgv(tier, prompt, worktree) {
 }
 
 // ─── dispatchAgy ────────────────────────────────────────────────────────────
+function resolveWslWallMs(wallMs) {
+  if (wallMs == null) return 900_000;
+  const n = Number(wallMs);
+  return !Number.isFinite(n) || n <= 0 ? 0 : n;
+}
+
+export function buildWslSpawnArgs({ wslDistro, worktree, wslBin, agyArgs = [], wallMs, wslUser = 'ubuntu' }) {
+  const effective = resolveWslWallMs(wallMs);
+  const prefix = ['-d', wslDistro, '-u', wslUser, '--cd', worktree, '-e'];
+  if (effective <= 0) return [...prefix, wslBin, ...agyArgs];
+  const wallSec = Math.max(1, Math.ceil(effective / 1000));
+  return [...prefix, 'timeout', '--kill-after=10s', '--signal=TERM', `${wallSec}s`, wslBin, ...agyArgs];
+}
+
+export function computeWslHostWallMs(wallMs) {
+  const effective = resolveWslWallMs(wallMs);
+  return effective <= 0 ? 0 : effective + 15_000;
+}
+
+export function normalizeWslResult(result, useWsl, wallMs) {
+  if (useWsl !== true) return result;
+  const effective = resolveWslWallMs(wallMs);
+  if (effective > 0 && (result?.code === 124
+    || (result?.code === 137 && typeof result?.ms === 'number' && result.ms >= Math.max(0, effective - 1000)))) {
+    return { ...result, timedOut: true };
+  }
+  return result;
+}
+
 // tier = { id, cliModel, effort, ... }
 // computeDiff = async fn(worktree) => { diff, files }
 export async function dispatchAgy(tier, task, cwd, sessionId, computeDiff, options = {}) {
@@ -529,13 +558,13 @@ export async function dispatchAgy(tier, task, cwd, sessionId, computeDiff, optio
   log(`dispatch ${tier.id} via ${useWsl ? `wsl(${wslDistro}:${wslBin})` : 'agy'} --model ${resolvedTier.cliModel}${modelResolution.source !== 'literal' ? ` (alias ${tier.cliModel} -> ${modelResolution.source}${modelResolution.stale ? '/stale' : ''})` : ''}${effectiveEffort ? ` --effort ${effectiveEffort}` : ''}`);
 
   const spawnBin = useWsl ? 'wsl.exe' : AGY_BIN;
-  const spawnArgs = useWsl ? ['-d', wslDistro, '-u', 'ubuntu', '--cd', worktree, '-e', wslBin, ...args] : args;
+  const spawnArgs = useWsl ? buildWslSpawnArgs({ wslDistro, worktree, wslBin, agyArgs: args, wallMs: options.wallMs }) : args;
   const spawnEnv = useWsl ? process.env : agyEnv();
 
   const result = await runPty(spawnBin, spawnArgs, {
     cwd: worktree,
     env: spawnEnv,
-    wallMs: options.wallMs ?? 900_000,
+    wallMs: useWsl ? computeWslHostWallMs(options.wallMs) : (options.wallMs ?? 900_000),
     idleMs: options.idleMs ?? AGY_IDLE_MS,
     watchDir: worktree,
   });
@@ -543,11 +572,12 @@ export async function dispatchAgy(tier, task, cwd, sessionId, computeDiff, optio
   let diffInfo = { diff: '', files: [] };
   try { diffInfo = await computeDiff(worktree); } catch (err) { log(`diff failed: ${err.message}`); }
 
-  const verdict = classifyAgy(result, diffInfo);
+  const normResult = normalizeWslResult(result, useWsl, options.wallMs);
+  const verdict = classifyAgy(normResult, diffInfo);
   const clean = stripAnsi(`${result.stdout}\n${result.stderr}`);
 
   return {
-    result,
+    result: normResult,
     worktree,
     branch,
     verdict,
