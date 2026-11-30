@@ -154,6 +154,65 @@ test('autoCommitIfNeeded succeeds in unborn repository with staged protected fil
   }
 });
 
+const manifestPath = 'bridge/manifests/protected-paths.json';
+const protectedFile = 'bridge/hooks/foo.mjs';
+
+for (const { name, normal, disabled, coder, tampered, committedBy, committedFiles } of [
+  { name: 'commits only the normal file and warns about protected files', normal: true, committedBy: 'aa-autocommit', committedFiles: 'app.js' },
+  { name: 'does not commit when only manifest-protected files are dirty', committedBy: 'none' },
+  { name: 'allows manifest-protected files when PROTECTED_PATHS_OFF=1', disabled: true, committedBy: 'aa-autocommit', committedFiles: protectedFile },
+  { name: 'reports an existing coder commit when only protected changes remain', coder: true, committedBy: 'coder', committedFiles: 'app.js' },
+  { name: 'cannot be bypassed by editing the worktree manifest', tampered: true, committedBy: 'none' },
+]) {
+  test(`autoCommitIfNeeded ${name}`, async () => {
+    const { dir } = createDisposableRepo();
+    const originalOff = process.env.PROTECTED_PATHS_OFF;
+    try {
+      process.env.PROTECTED_PATHS_OFF = disabled ? '1' : '0';
+      const manifest = JSON.stringify({ protected: ['bridge/hooks/**'] });
+      fs.mkdirSync(path.dirname(path.join(dir, manifestPath)), { recursive: true });
+      fs.mkdirSync(path.dirname(path.join(dir, protectedFile)), { recursive: true });
+      fs.writeFileSync(path.join(dir, manifestPath), manifest);
+      fs.writeFileSync(path.join(dir, protectedFile), 'export const value = 1;\n');
+      runGit(dir, ['add', '--', manifestPath, protectedFile]);
+      runGit(dir, ['commit', '-m', 'add protection manifest and hook']);
+      const baseCommit = runGit(dir, ['rev-parse', 'HEAD']);
+
+      if (normal || coder) fs.writeFileSync(path.join(dir, 'app.js'), 'console.log("app");\n');
+      if (coder) {
+        runGit(dir, ['add', '--', 'app.js']);
+        runGit(dir, ['commit', '-m', 'coder commit']);
+      }
+      const headBeforeAutoCommit = runGit(dir, ['rev-parse', 'HEAD']);
+      const hookEdit = 'export const value = 2;\n';
+      fs.writeFileSync(path.join(dir, protectedFile), hookEdit);
+      if (tampered) fs.writeFileSync(path.join(dir, manifestPath), '{"protected":[]}');
+
+      const result = await autoCommitIfNeeded(dir, baseCommit, 'SUCCESS');
+
+      assert.equal(result.committedBy, committedBy);
+      assert.equal(runGit(dir, ['diff', '--name-only', baseCommit, 'HEAD']), committedFiles ?? '');
+      assert.equal(runGit(dir, ['diff', '--cached', '--name-only']), '');
+      if (committedBy !== 'aa-autocommit') assert.equal(runGit(dir, ['rev-parse', 'HEAD']), headBeforeAutoCommit);
+      if (disabled) {
+        assert.equal(result.warning, null);
+      } else {
+        assert.ok(result.warning?.includes(protectedFile));
+        assert.equal(fs.readFileSync(path.join(dir, protectedFile), 'utf8'), hookEdit);
+      }
+      if (tampered) {
+        assert.ok(result.warning?.includes(manifestPath));
+        assert.equal(runGit(dir, ['show', `HEAD:${manifestPath}`]), manifest);
+        assert.equal(fs.readFileSync(path.join(dir, manifestPath), 'utf8'), '{"protected":[]}');
+      }
+    } finally {
+      if (originalOff === undefined) delete process.env.PROTECTED_PATHS_OFF;
+      else process.env.PROTECTED_PATHS_OFF = originalOff;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
+
 test('autoCommitIfNeeded catches uncaught exceptions gracefully without escaping', async () => {
   const result = await autoCommitIfNeeded('C:\\invalid\\nonexistent\\path\\worktree', null, 'SUCCESS');
   assert.equal(result.committedBy, 'none');
