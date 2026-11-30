@@ -65,7 +65,7 @@ export function splitCommands(cmd) {
   return parts.filter(Boolean);
 }
 
-function globToRegex(globPattern) {
+function globToRegex(globPattern, { caseInsensitive = process.platform === 'win32' } = {}) {
   let pat = globPattern;
   let regexStr = '^';
   let i = 0;
@@ -91,7 +91,7 @@ function globToRegex(globPattern) {
     }
   }
   regexStr += '$';
-  return new RegExp(regexStr);
+  return new RegExp(regexStr, caseInsensitive ? 'i' : '');
 }
 
 function resolveRepoFromTokens(tokens, fallbackCwd = '.') {
@@ -161,7 +161,7 @@ function checkProtectedPaths(tokens, fallbackCwd) {
 
   let diffOutput;
   try {
-    diffOutput = git(['-C', repo, 'diff', '--name-only', `HEAD..${branch}`]);
+    diffOutput = gitRaw(['-C', repo, 'diff', '--name-status', '-M', '-z', `HEAD..${branch}`]);
   } catch {
     return null;
   }
@@ -179,15 +179,24 @@ function checkProtectedPaths(tokens, fallbackCwd) {
   }
   if (!manifest || !Array.isArray(manifest.protected)) return null;
 
-  const files = diffOutput.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+  const fields = diffOutput.split('\0');
+  const files = new Set();
+  for (let index = 0; index < fields.length - 1;) {
+    const status = fields[index++];
+    const paths = /^[RC]/.test(status) ? fields.slice(index, index + 2) : fields.slice(index, index + 1);
+    index += paths.length;
+    for (const file of paths) {
+      const normalized = file.replace(/\\/g, '/').replace(/^\.\//, '').trim();
+      if (normalized) files.add(normalized);
+    }
+  }
   const violations = [];
 
   for (const file of files) {
-    const normFile = file.replace(/\\/g, '/').replace(/^\.\//, '').trim();
     for (const pat of manifest.protected) {
-      if (globToRegex(pat).test(normFile)) {
+      if (globToRegex(pat).test(file)) {
         const reason = (manifest.reason && manifest.reason[pat]) || '보호 경로 변경';
-        violations.push({ file: normFile, pattern: pat, reason });
+        violations.push({ file, pattern: pat, reason });
         break;
       }
     }
@@ -257,7 +266,7 @@ function checkReviewReceiptAndAuthor(command, tokens, fallbackCwd) {
   try {
     candSha = git(['-C', repo, 'rev-parse', branch]);
     mergeBase = git(['-C', repo, 'merge-base', 'HEAD', candSha]);
-    gitDir = git(['-C', repo, 'rev-parse', '--git-dir']);
+    gitDir = git(['-C', repo, 'rev-parse', '--git-common-dir']);
     changedRaw = git(['-C', repo, 'diff', '--name-only', `${mergeBase}..${candSha}`]);
   } catch {
     return null;
@@ -304,6 +313,10 @@ function checkReviewReceiptAndAuthor(command, tokens, fallbackCwd) {
     receipt = JSON.parse(readFileSync(receiptPath, 'utf8'));
   } catch {
     return `[review-gate] review receipt is malformed JSON: ${receiptPath}`;
+  }
+
+  if (receipt?.candidate_sha != null && receipt.candidate_sha !== candSha) {
+    return `[review-gate] review receipt candidate_sha mismatch for ${branch} (expected=${candSha.slice(0, 12)}, got=${String(receipt.candidate_sha).slice(0, 12)}).`;
   }
 
   const verdict = String(receipt?.review_verdict || '').toUpperCase();

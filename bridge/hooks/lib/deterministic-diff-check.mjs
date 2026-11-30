@@ -8,6 +8,7 @@ const TEST_FILE_RE = /(?:^|\/)(?:__tests__\/|qa\/|tests?\/)|(?:\.test|\.spec)\.[
 const JS_EXTS = new Set(['.js', '.mjs', '.cjs']);
 const CONFLICT_LINE_RE = /^\+(?:<{7}(?:\s|$)|={7}$|>{7}(?:\s|$))/;
 const TEST_REMOVAL_RE = /^-\s*(?:assert\.|expect\(|it\(|test\(|describe\(|throw\s)/;
+const TEST_SKIP_ONLY_RE = /^\+[^\n]*\b(?:it|test|describe)\.(?:skip|only)\s*\(/;
 
 function gitRaw(repo, args) {
   return execFileSync('git', ['-c', 'core.quotepath=false', '-C', repo, ...args], {
@@ -55,26 +56,36 @@ export function scanConflictMarkersInDiff(diffText) {
 export function detectTestTamperingRisk(files = [], diffText = '') {
   const normFiles = files.map(f => String(f).replace(/\\/g, '/').replace(/^\.\//, '')).filter(Boolean);
   const modifiedTestFiles = normFiles.filter(f => TEST_FILE_RE.test(f));
-  const modifiedProdFiles = normFiles.filter(f => !TEST_FILE_RE.test(f));
-  if (modifiedTestFiles.length === 0 || modifiedProdFiles.length === 0) {
-    return { suspected: false, modifiedTestFiles, removedAssertions: [] };
-  }
+  const mixedChanges = modifiedTestFiles.length > 0 && normFiles.some(f => !TEST_FILE_RE.test(f));
   const removedAssertions = [];
-  let currentFile = null;
+  const weakenedTests = [];
+  let oldFile = null;
+  let newFile = null;
   for (const line of String(diffText || '').split(/\r?\n/)) {
-    if (line.startsWith('--- a/')) {
-      currentFile = line.slice(6).replace(/\\/g, '/').trim();
+    if (line.startsWith('diff --git ')) {
+      oldFile = newFile = null;
       continue;
     }
-    if (currentFile && TEST_FILE_RE.test(currentFile) && TEST_REMOVAL_RE.test(line)) {
-      removedAssertions.push({ file: currentFile, sample: line.slice(1).trim().slice(0, 120) });
-      if (removedAssertions.length >= 10) break;
+    if (line.startsWith('--- a/')) {
+      oldFile = line.slice(6).replace(/\\/g, '/').trim();
+      continue;
+    }
+    if (line.startsWith('+++ b/')) {
+      newFile = line.slice(6).replace(/\\/g, '/').trim();
+      continue;
+    }
+    if (mixedChanges && removedAssertions.length < 10 && TEST_FILE_RE.test(oldFile || '') && TEST_REMOVAL_RE.test(line)) {
+      removedAssertions.push({ file: oldFile, sample: line.slice(1).trim().slice(0, 120) });
+    }
+    if (TEST_FILE_RE.test(newFile || '') && TEST_SKIP_ONLY_RE.test(line)) {
+      weakenedTests.push({ file: newFile, sample: line.slice(1).trim().slice(0, 120) });
     }
   }
   return {
-    suspected: true,
+    suspected: mixedChanges || weakenedTests.length > 0,
     modifiedTestFiles,
     removedAssertions,
+    weakenedTests,
   };
 }
 
@@ -82,6 +93,7 @@ export function runDeterministicDiffCheck({ repo, baseSha, candidateSha, files =
   const resolvedDiffSha = diffSha256 || createHash('sha256').update(String(diffText || '')).digest('hex');
   const checks = [];
   const findings = [];
+  const skippedFiles = [];
 
   const conflictHits = scanConflictMarkersInDiff(diffText);
   checks.push({
@@ -107,12 +119,9 @@ export function runDeterministicDiffCheck({ repo, baseSha, candidateSha, files =
   let deletedSet = new Set();
   if (repo && baseSha && candidateSha) {
     try {
-      const statusOut = gitRaw(repo, ['diff', '--name-status', `${baseSha}..${candidateSha}`]);
-      for (const row of statusOut.split(/\r?\n/)) {
-        const parts = row.split('\t');
-        if (parts[0]?.startsWith('D') && parts[1]) {
-          deletedSet.add(parts[1].replace(/\\/g, '/').trim());
-        }
+      const deleted = gitRaw(repo, ['diff', '--diff-filter=D', '--name-only', '-z', `${baseSha}..${candidateSha}`]);
+      for (const file of deleted.split('\0').filter(Boolean)) {
+        deletedSet.add(file.replace(/\\/g, '/'));
       }
     } catch { /* best-effort */ }
   }
@@ -123,7 +132,10 @@ export function runDeterministicDiffCheck({ repo, baseSha, candidateSha, files =
       const file = String(rawFile).replace(/\\/g, '/').replace(/^\.\//, '');
       if (!file || deletedSet.has(file)) continue;
       const ext = extname(file).toLowerCase();
-      if (!JS_EXTS.has(ext) && ext !== '.json') continue;
+      if (!JS_EXTS.has(ext) && ext !== '.json') {
+        skippedFiles.push(file);
+        continue;
+      }
 
       let blob;
       try {
@@ -201,7 +213,7 @@ export function runDeterministicDiffCheck({ repo, baseSha, candidateSha, files =
   let receiptSha256 = null;
   if (writeReceipt && repo) {
     try {
-      const gitDirRaw = gitRaw(repo, ['rev-parse', '--git-dir']).trim();
+      const gitDirRaw = gitRaw(repo, ['rev-parse', '--git-common-dir']).trim();
       const receiptDir = resolve(repo, gitDirRaw, 'aa-reviews', 'deterministic');
       mkdirSync(receiptDir, { recursive: true });
       receiptPath = join(receiptDir, `${resolvedDiffSha}.json`);
@@ -211,10 +223,12 @@ export function runDeterministicDiffCheck({ repo, baseSha, candidateSha, files =
         candidate_sha: candidateSha || null,
         diff_sha256: resolvedDiffSha,
         checks,
+        skipped_files: skippedFiles,
         findings,
         test_tampering_suspected: testRisk.suspected,
         modified_test_files: testRisk.modifiedTestFiles,
         removed_assertion_count: testRisk.removedAssertions.length,
+        weakened_tests: testRisk.weakenedTests,
         verdict,
         status: verdict,
         ran_at: new Date().toISOString(),
@@ -232,10 +246,12 @@ export function runDeterministicDiffCheck({ repo, baseSha, candidateSha, files =
     status: verdict,
     diff_sha256: resolvedDiffSha,
     checks,
+    skipped_files: skippedFiles,
     findings,
     test_tampering_suspected: testRisk.suspected,
     modified_test_files: testRisk.modifiedTestFiles,
     removed_assertions: testRisk.removedAssertions,
+    weakened_tests: testRisk.weakenedTests,
     receipt_path: receiptPath,
     receipt_sha256: receiptSha256,
   };
