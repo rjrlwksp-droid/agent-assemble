@@ -10,7 +10,7 @@
   <div class="dashboard-container">
     <header class="header">
       <div class="header-title">
-        <h1>TeamCodex 4-Account Quota</h1>
+        <h1 id="dashboard-title">TeamCodex Account Quota</h1>
         <span class="badge badge-subtle" id="connection-status">Connecting...</span>
       </div>
       <div class="header-meta">
@@ -33,12 +33,14 @@
           </svg>
           Refresh
         </button>
+        <button id="btn-add-slot" class="btn-refresh" title="계정 추가">+ 계정 추가</button>
       </div>
     </header>
 
     <div id="global-error-banner" class="alert alert-error hidden">
       <span id="global-error-text">사용량을 확인할 수 없습니다.</span>
     </div>
+    <div id="slot-pending-banner" class="alert alert-warning hidden"><div id="slot-pending-list"></div></div>
 
     <section aria-label="TeamCodex Activity" style="margin: 1rem 0; overflow-wrap: anywhere">
       <strong>Activity</strong>
@@ -55,6 +57,31 @@
       <span>Auto-refreshing every 10s</span> &bull;
       <span>Standalone Local Quota Widget (Port 3470)</span>
     </footer>
+  </div>
+
+  <div id="slot-add-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="slot-add-title">
+    <div class="modal-card">
+      <div class="modal-header"><h2 id="slot-add-title" class="modal-title">계정 추가</h2><button id="slot-add-btn-close" class="modal-close-btn" aria-label="Close">&times;</button></div>
+      <div class="modal-body">
+        <div id="slot-add-state" class="modal-state">로그인을 시작하는 중...</div>
+        <p id="slot-add-url-wrap" class="hidden">아래 링크를 열어 로그인을 완료하세요:<br><a id="slot-add-url" href="#" target="_blank" rel="noopener noreferrer"></a></p>
+        <div id="slot-add-error" class="alert alert-error hidden"></div>
+        <div id="slot-add-success" class="alert alert-success hidden"></div>
+      </div>
+      <div class="modal-footer"><button id="slot-add-btn-cancel" class="btn btn-secondary">취소</button></div>
+    </div>
+  </div>
+
+  <div id="slot-remove-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="slot-remove-title">
+    <div class="modal-card">
+      <div class="modal-header"><h2 id="slot-remove-title" class="modal-title">계정 제거</h2><button id="slot-remove-btn-close" class="modal-close-btn" aria-label="Close">&times;</button></div>
+      <div class="modal-body">
+        <p><strong id="slot-remove-account-name">--</strong> 계정을 제거하시겠습니까? 이 작업은 로그아웃을 포함하며 되돌릴 수 없습니다.</p>
+        <div id="slot-remove-error" class="alert alert-error hidden"></div>
+        <div id="slot-remove-success" class="alert alert-success hidden"></div>
+      </div>
+      <div class="modal-footer"><button id="slot-remove-btn-cancel" class="btn btn-secondary">취소</button><button id="slot-remove-btn-confirm" class="btn btn-primary">제거</button></div>
+    </div>
   </div>
 
   <div id="reset-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title">

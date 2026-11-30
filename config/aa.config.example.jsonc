@@ -3,94 +3,78 @@
   // Agent Assemble (AA) — v2 config schema example
   // Copy to ../aa.config.jsonc and edit.
   //
-  // v1 backward compat: nodes with inline vendor/model/effort are automatically
-  // normalized to a single-entry chain on load. version:1 configs work unchanged.
+  // All slots (`pm` + `worker-1`..`worker-6`) are runtime-agnostic.
+  // Model-specific rules live in each vendor's instruction file (AGENTS.md /
+  // CLAUDE.md / GEMINI.md). Disabled template slots keep `enabled: false` and
+  // `model: null`.
   // ─────────────────────────────────────────────────────────────────────────
   "version": 2,
-
-  // Entry orchestrator node exposed to the connecting (front) agent.
   "entry": "pm",
-
-  // Reserved for future edge enforcement. v0.2 surfaces this via aa_hierarchy but
-  // aa_delegate does not enforce delegates_to edges; the front agent is trusted.
   "strict": false,
 
-  // Optional: override default timeouts (ms).
-  // idle_ms default 240000 — 120s is too short for Codex skill warmup.
-  // hard_ms default 1800000.
   "timeouts": {
-    "idle_ms": 240000,
-    "hard_ms": 1800000
+    "idle_ms": 300000,
+    "attempt_ms": 600000,
+    "hard_ms": 900000
   },
 
   "agents": {
-    // Optional Codex multi-account profiles. Each account owns a distinct,
-    // absolute CODEX_HOME; AA never reads or returns auth.json.
-    // "coder-cx-1": { "role": "worker", "chain": [{ "vendor": "codex", "account_id": "codex-1", "codex_home": "C:\\Users\\you\\.codex-1", "model": "gpt-5.6-terra", "effort": "high" }] },
-    // "coder-cx-2": { "role": "worker", "chain": [{ "vendor": "codex", "account_id": "codex-2", "codex_home": "C:\\Users\\you\\.codex-2", "model": "gpt-5.6-terra", "effort": "high" }] },
-    // "coder-cx-3": { "role": "worker", "chain": [{ "vendor": "codex", "account_id": "codex-3", "codex_home": "C:\\Users\\you\\.codex-3", "model": "gpt-5.6-terra", "effort": "high" }] },
-
-    // Operating-model mode (core/operating-model.mjs planWorkers): each
-    // account-scoped coder needs a SAME-ACCOUNT Luna reserve tier so a
-    // Codex-3-as-PM run can still hand a high-intelligence route to
-    // codex-1/codex-2 without crossing into another account's session.
-    // A chain that instead fails over to a different account's Luna tier
-    // is rejected by planWorkers (see "actual sparse registry never routes
-    // across accounts into PM" in qa/operating-model.test.mjs) -- treated
-    // as an unregistered route, never silently allowed.
-    // "coder-cx-1": { "role": "worker", "chain": [
-    //   { "vendor": "codex", "account_id": "codex-1", "codex_home": "C:\Users\you\.codex-1", "model": "gpt-5.6-terra", "effort": "high", "min_effort": "low", "max_effort": "medium" },
-    //   { "vendor": "codex", "account_id": "codex-1", "codex_home": "C:\Users\you\.codex-1", "model": "gpt-5.6-luna", "effort": "medium", "min_effort": "low", "max_effort": "max" }
-    // ] },
-
-    // ── Orchestrator ──────────────────────────────────────────────────────────────────
-    // Claude PM. Orchestrator-only — drives via MCP, not aa_delegate.
     "pm": {
       "role": "orchestrator",
       "chain": [
-        { "vendor": "claude" }
+        { "vendor": "antigravity", "transport": "local", "model": null }
       ],
-      "delegates_to": ["coder", "qa", "qa_codex"]
-    },
-
-    // ── Coder (3-tier failover chain) ───────────────────────────────────────────────────
-    // Tier 0: Codex gpt-5.6-terra high (dispatched directly via codex exec + stdin)
-    //         model examples: gpt-5.6-sol (frontier), gpt-5.6-terra (balanced), gpt-5.6-luna (fast), gpt-5.5
-    //         vendor "chatgpt" is accepted as an alias of "codex" (auto-normalized)
-    // Tier 1: Antigravity Claude Sonnet 4.6 (agy + ConPTY)
-    // Tier 2: Antigravity Gemini 3.5 Flash High (agy + ConPTY)
-    // Failover triggers on: QUOTA_EXHAUSTED / TIMEOUT / BACKEND_AUTH_FAILED / silent-bail
-    "coder": {
-      "role": "worker",
-      "chain": [
-        { "vendor": "codex",        "model": "gpt-5.6-terra",                    "effort": "high" },
-        { "vendor": "antigravity",  "model": "Claude Sonnet 4.6 (Thinking)" },
-        { "vendor": "antigravity",  "model": "Gemini 3.5 Flash (High)" }
+      "delegates_to": [
+        "worker-1",
+        "worker-2",
+        "worker-3",
+        "worker-4",
+        "worker-5",
+        "worker-6"
       ]
     },
 
-    // ── QA Reviewer ─────────────────────────────────────────────────────────
-    // review_only:true — aa_delegate to this agent emits a warning.
-    // aa_review auto-selects this node when agent is not specified.
-    "qa": {
+    "worker-1": {
       "role": "worker",
-      "review_only": true,
       "chain": [
-        { "vendor": "antigravity", "family": "gemini", "model": "Gemini 3.1 Pro (High)" }
+        { "vendor": "codex", "model": "gpt-6.2-sol", "effort": "medium", "min_effort": "low", "max_effort": "medium" },
+        { "vendor": "codex", "model": "gpt-6-luna", "effort": "max", "min_effort": "low", "max_effort": "max" }
       ]
     },
-
-    // Codex is a separate review backend/family.  aa_review prefers it when the
-    // author used Antigravity, so the receipt can prove cross-provider review.
-    "qa_codex": {
+    "worker-2": {
       "role": "worker",
-      "review_only": true,
       "chain": [
-        { "vendor": "codex", "family": "codex" }
+        { "vendor": "codex", "model": "gpt-6.2-sol", "effort": "medium", "min_effort": "low", "max_effort": "medium" },
+        { "vendor": "codex", "model": "gpt-6-luna", "effort": "max", "min_effort": "low", "max_effort": "max" }
+      ]
+    },
+    "worker-3": {
+      "role": "worker",
+      "chain": [
+        { "vendor": "antigravity", "account_id": "agy-2", "transport": "local", "family": "gemini", "model": "gemini-4-hydrogen-high" },
+        { "vendor": "antigravity", "account_id": "agy-2", "transport": "local", "family": "gemini", "model": "gemini-4-hydrogen-xhigh" }
+      ]
+    },
+    "worker-4": {
+      "role": "worker",
+      "chain": [
+        { "vendor": "antigravity", "account_id": "agy-2", "transport": "local", "family": "claude", "model": "claude-opus-5-5-high" },
+        { "vendor": "antigravity", "account_id": "agy-2", "transport": "local", "family": "claude", "model": "claude-opus-5-5-medium" }
+      ]
+    },
+    "worker-5": {
+      "role": "worker",
+      "chain": [
+        { "vendor": "antigravity", "account_id": "agy-1", "transport": "wsl", "wsl_distro": "Ubuntu-24.04", "wsl_agy_bin": "/home/ubuntu/.local/bin/agy", "family": "gemini", "model": "gemini-4-hydrogen-high" },
+        { "vendor": "antigravity", "account_id": "agy-1", "transport": "wsl", "wsl_distro": "Ubuntu-24.04", "wsl_agy_bin": "/home/ubuntu/.local/bin/agy", "family": "gemini", "model": "gemini-4-hydrogen-xhigh" }
+      ]
+    },
+    "worker-6": {
+      "role": "worker",
+      "enabled": false,
+      "chain": [
+        { "vendor": "antigravity", "account_id": "agy-1", "transport": "wsl", "wsl_distro": "Ubuntu-24.04", "wsl_agy_bin": "/home/ubuntu/.local/bin/agy", "family": "claude", "model": null }
       ]
     }
   }
-
-  // Graph: pm(claude) → { coder(3-tier chain), qa(gemini), qa_codex review_only }
-  // Reshape however you like — swap vendors, add nodes, rewire edges.
 }

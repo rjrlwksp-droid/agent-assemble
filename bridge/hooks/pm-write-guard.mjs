@@ -29,7 +29,7 @@ function deny({ tool, target, lines, rule }) {
         `[pm-write-guard] ${tool} blocked: ${target}\n` +
         `  Assessed changed lines: ${renderedLines}\n` +
         `  Rule: ${rule}\n` +
-        `Delegate implementation: aa_delegate({agent:'coder-cx'|'coder-gem'|'coder-cla', task, cwd})\n` +
+        `Delegate implementation: aa_delegate({agent:'worker-1'|'worker-2'|'worker-3'|'worker-4'|'worker-5', task, cwd}) (check aa_agents)\n` +
         `Emergency bypass: PM_WRITE_GUARD_OFF=1`,
     },
   });

@@ -38,6 +38,7 @@ import {
 import { reserveRelay, RELAY_TOOL } from './pm-relay/control.mjs';
 import { capEffort, capTier, isLunaModel } from './adapters/effort-policy.mjs';
 import { classifyRisk } from './bridge/policy/risk.mjs';
+import { runDeterministicDiffCheck } from './bridge/hooks/lib/deterministic-diff-check.mjs';
 import { readJsonFile, writeJsonFileAtomic } from './core/state-store.mjs';
 import { createTeamcodexQuotaProvider } from './pm-relay/quota-adapter.mjs?p1=20260922';
 import { planWorkers, contractPrompt } from './core/operating-model.mjs?p1=20260922';
@@ -139,17 +140,31 @@ function normalizeVendor(v) {
   return lv;
 }
 
+function isAgentDisabled(def) {
+  return Boolean(def?.enabled === false || def?.disabled === true);
+}
+
+function isEntryDisabled(entry) {
+  return Boolean(entry?.enabled === false || entry?.disabled === true || entry?.model === null);
+}
+
 function normalizeAgentNode(def) {
   // Normalize vendors in chain entries
   if (Array.isArray(def.chain) && def.chain.length > 0) {
-    return { ...def, chain: def.chain.map(e => capTier({ ...e, vendor: normalizeVendor(e.vendor) })) };
+    return {
+      ...def,
+      chain: def.chain.map(e => {
+        const normalized = { ...e, vendor: normalizeVendor(e.vendor) };
+        return normalized.vendor ? capTier(normalized) : normalized;
+      }),
+    };
   }
   // v1 inline: promote to single-element chain
   if (def.vendor) {
     const entry = { vendor: normalizeVendor(def.vendor) };
-    if (def.model)  entry.model  = def.model;
+    if (def.model !== undefined) entry.model = def.model;
     if (def.effort) entry.effort = def.effort;
-    return { ...def, chain: [capTier(entry)] };
+    return { ...def, chain: [entry.vendor ? capTier(entry) : entry] };
   }
   return def;
 }
@@ -192,10 +207,20 @@ export function isSunset(entry, now = new Date()) {
   return currentTime >= sunsetTime;
 }
 
-function validateChainEntry(agentId, entry, tierIndex) {
+function validateChainEntry(agentId, entry, tierIndex, agentDef = null) {
+  const templateDisabled = isAgentDisabled(agentDef) || isEntryDisabled(entry);
+  const isOrchestratorNode = agentDef?.role === 'orchestrator' || agentDef?.role === 'pm';
   const vendor = normalizeVendor(entry?.vendor);
+  if ((templateDisabled || isOrchestratorNode) && !vendor) {
+    return;
+  }
   if (!SUPPORTED_VENDORS.has(vendor)) {
     throw new Error(`Agent '${agentId}' tier ${tierIndex} has unsupported vendor '${entry?.vendor}'`);
+  }
+  if ((templateDisabled || isOrchestratorNode) && (entry?.model === null || entry?.model === undefined)) {
+    if (entry.effort === undefined && entry.min_effort === undefined && entry.max_effort === undefined) {
+      return;
+    }
   }
   const hasAccountId = entry.account_id !== undefined;
   const hasCodexHome = entry.codex_home !== undefined;
@@ -219,11 +244,29 @@ function validateChainEntry(agentId, entry, tierIndex) {
   if (hasCodexHome && (typeof entry.codex_home !== 'string' || !isAbsolute(entry.codex_home))) {
     throw new Error(`Agent '${agentId}' tier ${tierIndex} codex_home must be an absolute path`);
   }
-  if (!hasAccountPool && (hasAccountId !== hasCodexHome)) {
+  if (!hasAccountPool && vendor === 'codex' && (hasAccountId !== hasCodexHome)) {
     throw new Error(`Agent '${agentId}' tier ${tierIndex} must set account_id and codex_home together`);
   }
-  if ((hasAccountId || hasCodexHome) && vendor !== 'codex') {
-    throw new Error(`Agent '${agentId}' tier ${tierIndex} account_id/codex_home are only valid for vendor 'codex'`);
+  if (hasCodexHome && vendor !== 'codex') {
+    throw new Error(`Agent '${agentId}' tier ${tierIndex} codex_home is only valid for vendor 'codex'`);
+  }
+  if (hasAccountId && vendor !== 'codex' && vendor !== 'antigravity') {
+    throw new Error(`Agent '${agentId}' tier ${tierIndex} account_id is only valid for vendor 'codex' or 'antigravity'`);
+  }
+  if (entry.transport !== undefined) {
+    const t = String(entry.transport).toLowerCase();
+    if (t !== 'local' && t !== 'wsl') {
+      throw new Error(`Agent '${agentId}' tier ${tierIndex} transport must be 'local' or 'wsl'`);
+    }
+    if (t === 'wsl' && vendor !== 'antigravity') {
+      throw new Error(`Agent '${agentId}' tier ${tierIndex} transport 'wsl' is only supported for vendor 'antigravity'`);
+    }
+  }
+  if (entry.wsl_distro !== undefined && (typeof entry.wsl_distro !== 'string' || !entry.wsl_distro.trim())) {
+    throw new Error(`Agent '${agentId}' tier ${tierIndex} wsl_distro must be a non-empty string`);
+  }
+  if (entry.wsl_agy_bin !== undefined && (typeof entry.wsl_agy_bin !== 'string' || !entry.wsl_agy_bin.startsWith('/'))) {
+    throw new Error(`Agent '${agentId}' tier ${tierIndex} wsl_agy_bin must be a POSIX absolute path`);
   }
 
   if (entry.effort && String(entry.effort).toLowerCase() === 'ultra') {
@@ -347,7 +390,7 @@ function validateConfig(cfg) {
 
   for (const [agentId, def] of Object.entries(cfg.agents)) {
     for (const [tierIndex, chainEntry] of (def.chain || []).entries()) {
-      validateChainEntry(agentId, chainEntry, tierIndex);
+      validateChainEntry(agentId, chainEntry, tierIndex, def);
     }
   }
   const visiting = new Set(), visited = new Set();
@@ -832,6 +875,10 @@ async function dispatchChainEntry(entry, agentId, task, cwd, sessionId, timerOpt
       model: model || '',
       cliModel: cliModel || model || '',
       effort: effort || null,
+      account_id: entry.account_id || null,
+      transport: entry.transport || null,
+      wsl_distro: entry.wsl_distro || null,
+      wsl_agy_bin: entry.wsl_agy_bin || null,
     };
     return finalize(await dispatchAgy(tierObj, coderTask, cwd, sessionId, diffFromTaskBase, timerOpts));
   }
@@ -986,21 +1033,79 @@ function pmRouteRequired() {
   };
 }
 
+export function resolvePmQuotaIdentity(config = CONFIG, opts = {}) {
+  const pmDef = config?.agents?.[config?.entry] || config?.agents?.pm || null;
+  const pmEntry = pmDef?.chain?.[0] || pmDef || {};
+  const vendor = normalizeVendor(opts.pmVendor || process.env.AA_PM_VENDOR || pmEntry.vendor || null) || null;
+  const accountId = opts.pmAccount || process.env.AA_PM_ACCOUNT || pmEntry.account_id || null;
+  const transport = String(opts.pmTransport || process.env.AA_PM_TRANSPORT || pmEntry.transport || 'local').trim().toLowerCase();
+  const explicitFamily = opts.pmFamily || process.env.AA_PM_FAMILY || pmEntry.family || null;
+  const family = explicitFamily
+    ? String(explicitFamily).trim().toLowerCase()
+    : (pmEntry.model ? reviewIdentity({ vendor, model: pmEntry.model }).family : null);
+  return { vendor, account_id: accountId, transport, family };
+}
+
+export function inferPmQuotaRelation(config = CONFIG, entry = {}, opts = {}) {
+  const pm = resolvePmQuotaIdentity(config, opts);
+  const entryVendor = normalizeVendor(entry?.vendor || null) || null;
+  const entryAccount = entry?.account_id || null;
+  const entryTransport = String(entry?.transport || 'local').trim().toLowerCase();
+
+  let sharesPmQuota = false;
+  if (pm.account_id && entryAccount) {
+    sharesPmQuota = entryAccount === pm.account_id;
+  } else if (pm.vendor && entryVendor === pm.vendor && entryTransport === pm.transport) {
+    sharesPmQuota = true;
+  }
+
+  let samePmFamily = false;
+  if (sharesPmQuota) {
+    const entryFamily = reviewIdentity(entry).family;
+    if (pm.family) samePmFamily = entryFamily === pm.family;
+    else if (pm.vendor === 'antigravity') samePmFamily = entryFamily === 'gemini';
+  }
+
+  return {
+    shares_pm_quota: sharesPmQuota,
+    same_pm_family: samePmFamily,
+    pm_identity: pm,
+  };
+}
+
+function agentListSortRank(item) {
+  if (item.route_kind === 'desktop_pm') return 0;
+  if (!item.enabled) return 4;
+  if (!item.shares_pm_quota) return 1;
+  return item._same_pm_family ? 3 : 2;
+}
+
 // ─── aa_hierarchy ─────────────────────────────────────────────────────────────
 function getHierarchy() {
   if (CONFIG_ERROR) return { error: CONFIG_ERROR };
   const agents = [], edges = [];
   for (const [id, def] of Object.entries(CONFIG.agents)) {
+    const enabled = !isAgentDisabled(def);
+    const isPm = isPmAgent(id, def);
+    const first = def.chain?.[0] || def || {};
+    const rel = isPm ? { shares_pm_quota: false, same_pm_family: false } : inferPmQuotaRelation(CONFIG, first);
+    const quotaPriority = isPm
+      ? 'orchestrator'
+      : (!enabled ? 'disabled' : (rel.shares_pm_quota ? 'pm_shared_lowest' : 'primary'));
     agents.push({
       id,
-      vendor: def.vendor || def.chain?.[0]?.vendor,
-      model: def.model || def.chain?.[0]?.model,
+      enabled,
+      vendor: def.vendor ?? def.chain?.[0]?.vendor ?? null,
+      model: def.model ?? def.chain?.[0]?.model ?? null,
       account_id: def.chain?.[0]?.account_id || null,
       account_pool: def.chain?.[0]?.account_pool || null,
       role: def.role,
       review_only: def.review_only || false,
-      dispatchable: !isPmAgent(id, def),
-      route_kind: isPmAgent(id, def) ? 'desktop_pm' : 'worker',
+      dispatchable: enabled && !isPm,
+      route_kind: isPm ? 'desktop_pm' : (enabled ? 'worker' : 'disabled_template'),
+      shares_pm_quota: rel.shares_pm_quota,
+      quota_priority: quotaPriority,
+      _same_pm_family: rel.same_pm_family,
       chain: publicChain(def.chain),
       delegates_to: def.delegates_to || [],
     });
@@ -1008,24 +1113,40 @@ function getHierarchy() {
       for (const t of def.delegates_to) edges.push([id, t]);
     }
   }
+  for (const item of agents) delete item._same_pm_family;
   return { entry: CONFIG.entry, version: CONFIG.version || 1, strict: Boolean(CONFIG.strict), agents, edges };
 }
 
 // ─── aa_agents ───────────────────────────────────────────────────────────────
 function getAgents() {
   if (CONFIG_ERROR) return { error: CONFIG_ERROR };
-  const agents = Object.entries(CONFIG.agents).map(([id, def]) => ({
-    id,
-    vendor: def.vendor || def.chain?.[0]?.vendor,
-    model: def.model || def.chain?.[0]?.model,
-    account_id: def.chain?.[0]?.account_id || null,
-    account_pool: def.chain?.[0]?.account_pool || null,
-    role: def.role,
-    review_only: def.review_only || false,
-    dispatchable: !isPmAgent(id, def),
-    route_kind: isPmAgent(id, def) ? 'desktop_pm' : 'worker',
-    chain: publicChain(def.chain),
-  }));
+  const agents = Object.entries(CONFIG.agents).map(([id, def]) => {
+    const enabled = !isAgentDisabled(def);
+    const isPm = isPmAgent(id, def);
+    const first = def.chain?.[0] || def || {};
+    const rel = isPm ? { shares_pm_quota: false, same_pm_family: false } : inferPmQuotaRelation(CONFIG, first);
+    const quotaPriority = isPm
+      ? 'orchestrator'
+      : (!enabled ? 'disabled' : (rel.shares_pm_quota ? 'pm_shared_lowest' : 'primary'));
+    return {
+      id,
+      enabled,
+      vendor: def.vendor ?? def.chain?.[0]?.vendor ?? null,
+      model: def.model ?? def.chain?.[0]?.model ?? null,
+      account_id: def.chain?.[0]?.account_id || null,
+      account_pool: def.chain?.[0]?.account_pool || null,
+      role: def.role,
+      review_only: def.review_only || false,
+      dispatchable: enabled && !isPm,
+      route_kind: isPm ? 'desktop_pm' : (enabled ? 'worker' : 'disabled_template'),
+      shares_pm_quota: rel.shares_pm_quota,
+      quota_priority: quotaPriority,
+      _same_pm_family: rel.same_pm_family,
+      chain: publicChain(def.chain),
+    };
+  });
+  agents.sort((a, b) => agentListSortRank(a) - agentListSortRank(b));
+  for (const item of agents) delete item._same_pm_family;
   return { agents };
 }
 
@@ -1038,7 +1159,22 @@ function getQuotaStatus(args) {
   const live = [];
   for (const [agentId, def] of Object.entries(CONFIG.agents)) {
     if (def.role === 'orchestrator' || def.role === 'pm') continue;
+    if (isAgentDisabled(def) && targetAgent !== agentId) continue;
     if (targetAgent && agentId !== targetAgent) continue;
+    if (isAgentDisabled(def)) {
+      const first = def.chain?.[0] || {};
+      live.push({
+        agent: agentId,
+        enabled: false,
+        state: 'DISABLED',
+        account_id: first.account_id || null,
+        account_pool: first.account_pool || null,
+        vendor: first.vendor || null,
+        model: first.model ?? null,
+        chain_length: def.chain?.length || 0,
+      });
+      continue;
+    }
     const first = def.chain?.[0] || {};
     const key = accountStateKey(agentId, first);
     const chainLength = def.chain?.length || 1;
@@ -1095,6 +1231,90 @@ function getQuotaStatus(args) {
     return Number.isFinite(expiry) && expiry > now;
   });
   return { agents: live, shared_health, health_schema: STATE.health_schema || 1 };
+}
+
+const VALID_DIFFICULTIES = new Set(['low', 'medium', 'high']);
+
+export function applyDifficultyRouting(baseChain, args = {}) {
+  const rawDiff = args?.difficulty;
+  if (rawDiff == null || rawDiff === '') return { chain: baseChain, applied: null };
+  const diff = String(rawDiff).trim().toLowerCase();
+  if (!VALID_DIFFICULTIES.has(diff)) {
+    return { error: `Unsupported difficulty '${rawDiff}'. Expected low|medium|high.` };
+  }
+  if (args?.model || (args?.tier !== undefined && args?.tier !== null)) {
+    return { chain: baseChain, applied: null };
+  }
+  const active = baseChain.filter(entry => !isEntryDisabled(entry) && !isSunset(entry));
+  if (active.length <= 1) {
+    if (active.length === 1 && active[0].vendor === 'codex' && !args?.effort) {
+      const targetEffort = diff === 'low' ? 'low' : 'medium';
+      return {
+        chain: [capTier({ ...active[0], effort: targetEffort })],
+        applied: { difficulty: diff, model: active[0].model || null, effort: targetEffort },
+      };
+    }
+    return { chain: baseChain, applied: null };
+  }
+
+  const firstVendor = normalizeVendor(active[0]?.vendor);
+  if (firstVendor === 'codex') {
+    const lunaEntries = active.filter(entry => isLunaModel(entry));
+    const solEntries = active.filter(entry => !isLunaModel(entry) && /sol/i.test(entry.model || ''));
+    const otherEntries = active.filter(entry => !lunaEntries.includes(entry) && !solEntries.includes(entry));
+    if (diff === 'low') {
+      const primaryLuna = lunaEntries[0];
+      if (primaryLuna) {
+        const lunaEff = args?.effort || 'low';
+        const reordered = [
+          capTier({ ...primaryLuna, effort: lunaEff }),
+          ...solEntries.map(e => capTier({ ...e, effort: e.effort || 'medium' })),
+          ...otherEntries,
+          ...lunaEntries.slice(1),
+        ];
+        return {
+          chain: reordered,
+          applied: { difficulty: diff, model: primaryLuna.model || null, effort: lunaEff },
+        };
+      }
+    } else if (diff === 'medium' || diff === 'high') {
+      const primarySol = solEntries[0];
+      if (primarySol) {
+        const solEff = args?.effort || primarySol.effort || 'medium';
+        const reordered = [
+          capTier({ ...primarySol, effort: solEff }),
+          ...solEntries.slice(1),
+          ...otherEntries,
+          ...lunaEntries,
+        ];
+        return {
+          chain: reordered,
+          applied: { difficulty: diff, model: primarySol.model || null, effort: solEff },
+        };
+      }
+    }
+    return { chain: baseChain, applied: null };
+  }
+
+  if (firstVendor === 'antigravity') {
+    const isHydrogen = active.some(e => /hydrogen/i.test(e.model || ''));
+    const isClaudeAgy = active.some(e => /claude|opus|sonnet/i.test(e.model || ''));
+    if (isHydrogen) {
+      const pick = diff === 'high'
+        ? active.find(e => /-xhigh$/i.test(e.model || '')) || active[0]
+        : active.find(e => /-high$/i.test(e.model || '')) || active.find(e => /-medium$/i.test(e.model || '')) || active[0];
+      const reordered = [pick, ...active.filter(e => e !== pick)];
+      return { chain: reordered, applied: { difficulty: diff, model: pick.model || null } };
+    }
+    if (isClaudeAgy) {
+      const pick = diff === 'low'
+        ? active.find(e => /-medium$/i.test(e.model || '')) || active[0]
+        : active.find(e => /-high$/i.test(e.model || '')) || active[0];
+      const reordered = [pick, ...active.filter(e => e !== pick)];
+      return { chain: reordered, applied: { difficulty: diff, model: pick.model || null } };
+    }
+  }
+  return { chain: baseChain, applied: null };
 }
 
 // ─── buildOverriddenChain ─────────────────────────────────────────────────────
@@ -1214,6 +1434,7 @@ export async function delegateTask(args) {
 
   const def = CONFIG.agents[agent];
   if (!def) return { error: `Agent '${agent}' is not defined in config` };
+  if (isAgentDisabled(def)) return { error: `Agent '${agent}' is disabled (template slot). Enable it and set a model in aa.config.jsonc before delegating.` };
   let managedRoute = null;
   let pmSession = null;
   if (args.pm_session_id) {
@@ -1238,9 +1459,13 @@ export async function delegateTask(args) {
     return { error: `cwd is not a git repo: ${cwd}` };
   }
 
-  // Build effective chain (with optional overrides)
-  const baseChain = def.chain || [];
-  if (baseChain.length === 0) return { error: `Agent '${agent}' has no chain entries.` };
+  // Build effective chain (with optional difficulty routing & overrides)
+  const rawChain = (def.chain || []).filter(entry => !isEntryDisabled(entry));
+  if (rawChain.length === 0) return { error: `Agent '${agent}' has no enabled chain entries.` };
+
+  const difficultyRouting = applyDifficultyRouting(rawChain, args);
+  if (difficultyRouting.error) return { error: difficultyRouting.error };
+  const baseChain = difficultyRouting.chain;
 
   const overrideResult = buildOverriddenChain(baseChain, {
     tier:   Number(args.tier   ?? 0),
@@ -1250,6 +1475,7 @@ export async function delegateTask(args) {
   });
   if (overrideResult.error) return { error: overrideResult.error };
   let { effectiveChain, overrideApplied } = overrideResult;
+  if (!overrideApplied && difficultyRouting.applied) overrideApplied = difficultyRouting.applied;
   if (args.model) effectiveChain = effectiveChain.filter(entry => entry.model === args.model);
   if (args.vendor) effectiveChain = effectiveChain.filter(entry => entry.vendor === normalizeVendor(args.vendor));
   if (managedRoute) {
@@ -1745,6 +1971,8 @@ export async function delegateTask(args) {
       result,
       base_sha: out.baseCommit || null,
       candidate_sha: candidateCommit?.code === 0 ? candidateCommit.stdout.trim() : null,
+      author_agent: last?.agent || agent || null,
+      author_account: identityEntry?.account_id || null,
       author_vendor: identityEntry?.vendor || null,
       author_backend: authorIdentity.backend,
       author_family: authorIdentity.family,
@@ -1787,7 +2015,11 @@ function validateWorkerTaskArgs(args) {
   const def = CONFIG.agents[args.agent];
   if (!def) throw new Error(`Agent '${args.agent}' is not defined in config`);
   if (isPmAgent(args.agent, def)) return pmRouteRequired();
-  const override = buildOverriddenChain(def.chain || [], {
+  if (isAgentDisabled(def)) throw new Error(`Agent '${args.agent}' is disabled (template slot).`);
+  const activeChain = (def.chain || []).filter(entry => !isEntryDisabled(entry));
+  const diffRes = applyDifficultyRouting(activeChain, args);
+  if (diffRes.error) throw new Error(diffRes.error);
+  const override = buildOverriddenChain(diffRes.chain, {
     tier: Number(args.tier ?? 0),
     vendor: args.vendor || null,
     model: args.model || null,
@@ -2395,7 +2627,7 @@ async function runBackgroundTask(taskId) {
 // ─── aa_review ────────────────────────────────────────────────────────────────
 // { task_id?, agent?, cwd?, worktree?, focus?, base_sha?, candidate_sha?, author_vendor?, ts? }
 // agent defaults to first review_only:true node; error if none found.
-function buildReviewPrompt({ target, focus, diffInfo, baseSha, candidateSha, phase = 'fast', candidates = [] }) {
+function buildReviewPrompt({ target, focus, diffInfo, baseSha, candidateSha, phase = 'fast', candidates = [], testAlert = null }) {
   const cap = Number(process.env.AA_REVIEW_DIFF_CAP || 20_000);
   const changedFiles = diffInfo?.files?.length ? diffInfo.files.join('\n') : '(none)';
   const initialDiff = diffInfo?.diff
@@ -2412,6 +2644,7 @@ function buildReviewPrompt({ target, focus, diffInfo, baseSha, candidateSha, pha
     'Return a single JSON fenced block or REVIEW_FINDINGS_JSON marker containing {"findings":[...]}.',
     'Each finding needs severity, category, file, line, title, failure_scenario, and evidence; file and line are required for confirmable findings.',
     'Use severity values CRITICAL, HIGH, MEDIUM, or LOW.',
+    testAlert || null,
     phase === 'verify' ? 'Validate the supplied candidates. Set every finding status to confirmed, rejected, or needs_manual_review.' : null,
     'End stdout with a single standalone PASS, WARNING, or FAIL verdict line.',
     'If no issues are found, print a concise no-findings summary followed by PASS.',
@@ -2474,6 +2707,8 @@ export function selectReviewRoute({
   config = CONFIG,
   state = loadState(),
   authorIdentity = null,
+  authorAgent = null,
+  authorAccount = null,
   agent = null,
   tier = null,
   risk = 'LOW',
@@ -2489,6 +2724,9 @@ export function selectReviewRoute({
     if (!def) {
       return { ok: false, reason: `Agent '${agent}' not defined in config.` };
     }
+    if (isAgentDisabled(def)) {
+      return { ok: false, reason: `Agent '${agent}' is disabled (template slot).` };
+    }
     const chain = def.chain || [];
     if (chain.length === 0) {
       return { ok: false, reason: `Agent '${agent}' has no chain entries.` };
@@ -2498,6 +2736,9 @@ export function selectReviewRoute({
       return { ok: false, reason: `tier ${targetTier} is invalid or out of range for agent '${agent}' (${chain.length} tier(s)).` };
     }
     const tierEntry = chain[targetTier];
+    if (isEntryDisabled(tierEntry)) {
+      return { ok: false, reason: `Agent '${agent}' tier ${targetTier} is disabled.` };
+    }
     if (isSunset(tierEntry)) {
       return { ok: false, reason: `Agent '${agent}' tier ${targetTier} is sunset.` };
     }
@@ -2569,16 +2810,20 @@ export function selectReviewRoute({
     const chain = def.chain || [];
     for (let tIdx = 0; tIdx < chain.length; tIdx++) {
       const tierEntry = chain[tIdx];
-      if (isSunset(tierEntry) || tierEntry.disabled === true || tierEntry.enabled === false) continue;
+      if (isSunset(tierEntry) || isEntryDisabled(tierEntry)) continue;
       const tierId = reviewIdentity(tierEntry);
+      const rel = inferPmQuotaRelation(config, tierEntry);
       candidates.push({
         agent: agentId,
         tier: tIdx,
         vendor: normalizeVendor(tierEntry.vendor),
+        account_id: tierEntry.account_id || null,
         model: tierEntry.model || null,
         effort: tierEntry.effort || null,
         backend: tierId.backend,
         family: tierId.family,
+        pm_shared_quota: rel.shares_pm_quota,
+        is_pm_gemini: rel.same_pm_family,
         rawEntry: tierEntry,
       });
     }
@@ -2614,36 +2859,50 @@ export function selectReviewRoute({
     return { ok: false, reason: firstEffortBoundError };
   }
 
-  const unknownAuthor = authorIdentity === null;
+  const unknownAuthor = authorIdentity === null && !authorAgent && !authorAccount;
+  const isSameAuthor = c => Boolean(
+    (authorAgent && c.agent === authorAgent)
+    || (authorAccount && c.account_id && c.account_id === authorAccount)
+  );
+  const rankCandidates = list => [...list].sort((a, b) => {
+    const selfA = isSameAuthor(a) ? 1 : 0;
+    const selfB = isSameAuthor(b) ? 1 : 0;
+    if (selfA !== selfB) return selfA - selfB;
+    const pmGemA = a.is_pm_gemini ? 1 : 0;
+    const pmGemB = b.is_pm_gemini ? 1 : 0;
+    if (pmGemA !== pmGemB) return pmGemA - pmGemB;
+    const pmA = a.pm_shared_quota ? 1 : 0;
+    const pmB = b.pm_shared_quota ? 1 : 0;
+    if (risk !== 'HIGH' && pmA !== pmB) return pmA - pmB;
+    if (authorIdentity) {
+      const diffBackendA = a.backend !== authorIdentity.backend ? 1 : 0;
+      const diffBackendB = b.backend !== authorIdentity.backend ? 1 : 0;
+      if (diffBackendA !== diffBackendB) return diffBackendB - diffBackendA;
+    }
+    if (pmA !== pmB) return pmA - pmB;
+    return a.tier - b.tier;
+  });
+
   let selected = null;
   let fallbackSameFamily = false;
   let selectionReason = '';
 
   if (unknownAuthor) {
-    compatibleCandidates.sort((a, b) => a.tier - b.tier);
-    selected = compatibleCandidates[0];
+    selected = rankCandidates(compatibleCandidates)[0];
     fallbackSameFamily = false;
     selectionReason = 'unknown_author';
   } else {
-    const diffFamilyCandidates = compatibleCandidates.filter(c => c.family !== authorIdentity.family);
+    const nonSelfPool = compatibleCandidates.filter(c => !isSameAuthor(c));
+    const searchPool = nonSelfPool.length > 0 ? nonSelfPool : compatibleCandidates;
+    const diffFamilyCandidates = authorIdentity
+      ? searchPool.filter(c => c.family !== authorIdentity.family)
+      : searchPool;
     if (diffFamilyCandidates.length > 0) {
-      diffFamilyCandidates.sort((a, b) => {
-        const diffBackendA = a.backend !== authorIdentity.backend ? 1 : 0;
-        const diffBackendB = b.backend !== authorIdentity.backend ? 1 : 0;
-        if (diffBackendA !== diffBackendB) return diffBackendB - diffBackendA;
-        return a.tier - b.tier;
-      });
-      selected = diffFamilyCandidates[0];
+      selected = rankCandidates(diffFamilyCandidates)[0];
       fallbackSameFamily = false;
-      selectionReason = 'cross_family_diversity';
+      selectionReason = authorIdentity ? 'cross_family_diversity' : 'distinct_author_slot';
     } else {
-      compatibleCandidates.sort((a, b) => {
-        const diffBackendA = a.backend !== authorIdentity.backend ? 1 : 0;
-        const diffBackendB = b.backend !== authorIdentity.backend ? 1 : 0;
-        if (diffBackendA !== diffBackendB) return diffBackendB - diffBackendA;
-        return a.tier - b.tier;
-      });
-      selected = compatibleCandidates[0];
+      selected = rankCandidates(searchPool)[0];
       fallbackSameFamily = true;
       selectionReason = 'fallback_same_family';
     }
@@ -2985,8 +3244,85 @@ async function fastReviewTask(args, internalCtx = null) {
     return { error: e.message };
   }
 
-  const risk = reviewRisk(initialDiffInfo.files);
+  let risk = reviewRisk(initialDiffInfo.files);
+  let detCheck = null;
+  let testAlert = null;
+  if (!isRecursion && process.env.AA_DET_PRECHECK_OFF !== '1') {
+    detCheck = runDeterministicDiffCheck({
+      repo: cwd,
+      baseSha,
+      candidateSha,
+      files: initialDiffInfo.files,
+      diffText: initialDiffInfo.diff,
+      diffSha256: initialDiffInfo.diff_sha256,
+      writeReceipt: !args.internal_pass,
+    });
+    if (detCheck.test_tampering_suspected) {
+      risk = 'HIGH';
+      testAlert = `[TEST-INTEGRITY ALERT] Both source and test files (${detCheck.modified_test_files.join(', ')}) were modified; verify assertions were not weakened or deleted to hide bugs.`;
+    }
+    if (!detCheck.ok && !args.internal_pass && (args.phase || 'fast') === 'fast') {
+      const detTaskId = internalTaskId || newTaskId();
+      const detReceipt = {
+        schema: 3,
+        task_id: args.task_id || detTaskId,
+        base_sha: baseSha,
+        candidate_sha: candidateSha,
+        diff_sha256: initialDiffInfo.diff_sha256,
+        reviewer_vendor: 'deterministic',
+        reviewer_backend: 'deterministic',
+        reviewer_family: 'deterministic',
+        reviewer_model: 'aa-det-precheck',
+        rubric_sha256: createHash('sha256').update(String(focus || '')).digest('hex'),
+        deterministic_checks_receipt_sha256: detCheck.receipt_sha256,
+        author_agent: boundTask?.author_agent || boundTask?.agent || args.author_agent || null,
+        author_account: boundTask?.author_account || boundTask?.result?.account_id_used || args.author_account || null,
+        author_vendor: boundTask?.author_vendor || boundTask?.vendor_used || args.author_vendor || null,
+        reviewer_agent: 'deterministic-precheck',
+        reviewer_account: null,
+        diversity_ok: true,
+        execution_status: 'OK',
+        review_verdict: 'FAIL',
+        mode: 'fast',
+        policy: { min_severity: args.min_severity || 'LOW', lenses: args.lenses || null },
+        required_pass_success: false,
+        passes: [{ role: 'deterministic', agent: 'deterministic-precheck', provider: 'deterministic', backend: 'deterministic', family: 'deterministic', model: 'aa-det-precheck', execution_status: 'OK', raw_sha256: detCheck.receipt_sha256 }],
+        raw_finding_count: detCheck.findings.length,
+        deduped_finding_count: detCheck.findings.length,
+        confirmed_finding_count: detCheck.findings.length,
+        findings: detCheck.findings,
+        raw_review: detCheck.findings.map(f => `[${f.severity}] ${f.file}:${f.line} ${f.title}: ${f.evidence}`).join('\n'),
+        created_at: args.ts || null,
+      };
+      detReceipt.deterministic_receipt_sha256 = createHash('sha256').update(JSON.stringify(detReceipt)).digest('hex');
+      let detReceiptPath = null;
+      try { detReceiptPath = await writeReviewReceipt(cwd, detReceipt); } catch { /* ignore */ }
+      return {
+        status: 'FAIL',
+        task_id: detTaskId,
+        bound_task_id: args.task_id || null,
+        review_agent: 'deterministic-precheck',
+        vendor_used: 'deterministic',
+        review_target: target,
+        base_sha: baseSha,
+        candidate_sha: candidateSha,
+        diff_sha256: initialDiffInfo.diff_sha256,
+        files_reviewed: initialDiffInfo.files,
+        execution_status: 'OK',
+        review_verdict: 'FAIL',
+        review_risk: risk,
+        deterministic_precheck: detCheck,
+        findings: detCheck.findings,
+        receipt_path: detReceiptPath,
+        exit_reason: 'DETERMINISTIC_PRECHECK_FAILED',
+        duration_ms: Date.now() - internalStarted,
+        note: 'Deterministic pre-check detected syntax errors or conflict markers before LLM review (0 LLM tokens spent).',
+      };
+    }
+  }
 
+  const authorAgent  = boundTask?.author_agent || boundTask?.agent || args.author_agent || null;
+  const authorAccount = boundTask?.author_account || boundTask?.result?.account_id_used || args.author_account || null;
   const authorVendor = boundTask?.author_vendor || boundTask?.vendor_used || args.author_vendor;
   const authorModel  = boundTask?.author_model  || boundTask?.model_used  || args.author_model;
   const authorIdentity = authorVendor
@@ -3002,6 +3338,8 @@ async function fastReviewTask(args, internalCtx = null) {
     config: CONFIG,
     state: loadState(),
     authorIdentity,
+    authorAgent,
+    authorAccount,
     agent: args.agent || null,
     tier: args.tier !== undefined ? Number(args.tier) : null,
     risk,
@@ -3090,12 +3428,14 @@ async function fastReviewTask(args, internalCtx = null) {
     reviewRoot = isolated.root;
     const reviewClone = isolated.clone;
     const cloneBefore = await snapshotReviewTree(reviewClone);
-    const task = buildReviewPrompt({ target: reviewClone, focus, diffInfo: initialDiffInfo, baseSha, candidateSha, phase: args.phase || 'fast', candidates: args.candidates || [] });
+    const task = buildReviewPrompt({ target: reviewClone, focus, diffInfo: initialDiffInfo, baseSha, candidateSha, phase: args.phase || 'fast', candidates: args.candidates || [], testAlert });
 
     if (entry.vendor === 'antigravity') {
       const tierObj = {
         id: `${agentId}-review`, vendor: 'antigravity', model: entry.model || '',
         cliModel: entry.cliModel || entry.model || '', effort: entry.effort || null,
+        account_id: entry.account_id || null, transport: entry.transport || null,
+        wsl_distro: entry.wsl_distro || null, wsl_agy_bin: entry.wsl_agy_bin || null,
       };
       out = await dispatchAgy(tierObj, task, reviewClone, sessionId, computeDiff, { ...timerOpts, inPlace: true, reviewMode: true });
     } else if (entry.vendor === 'codex') {
@@ -3246,7 +3586,11 @@ async function fastReviewTask(args, internalCtx = null) {
     model_resolution: reviewModelFields.model_resolution,
     rubric_sha256: createHash('sha256').update(String(focus || '')).digest('hex'),
     deterministic_checks_receipt_sha256: detHash,
+    author_agent: authorAgent || null,
+    author_account: authorAccount || null,
     author_vendor: authorVendor || null,
+    reviewer_agent: agentId,
+    reviewer_account: entry.account_id || null,
     diversity_ok: diversityOk,
     execution_status: executionStatus,
     review_verdict: reviewVerdict,
@@ -3340,7 +3684,7 @@ const REVIEW_LENSES = new Set(['correctness', 'security', 'robustness', 'tests']
 function deepAgents(args) {
   const requested = args.agents === undefined
     ? Object.entries(CONFIG.agents)
-        .filter(([id, def]) => id !== CONFIG.entry && def.role !== 'orchestrator' && def.role !== 'pm')
+        .filter(([id, def]) => id !== CONFIG.entry && !isAgentDisabled(def) && def.role !== 'orchestrator' && def.role !== 'pm')
         .map(([id]) => id)
     : args.agents;
   if (!Array.isArray(requested) || requested.some(id => typeof id !== 'string') || new Set(requested).size !== requested.length) {
@@ -3402,6 +3746,8 @@ function policyVerdict(findings, minSeverity) {
 async function deepReviewTask(args) {
   const receiptCwd = args.cwd || (args.task_id ? loadState().tasks?.[args.task_id]?.cwd : null);
   const boundTask = args.task_id ? loadState().tasks?.[args.task_id] : null;
+  const authorAgent = boundTask?.author_agent || boundTask?.agent || args.author_agent || null;
+  const authorAccount = boundTask?.author_account || boundTask?.result?.account_id_used || args.author_account || null;
   const authorVendor = boundTask?.author_vendor || boundTask?.vendor_used || args.author_vendor;
   const authorModel  = boundTask?.author_model  || boundTask?.model_used  || args.author_model;
   const authorIdentity = authorVendor
@@ -3471,7 +3817,11 @@ async function deepReviewTask(args) {
   const receipt = {
     schema: 3, task_id: args.task_id || null, base_sha: baseSha, candidate_sha: candidateSha, diff_sha256: diffSha,
     mode: 'deep', policy: { lenses, min_severity: minSeverity }, execution_status: executionStatus, review_verdict: reviewVerdict,
+    author_agent: authorAgent || null,
+    author_account: authorAccount || null,
     author_vendor: authorVendor || null,
+    reviewer_agent: verifierAgent,
+    reviewer_account: CONFIG.agents?.[verifierAgent]?.chain?.[0]?.account_id || null,
     diversity_ok: verifierDiversityOk,
     reviewer_vendor: verifierIdentity?.backend || null,
     reviewer_backend: verifierIdentity?.backend || null,
@@ -3560,8 +3910,9 @@ export const TOOLS = [
         cwd:    { type: 'string', description: 'Absolute path to the git repository.' },
         tier:   { type: 'integer', description: 'Chain start index (0-based). Skip preceding tiers and begin at this tier. Default: 0.' },
         vendor: { type: 'string', description: 'Override vendor for the start tier. Supported: claude|codex|chatgpt|antigravity. "chatgpt" is an alias for "codex".' },
-        model:  { type: 'string', description: 'Override model for the start tier. Examples: "gpt-5.6", "Gemini 3.5 Flash (High)". If vendor differs from the tier\'s vendor, only this model is used (no model inheritance).' },
+        model:  { type: 'string', description: 'Override model for the start tier. Examples: "gpt-6.2-sol", "gpt-6-luna", "gemini-4-hydrogen-high". If vendor differs from the tier\'s vendor, only this model is used (no model inheritance).' },
         effort: { type: 'string', description: 'Override effort for the start tier. Examples: "high", "low". If vendor differs from the tier\'s vendor, only this effort is used.' },
+        difficulty: { type: 'string', enum: ['low', 'medium', 'high'], description: 'Optional task difficulty routing hint ("low"|"medium" prefers fast/economical tiers like gpt-6-luna; "high" prefers flagship coding tiers like gpt-6.2-sol or hydrogen-xhigh).' },
       },
       required: ['agent', 'task', 'cwd'],
     },
@@ -3586,6 +3937,7 @@ export const TOOLS = [
               vendor: { type: 'string', description: 'Optional start-tier vendor override.' },
               model:  { type: 'string', description: 'Optional start-tier model override.' },
               effort: { type: 'string', description: 'Optional start-tier effort override.' },
+              difficulty: { type: 'string', enum: ['low', 'medium', 'high'], description: 'Optional task difficulty routing hint.' },
             },
             required: ['agent', 'task', 'cwd'],
           },
@@ -3608,6 +3960,7 @@ export const TOOLS = [
         vendor:    { type: 'string', description: 'Optional start-tier vendor override (single-task form).' },
         model:     { type: 'string', description: 'Optional start-tier model override (single-task form).' },
         effort:    { type: 'string', description: 'Optional start-tier effort override (single-task form).' },
+        difficulty:{ type: 'string', enum: ['low', 'medium', 'high'], description: 'Optional task difficulty routing hint.' },
         steerable: { type: 'boolean', description: 'Optional flag to launch via codex app-server steerable path (single-task form).' },
         tasks: {
           type: 'array', minItems: 1, maxItems: 4,
@@ -3623,6 +3976,7 @@ export const TOOLS = [
               vendor:    { type: 'string' },
               model:     { type: 'string' },
               effort:    { type: 'string' },
+              difficulty:{ type: 'string', enum: ['low', 'medium', 'high'] },
               steerable: { type: 'boolean' },
             },
             required: ['agent', 'task', 'cwd'],

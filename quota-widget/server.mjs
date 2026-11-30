@@ -2,8 +2,10 @@ import http from 'node:http';
 import { readFileSync, existsSync } from 'node:fs';
 import { join, dirname, extname, resolve, relative, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { homedir } from 'node:os';
 import { createResetHandlers } from './reset-credits.mjs';
 import { createActivityReader, unknownActivity } from './activity.mjs';
+import { createSlotManager, SlotError } from './slot-manager.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -11,6 +13,8 @@ const PUBLIC_DIR = join(__dirname, 'public');
 const MAX_UPSTREAM_BODY_SIZE = 64 * 1024; // 64 KiB
 const MAX_RESET_BODY_SIZE = 4 * 1024; // 4 KiB, generous for {accountId, confirmationId}
 const RESET_HEADER = 'x-quota-reset';
+const MAX_SLOT_BODY_SIZE = 2 * 1024; // 2 KiB, generous for {accountId, slotId, confirm}
+const SLOT_HEADER = 'x-slot-manage';
 
 export const DEFAULT_UPSTREAM = 'http://127.0.0.1:3457/teamclaude/status';
 
@@ -92,11 +96,8 @@ export function normalizeResetTimestamp(val) {
 export function normalizeAccountName(name) {
   if (typeof name !== 'string') return null;
   const trimmed = name.trim();
-  const lower = trimmed.toLowerCase();
-  if (lower === 'codex-1' || lower === 'codex 1') return 'Codex 1';
-  if (lower === 'codex-2' || lower === 'codex 2') return 'Codex 2';
-  if (lower === 'codex-3' || lower === 'codex 3') return 'Codex 3';
-  if (lower === 'codex-4' || lower === 'codex 4') return 'Codex 4';
+  const m = trimmed.match(/^codex[- ](\d+)$/i);
+  if (m) return `Codex ${m[1]}`;
   return trimmed;
 }
 
@@ -253,6 +254,7 @@ export function normalizeStatus(payload) {
       enabled,
       priority,
       quotaAvailable,
+      credentialLoaded: typeof acc.credentialLoaded === 'boolean' ? acc.credentialLoaded : undefined,
       quota,
       ...(quotaAvailable ? {} : { error: 'Quota data unavailable' })
     };
@@ -268,6 +270,110 @@ export function normalizeStatus(payload) {
     switchThreshold,
     accounts
   });
+}
+
+function buildAgyPools(prefix, labelPrefix, badgeSuffix, subtitleGem, subtitleCla) {
+  const emptyPool = (accountId, name, badge, subtitle) => ({
+    accountId,
+    name,
+    badge,
+    subtitle,
+    status: 'unavailable',
+    quotaAvailable: false,
+    quota: {
+      unified5h: null,
+      unified7d: null,
+      unified5hReset: null,
+      unified7dReset: null,
+    },
+    error: 'agy CLI 실행 시 자동 갱신됨',
+  });
+  return [
+    emptyPool(`${prefix}-gemini`, `${labelPrefix} Gem`, `G${badgeSuffix}`, subtitleGem),
+    emptyPool(`${prefix}-claude`, `${labelPrefix} Cla`, `C${badgeSuffix}`, subtitleCla),
+  ];
+}
+
+function readSingleAgyFile(snapshotPath, defaults, now) {
+  let parsed = null;
+  try {
+    if (existsSync(snapshotPath)) {
+      parsed = JSON.parse(readFileSync(snapshotPath, 'utf8'));
+    }
+  } catch {
+    return { checkedAt: null, source: null, pools: defaults };
+  }
+
+  if (!parsed || typeof parsed !== 'object' || !parsed.groups) {
+    return { checkedAt: null, source: null, pools: defaults };
+  }
+
+  const normalizeWin = (win) => {
+    if (!win || typeof win !== 'object') return { remaining: null, resetsAt: null };
+    const rem = normalizePercentage(win.remainingPercent);
+    const resetsAt = normalizeResetTimestamp(win.resetsAt);
+    if (resetsAt && Date.parse(resetsAt) <= now) {
+      return { remaining: null, resetsAt };
+    }
+    return { remaining: rem, resetsAt };
+  };
+
+  const buildPool = (groupKey, base) => {
+    const grp = parsed.groups?.[groupKey];
+    if (!grp || typeof grp !== 'object') return base;
+    const five = normalizeWin(grp.fiveHour);
+    const week = normalizeWin(grp.weekly);
+    const quotaAvailable = five.remaining !== null || week.remaining !== null;
+    return {
+      ...base,
+      status: quotaAvailable ? 'active' : 'unavailable',
+      quotaAvailable,
+      updatedAt: normalizeResetTimestamp(grp.updatedAt),
+      quota: {
+        unified5h: five.remaining,
+        unified7d: week.remaining,
+        unified5hReset: five.resetsAt,
+        unified7dReset: week.resetsAt,
+      },
+      ...(quotaAvailable ? { error: null } : { error: 'agy CLI 실행 시 자동 갱신됨' }),
+    };
+  };
+
+  return {
+    checkedAt: normalizeResetTimestamp(parsed.updatedAt),
+    source: typeof parsed.source === 'string' ? parsed.source : 'antigravity-cli-statusline',
+    pools: [
+      buildPool('gemini', defaults[0]),
+      buildPool('claude', defaults[1]),
+    ],
+  };
+}
+
+export function readAntigravitySnapshot(
+  snapshotPath = process.env.AGY_QUOTA_SNAPSHOT_PATH || join(homedir(), '.config', 'agy-quota-snapshot.json'),
+  now = Date.now(),
+  wslSnapshotPath = process.env.AGY_WSL_QUOTA_SNAPSHOT_PATH || join(homedir(), '.config', 'agy-wsl-quota-snapshot.json')
+) {
+  const agy1 = readSingleAgyFile(
+    wslSnapshotPath,
+    buildAgyPools('agy1', 'AG1', '1', 'WSL·Hyd', 'WSL·Cla'),
+    now
+  );
+  const agy2 = readSingleAgyFile(
+    snapshotPath,
+    buildAgyPools('agy2', 'AG2', '2', 'Win·Hyd', 'Win·Op5.5'),
+    now
+  );
+
+  const latestChecked = [agy1.checkedAt, agy2.checkedAt]
+    .filter(Boolean)
+    .sort((a, b) => Date.parse(b) - Date.parse(a))[0] || null;
+
+  return {
+    checkedAt: latestChecked,
+    source: agy2.source || agy1.source || null,
+    pools: [...agy1.pools, ...agy2.pools],
+  };
 }
 
 // The quota endpoint uses percentages (1 means 1%), never legacy fractions.
@@ -483,6 +589,22 @@ const MIME_TYPES = {
 };
 
 /**
+ * Default teamcodex config path, mirroring the real teamcodex CLI's own
+ * getConfigPath() resolution (TEAMCLAUDE_CONFIG env override, else
+ * XDG_CONFIG_HOME or ~/.config, provider-specific filename).
+ */
+export function defaultTeamCodexConfigPath() {
+  if (process.env.TEAMCLAUDE_CONFIG) return process.env.TEAMCLAUDE_CONFIG;
+  const configDir = process.env.XDG_CONFIG_HOME || join(homedir(), '.config');
+  return join(configDir, 'teamcodex.json');
+}
+
+/** Directory this widget uses for its own managed (isolated) CODEX_HOME dirs. */
+export function defaultManagedHomesDir() {
+  return join(dirname(defaultTeamCodexConfigPath()), 'teamcodex-managed-homes');
+}
+
+/**
  * Starts the quota widget standalone HTTP server.
  */
 export function startServer({
@@ -490,7 +612,8 @@ export function startServer({
   port = 3470,
   upstream = DEFAULT_UPSTREAM,
   resetHandlers = null,
-  activityReader = null
+  activityReader = null,
+  slotManager = null
 } = {}) {
   const boundHost = host || '127.0.0.1';
   if (boundHost !== '127.0.0.1') {
@@ -500,6 +623,13 @@ export function startServer({
   const targetUpstream = validateUpstreamUrl(upstream || DEFAULT_UPSTREAM);
   resetHandlers ??= createResetHandlers({ upstream: targetUpstream });
   activityReader ??= createActivityReader({ upstream: targetUpstream });
+  slotManager ??= createSlotManager({
+    configPath: defaultTeamCodexConfigPath(),
+    homesDir: defaultManagedHomesDir(),
+    reloadUrl: new URL('/teamcodex/config/reload', targetUpstream).href,
+    statusUrl: targetUpstream,
+    fetchRawStatus: () => fetchUpstreamStatus(targetUpstream, 3000),
+  });
 
   const quotaUrl = new URL('/teamcodex/quota/status', targetUpstream).href;
   let quotaCache = null, quotaFetchedAt = 0, quotaPending = null;
@@ -599,6 +729,210 @@ export function startServer({
       return;
     }
 
+    if (pathname === '/api/slots/status') {
+      if (req.method !== 'GET') { res.writeHead(405, { ...COMMON_HEADERS, 'Content-Type': 'application/json; charset=utf-8' }); res.end(JSON.stringify({ ok: false, error: 'Method Not Allowed' })); return; }
+      if (!isTrustedResetRequest(req, boundHost, actualPort)) { res.writeHead(403, { ...COMMON_HEADERS, 'Content-Type': 'application/json; charset=utf-8' }); res.end(JSON.stringify({ ok: false, error: 'Forbidden' })); return; }
+      const slotId = reqUrl.searchParams.get('slotId');
+      let result;
+      if (slotId) {
+        result = slotManager.getLoginStatus(slotId);
+      } else if (slotManager.getDurableStatus) {
+        result = await slotManager.getDurableStatus();
+      } else {
+        result = slotManager.getLoginStatus(null);
+      }
+      res.writeHead(200, { ...COMMON_HEADERS, 'Content-Type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(result)); return;
+    }
+
+    if (pathname === '/api/slots/identities') {
+      if (req.method !== 'GET') {
+        res.writeHead(405, { ...COMMON_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: 'Method Not Allowed' }));
+        return;
+      }
+      if (!isTrustedResetRequest(req, boundHost, actualPort)) {
+        res.writeHead(403, { ...COMMON_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: 'Forbidden' }));
+        return;
+      }
+      try {
+        if (!slotManager.getSlotIdentities) {
+          res.writeHead(501, { ...COMMON_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: 'Not Implemented' }));
+          return;
+        }
+        const identities = await slotManager.getSlotIdentities();
+        res.writeHead(200, { ...COMMON_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: true, identities }));
+      } catch (err) {
+        res.writeHead(500, { ...COMMON_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      }
+      return;
+    }
+
+    if (pathname === '/api/slots/login/start' || pathname === '/api/slots/login/cancel' || pathname === '/api/slots/remove' || pathname === '/api/slots/retry' || pathname === '/api/slots/relogin/start') {
+      if (req.method !== 'POST') {
+        res.writeHead(405, { ...COMMON_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: 'Method Not Allowed' }));
+        return;
+      }
+
+      if (!isTrustedResetRequest(req, boundHost, actualPort)) {
+        res.writeHead(403, { ...COMMON_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: 'Forbidden: cross-site or invalid host' }));
+        return;
+      }
+
+      if (req.headers[SLOT_HEADER] !== '1') {
+        res.writeHead(403, { ...COMMON_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: 'Forbidden: missing required X-Slot-Manage header' }));
+        return;
+      }
+
+      const slotContentType = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+      if (slotContentType !== 'application/json') {
+        res.writeHead(415, { ...COMMON_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: 'Unsupported Media Type: application/json required' }));
+        return;
+      }
+
+      let rawSlotBody;
+      try {
+        rawSlotBody = await readBoundedBody(req, MAX_SLOT_BODY_SIZE);
+      } catch (_) {
+        res.writeHead(413, { ...COMMON_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: 'Payload Too Large' }));
+        return;
+      }
+
+      let slotBody;
+      try {
+        slotBody = rawSlotBody ? JSON.parse(rawSlotBody) : {};
+      } catch (_) {
+        res.writeHead(400, { ...COMMON_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: 'Invalid JSON body' }));
+        return;
+      }
+
+      if (!slotBody || typeof slotBody !== 'object' || Array.isArray(slotBody)) {
+        res.writeHead(400, { ...COMMON_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: 'Invalid JSON body' }));
+        return;
+      }
+
+      if (pathname === '/api/slots/login/start') {
+        if (Object.keys(slotBody).length > 0) {
+          res.writeHead(400, { ...COMMON_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, code: 'INVALID_REQUEST', error: 'Unexpected body parameters for login start' }));
+          return;
+        }
+        try {
+          const result = slotManager.startLogin();
+          res.writeHead(200, { ...COMMON_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: true, ...result }));
+        } catch (err) {
+          const statusCode = err instanceof SlotError ? 409 : 500;
+          res.writeHead(statusCode, { ...COMMON_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: err.message, code: err.code || null }));
+        }
+        return;
+      }
+
+      if (pathname === '/api/slots/login/cancel') {
+        const slotId = typeof slotBody.slotId === 'string' && slotBody.slotId.trim() !== '' ? slotBody.slotId.trim() : null;
+        if (!slotId) {
+          res.writeHead(400, { ...COMMON_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, code: 'INVALID_REQUEST', error: 'slotId is required' }));
+          return;
+        }
+        const result = slotManager.cancelLogin(slotId);
+        res.writeHead(200, { ...COMMON_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: true, ...result }));
+        return;
+      }
+
+      if (pathname === '/api/slots/retry') {
+        const accountId = typeof slotBody.accountId === 'string' && slotBody.accountId.trim() !== '' ? slotBody.accountId.trim() : null;
+        const slotId = typeof slotBody.slotId === 'string' && slotBody.slotId.trim() !== '' ? slotBody.slotId.trim() : null;
+        if (!accountId && !slotId) {
+          res.writeHead(400, { ...COMMON_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, code: 'INVALID_REQUEST', error: 'accountId or slotId is required' }));
+          return;
+        }
+        if (!slotManager.retrySlot) {
+          res.writeHead(501, { ...COMMON_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: 'Retry not supported' }));
+          return;
+        }
+        const result = await slotManager.retrySlot({ accountId, slotId });
+        res.writeHead(result.ok ? 200 : 409, { ...COMMON_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify(result));
+        return;
+      }
+
+      if (pathname === '/api/slots/relogin/start') {
+        const reloginAccountId = typeof slotBody.accountId === 'string' && slotBody.accountId.trim() !== '' ? slotBody.accountId.trim() : null;
+        if (!reloginAccountId) {
+          res.writeHead(400, { ...COMMON_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, code: 'INVALID_REQUEST', error: 'accountId is required' }));
+          return;
+        }
+        const allowedReloginKeys = new Set(['accountId']);
+        for (const k of Object.keys(slotBody)) {
+          if (!allowedReloginKeys.has(k)) {
+            res.writeHead(400, { ...COMMON_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ok: false, code: 'INVALID_REQUEST', error: `Unexpected parameter: ${k}` }));
+            return;
+          }
+        }
+        if (!slotManager.startRelogin) {
+          res.writeHead(501, { ...COMMON_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: 'Relogin not supported' }));
+          return;
+        }
+        try {
+          const result = slotManager.startRelogin(reloginAccountId);
+          res.writeHead(200, { ...COMMON_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: true, ...result }));
+        } catch (err) {
+          const statusCode = err instanceof SlotError ? 409 : 500;
+          res.writeHead(statusCode, { ...COMMON_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: err.message, code: err.code || null }));
+        }
+        return;
+      }
+
+      // /api/slots/remove
+      const accountId = typeof slotBody.accountId === 'string' && slotBody.accountId.trim() !== '' ? slotBody.accountId.trim() : null;
+      if (!accountId || slotBody.confirm !== true) {
+        res.writeHead(400, { ...COMMON_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, code: 'INVALID_REQUEST', error: 'accountId and confirm: true are required' }));
+        return;
+      }
+
+      const allowedKeys = new Set(['accountId', 'confirm']);
+      for (const k of Object.keys(slotBody)) {
+        if (!allowedKeys.has(k)) {
+          res.writeHead(400, { ...COMMON_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, code: 'INVALID_REQUEST', error: `Unexpected parameter: ${k}` }));
+          return;
+        }
+      }
+
+      const upstreamRes = await fetchUpstreamStatus(targetUpstream, 3000);
+      if (!upstreamRes.ok) {
+        res.writeHead(502, { ...COMMON_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, code: 'UPSTREAM_UNAVAILABLE', error: '프록시 상태를 확인할 수 없어 슬롯을 안전하게 제거할 수 없습니다' }));
+        return;
+      }
+
+      const removeResult = await slotManager.removeSlot({ accountId, confirm: true });
+      res.writeHead(200, { ...COMMON_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify(removeResult));
+      return;
+    }
+
     if (req.method !== 'GET' && req.method !== 'HEAD') {
       res.writeHead(405, { ...COMMON_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify({ error: 'Method Not Allowed' }));
@@ -637,6 +971,7 @@ export function startServer({
       } else {
         payload = mergeQuotaStatus(normalizeStatus(upstreamRes.data), quotaData);
       }
+      payload.antigravity = readAntigravitySnapshot();
       res.writeHead(200, { ...COMMON_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify(payload));
       return;
@@ -734,7 +1069,12 @@ export function startServer({
         port: actualPort,
         host: boundHost,
         url,
-        stop: () => new Promise((resStop) => server.close(resStop))
+        stop: async () => {
+          if (slotManager?.close) {
+            try { await slotManager.close(); } catch (_) {}
+          }
+          return new Promise((resStop) => server.close(resStop));
+        }
       };
       resolve(controller);
     });
@@ -743,7 +1083,12 @@ export function startServer({
 
   // Attach properties to returned promise for flexible access
   serverPromise.server = server;
-  serverPromise.stop = () => new Promise((resStop) => server.close(resStop));
+  serverPromise.stop = async () => {
+    if (slotManager?.close) {
+      try { await slotManager.close(); } catch (_) {}
+    }
+    return new Promise((resStop) => server.close(resStop));
+  };
   return serverPromise;
 }
 

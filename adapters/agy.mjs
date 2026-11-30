@@ -344,6 +344,7 @@ export function supportsAgyEffort(cliModel) {
   if (!cliModel || typeof cliModel !== 'string') return false;
   const m = cliModel.trim();
   if (/^(Gemini|Claude|unknown)/i.test(m)) return false;
+  if (/-(low|medium|high|xhigh|max)$/i.test(m)) return false;
   return true;
 }
 
@@ -388,14 +389,32 @@ export async function resolveAgyModel(cliModel, options = {}) {
     observed_at: result.fetched_at,
   };
 }
+export function toWslPath(winPath) {
+  if (!winPath || typeof winPath !== 'string') return winPath;
+  const trimmed = winPath.trim();
+  const driveMatch = /^([A-Za-z]):[\\/](.*)$/.exec(trimmed);
+  if (driveMatch) {
+    const drive = driveMatch[1].toLowerCase();
+    const rest = driveMatch[2].replace(/\\/g, '/').replace(/^\/+/, '');
+    return rest ? `/mnt/${drive}/${rest}` : `/mnt/${drive}`;
+  }
+  return trimmed.replace(/\\/g, '/');
+}
+
+export function isWslTier(tier) {
+  return String(tier?.transport || '').trim().toLowerCase() === 'wsl';
+}
+
 export function buildAgyArgv(tier, prompt, worktree) {
-  const normEffort = normalizeAgyEffort(tier.effort);
-  if (normEffort === undefined) {
+  const hasEffort = tier.effort != null && tier.effort !== '';
+  const normEffort = hasEffort ? normalizeAgyEffort(tier.effort) : null;
+  if (hasEffort && normEffort === undefined) {
     throw new Error(`Invalid AGY effort '${tier.effort}'. Must be low, medium, or high.`);
   }
+  const targetDir = isWslTier(tier) ? toWslPath(worktree) : worktree;
   const args = [
     '--dangerously-skip-permissions',
-    '--add-dir', worktree,
+    '--add-dir', targetDir,
     '--model', tier.cliModel,
     '--print-timeout', AGY_PRINT_TIMEOUT,
     '-p', prompt,
@@ -410,7 +429,31 @@ export function buildAgyArgv(tier, prompt, worktree) {
 // tier = { id, cliModel, effort, ... }
 // computeDiff = async fn(worktree) => { diff, files }
 export async function dispatchAgy(tier, task, cwd, sessionId, computeDiff, options = {}) {
-  if (!existsSync(AGY_BIN)) {
+  const useWsl = isWslTier(tier);
+  const wslDistro = tier.wsl_distro || process.env.AA_WSL_DISTRO || 'Ubuntu-24.04';
+  const wslBin = tier.wsl_agy_bin || process.env.AA_WSL_AGY_BIN || '/home/ubuntu/.local/bin/agy';
+
+  if (useWsl) {
+    const probe = await runProc('wsl.exe', ['-d', wslDistro, '-u', 'ubuntu', '-e', 'test', '-x', wslBin], {
+      cwd,
+      env: process.env,
+      wallMs: 15_000,
+      idleMs: 15_000,
+    });
+    if (probe.code !== 0) {
+      return {
+        result: {
+          code: -1, stdout: probe.stdout || '', stderr: probe.stderr || `[spawn error] WSL agy CLI not installed at ${wslDistro}:${wslBin}`,
+          timedOut: false, idleTimedOut: false, ms: probe.ms || 0,
+        },
+        worktree: null,
+        branch: null,
+        verdict: { verdict: 'DEAD', reason: `WSL agy CLI not installed at ${wslDistro}:${wslBin}`, reset_hint: null },
+        diffInfo: { diff: '', files: [] },
+        rawTail: '', process_started: false,
+      };
+    }
+  } else if (!existsSync(AGY_BIN)) {
     return {
       result: {
         code: -1, stdout: '', stderr: `[spawn error] agy not found at ${AGY_BIN}`,
@@ -441,6 +484,16 @@ export async function dispatchAgy(tier, task, cwd, sessionId, computeDiff, optio
 
   let modelResolution = { requested: tier.cliModel, resolved: tier.cliModel, source: 'literal', stale: false, observed_at: null };
   if (isModelAlias(tier.cliModel)) {
+    if (useWsl) {
+      return {
+        result: { code: -1, stdout: '', stderr: 'Model alias resolution not supported with WSL transport; specify concrete model slug.', timedOut: false, idleTimedOut: false, ms: 0 },
+        worktree: null,
+        branch: null,
+        verdict: { verdict: 'FAILED', reason: 'WSL transport requires concrete model slug rather than @alias', reset_hint: null },
+        diffInfo: { diff: '', files: [] },
+        rawTail: '', process_started: false,
+      };
+    }
     try {
       modelResolution = await resolveAgyModel(tier.cliModel, { agyBin: AGY_BIN });
     } catch (err) {
@@ -460,23 +513,28 @@ export async function dispatchAgy(tier, task, cwd, sessionId, computeDiff, optio
     ? { worktree: cwd, branch: null }
     : await createWorktree(cwd, sessionId, tier.id);
 
+  const workspaceForPrompt = useWsl ? toWslPath(worktree) : worktree;
   // Inline prompt — agy -p does NOT support file paths.
   const prompt = [
     task,
     '',
-    `Work only inside this workspace: ${worktree}`,
+    `Work only inside this workspace: ${workspaceForPrompt}`,
     `When finished, include RESULT_OK::${sessionId} in your final response.`,
   ].join('\n');
 
   const args = buildAgyArgv(resolvedTier, prompt, worktree);
-  const normEffort = normalizeAgyEffort(tier.effort);
+  const normEffort = (tier.effort != null && tier.effort !== '') ? normalizeAgyEffort(tier.effort) : null;
   const effectiveEffort = args.includes('--effort') ? normEffort : null;
 
-  log(`dispatch ${tier.id} via agy --model ${resolvedTier.cliModel}${modelResolution.source !== 'literal' ? ` (alias ${tier.cliModel} -> ${modelResolution.source}${modelResolution.stale ? '/stale' : ''})` : ''}${effectiveEffort ? ` --effort ${effectiveEffort}` : ''}`);
+  log(`dispatch ${tier.id} via ${useWsl ? `wsl(${wslDistro}:${wslBin})` : 'agy'} --model ${resolvedTier.cliModel}${modelResolution.source !== 'literal' ? ` (alias ${tier.cliModel} -> ${modelResolution.source}${modelResolution.stale ? '/stale' : ''})` : ''}${effectiveEffort ? ` --effort ${effectiveEffort}` : ''}`);
 
-  const result = await runPty(AGY_BIN, args, {
+  const spawnBin = useWsl ? 'wsl.exe' : AGY_BIN;
+  const spawnArgs = useWsl ? ['-d', wslDistro, '-u', 'ubuntu', '--cd', worktree, '-e', wslBin, ...args] : args;
+  const spawnEnv = useWsl ? process.env : agyEnv();
+
+  const result = await runPty(spawnBin, spawnArgs, {
     cwd: worktree,
-    env: agyEnv(),
+    env: spawnEnv,
     wallMs: options.wallMs ?? 900_000,
     idleMs: options.idleMs ?? AGY_IDLE_MS,
     watchDir: worktree,

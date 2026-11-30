@@ -167,6 +167,74 @@ body {
   color: var(--accent-red);
 }
 
+.alert-success {
+  background: rgba(74, 222, 128, 0.1);
+  border: 1px solid rgba(74, 222, 128, 0.3);
+  color: #4ade80;
+}
+
+.alert-warning { background: rgba(251, 191, 36, 0.1); border: 1px solid rgba(251, 191, 36, 0.3); color: var(--accent-amber); }
+.slot-pending-item { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:6px 0; }
+.btn-slot-retry { background: transparent; border:1px solid rgba(251,191,36,0.4); color: var(--accent-amber); border-radius:6px; padding:4px 10px; font-size:0.8rem; cursor:pointer; }
+
+.btn-remove-slot {
+  background: transparent;
+  border: 1px solid rgba(248, 113, 113, 0.4);
+  color: var(--accent-red);
+  border-radius: 6px;
+  padding: 4px 10px;
+  font-size: 0.8rem;
+  cursor: pointer;
+}
+
+.btn-remove-slot:hover {
+  background: rgba(248, 113, 113, 0.1);
+}
+
+.btn-relogin-slot {
+  background: transparent;
+  border: 1px solid rgba(59, 130, 246, 0.4);
+  color: var(--accent-blue);
+  border-radius: 6px;
+  padding: 4px 10px;
+  font-size: 0.8rem;
+  cursor: pointer;
+}
+
+.btn-relogin-slot:hover {
+  background: rgba(59, 130, 246, 0.1);
+}
+
+.card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.account-identity-line {
+  font-size: 0.8rem;
+  color: var(--text-secondary);
+}
+
+.account-identity-warning {
+  font-size: 0.78rem;
+  color: var(--accent-red);
+  font-weight: 600;
+  margin-top: 2px;
+}
+
+.slot-relogin-hint {
+  background: rgba(59, 130, 246, 0.1);
+  border: 1px solid rgba(59, 130, 246, 0.3);
+  color: var(--accent-blue);
+  padding: 8px 12px;
+  border-radius: 6px;
+  font-size: 0.85rem;
+  font-weight: 500;
+  margin-bottom: 12px;
+}
+
 .hidden {
   display: none !important;
 }

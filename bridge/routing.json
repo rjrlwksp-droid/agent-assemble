@@ -1,12 +1,32 @@
 {
-  "$comment": "PM이 난이도를 판정하면 이 표가 슬롯·모델·effort를 결정한다. 산문이 아니라 데이터다 — 재측정하면 이 파일만 바꾼다. aa_delegate 인자를 이 표에 대조해 검증할 수 있다.",
-  "measured_at": "2026-08-20",
-  "status": "잠정",
-  "status_reason": "표본이 작다(sol/high n=2, 나머지 n=1). Pass@3 재측정 전까지 확정하지 않는다.",
-  "bench": "docs/2026-08-20-sol-effort-bench.md — 정규식 엔진, 오라클=네이티브 RegExp, 시드 고정",
-  "stale_after_days": 30,
+  "$comment": "범용 PM + 범용 워커(worker-1..6) 난이도 라우팅 및 모델 별칭 테이블 (2026-11-30 개편).",
+  "measured_at": "2026-11-30",
+  "status": "활성",
+  "pm_policy": {
+    "entry": "pm",
+    "model": null,
+    "note": "PM 및 워커 슬롯 이름은 범용 ID를 사용하며, 모델별 세부 규칙은 각 런타임 지시서(AGENTS.md/CLAUDE.md/GEMINI.md)를 참조한다."
+  },
   "aliases": {
-    "$comment": "@로 시작하는 model 값은 디스패치 전에 resolve-models.mjs 가 `agy models` 실측 목록으로 해석한다. 모델이 올라가도 이 파일을 고칠 필요가 없다.",
+    "$comment": "@로 시작하는 model 값은 resolve-models.mjs가 `agy models` 실측 목록으로 해석한다.",
+    "@gemini-hydrogen-latest-high": {
+      "vendor": "antigravity",
+      "family": "gemini",
+      "variant": "hydrogen",
+      "level": "high"
+    },
+    "@gemini-hydrogen-latest-xhigh": {
+      "vendor": "antigravity",
+      "family": "gemini",
+      "variant": "hydrogen",
+      "level": "xhigh"
+    },
+    "@claude-opus-latest-high": {
+      "vendor": "antigravity",
+      "family": "claude",
+      "variant": "opus",
+      "level": "high"
+    },
     "@gemini-flash-latest-high": {
       "vendor": "antigravity",
       "family": "gemini",
@@ -20,216 +40,91 @@
       "level": "thinking"
     }
   },
+  "difficulty_routing": {
+    "high": {
+      "codex": { "model": "gpt-6.2-sol", "effort": "medium", "fallback": "gpt-6-luna (max)" },
+      "antigravity_gemini": { "model": "gemini-4-hydrogen-xhigh", "fallback": "gemini-4-hydrogen-high" },
+      "antigravity_claude": { "model": "claude-opus-5-5-high", "fallback": "claude-opus-5-5-medium" }
+    },
+    "medium": {
+      "codex": { "model": "gpt-6.2-sol", "effort": "medium", "fallback": "gpt-6-luna (max)" },
+      "antigravity_gemini": { "model": "gemini-4-hydrogen-high", "fallback": "gemini-4-hydrogen-xhigh" },
+      "antigravity_claude": { "model": "claude-opus-5-5-high", "fallback": "claude-opus-5-5-medium" }
+    },
+    "low": {
+      "codex": { "model": "gpt-6-luna", "effort": "low", "fallback": "gpt-6.2-sol (medium)" },
+      "antigravity_gemini": { "model": "gemini-4-hydrogen-high", "fallback": "gemini-4-hydrogen-xhigh" },
+      "antigravity_claude": { "model": "claude-opus-5-5-medium", "fallback": "claude-opus-5-5-high" }
+    }
+  },
   "tiers": {
     "T1": {
-      "name": "최상",
-      "when": "자원 한계·최악의 경우 입력 방어·성능 특성이 명세에 있음",
-      "agent": "coder-cx",
+      "name": "고난도 구현 (주력 풀이)",
+      "when": "복잡한 알고리즘, 크로스파일 리팩터, 성능·자원 한계·경계조건 방어",
+      "agents": ["worker-1", "worker-2"],
       "vendor": "codex",
-      "model": "gpt-5.6-luna",
-      "effort": "medium",
-      "evidence": "2026-08-20 6종 비교: luna/xhigh 가 sol/xhigh 대비 input 2.47배 저렴, 빈 wait 0, 품질 동일. sol/high 는 유일하게 mod1 통찰을 놓쳤다.",
-      "confidence": "중간 — n=1",
-      "retry": 1
+      "model": "gpt-6.2-sol",
+      "difficulty": "high",
+      "effort": "medium"
     },
     "T2": {
-      "name": "상",
-      "when": "알고리즘·크로스파일 리팩터·정확도 최우선",
-      "agent": "coder-cx",
-      "vendor": "codex",
-      "model": "gpt-5.6-luna",
-      "effort": "medium",
-      "evidence": "2026-08-20: input 356,683 로 xhigh 와 거의 동일하나 cmd 26회로 더 많이 시도. 빈 wait 0.",
-      "confidence": "중간 — n=1"
+      "name": "고난도 이종 검증/구현 (Windows AGY 2번 Pool B)",
+      "when": "이종 모델 독립 리뷰 또는 고난도 병렬 구현",
+      "agents": ["worker-4"],
+      "vendor": "antigravity",
+      "model": "claude-opus-5-5-high",
+      "difficulty": "high"
     },
     "T3": {
-      "name": "중상",
-      "when": "일반 구현 중 정확도 우선",
-      "agent": "coder-gem",
-      "vendor": "antigravity",
-      "model": "@gemini-flash-latest-high",
-      "evidence": "Gemini 3.7 Flash High: 전차원 PASS, 176s — sol/high(326s)의 절반. sol이 2/3회 틀린 `[]]` 코너를 3.6·3.7 모두 정답.",
-      "effort": "medium"
+      "name": "단순·기계적 1파일 패치 (Luna)",
+      "when": "단순 오타, rename, .md/설정 수정, 보일러플레이트(difficulty='low' 명시 시)",
+      "agents": ["worker-1", "worker-2"],
+      "vendor": "codex",
+      "model": "gpt-6-luna",
+      "difficulty": "low",
+      "effort": "low"
     },
     "T4": {
-      "name": "중",
-      "when": "일반 구현·버그픽스·조사",
-      "agent": "coder-agy-cla",
+      "name": "PM 쿼터 비경합 병렬 구현·리뷰 (AGY 1번 WSL 우선)",
+      "when": "PM(2번 계정) 쿼터를 소모하지 않는 일반 코드 리뷰(MEDIUM), 경량 병렬 구현. 2번 Win Gemini(worker-3)는 최후 예비.",
+      "agents": ["worker-5", "worker-3"],
       "vendor": "antigravity",
-      "model": "@claude-latest-thinking",
-      "evidence": "2026-07-27 R1~R3에서 Gemini와 동률. 적대적 패턴 방어 1~4ms로 최상.",
-      "caution": "AG-Claude 풀이 가장 먼저 마른다 — 2026-08-19 QUOTA_EXHAUSTED(리셋 13m50s) 실측. 폴백을 두텁게.",
-      "effort": "medium"
-    },
-    "T5": {
-      "name": "하",
-      "when": "기계적 변경·rename·설정·문서",
-      "agent": "coder-cx",
-      "vendor": "codex",
-      "model": "gpt-5.6-terra",
-      "effort": "medium",
-      "evidence": "2026-07-27 실측: terra/medium 랜덤 98.18% (high는 99.96%). 기계적 변경에는 충분."
+      "model": "gemini-4-hydrogen-high",
+      "difficulty": "medium"
     }
+  },
+  "pools": {
+    "chatgpt": {
+      "agents": ["worker-1", "worker-2"]
+    },
+    "agy-win-gemini": {
+      "agents": ["worker-3"]
+    },
+    "agy-win-claude": {
+      "agents": ["worker-4"]
+    },
+    "agy-wsl-gemini": {
+      "agents": ["worker-5"]
+    },
+    "agy-wsl-claude": {
+      "agents": ["worker-6"]
+    }
+  },
+  "review_policy": {
+    "require_independent_author": true,
+    "forbid_self_review_same_agent": true,
+    "forbid_self_review_same_account": true,
+    "preserve_pm_shared_quota": true
   },
   "banned": {
     "effort_ultra_codex": {
       "banned": true,
-      "reason": "2026-08-20 실측: idle 창 600초를 무출력으로 소진하고 산출물 0개(README.md만 남음). 2026-07-27 R4에 기록된 sol 타임아웃 서명과 동일. idle_ms 가 '한 번에 생각할 수 있는 최대 시간'으로 작동하므로 effort 를 올릴수록 벽에 먼저 닿는다.",
-      "note": "값 자체는 유효하다 — 별도 프로브에서 rc=0 완주 확인. bogus 값은 API가 rc=1로 거부한다. 기술적 결함이 아니라 시간 예산 문제다.",
-      "supersedes": "2026-07-15의 'GPT Plus 요금제라 ultra 곤란' — 그 근거는 소멸했고 이제 실측 근거로 대체됨"
-    },
-    "effort_max_codex": {
-      "banned": true,
-      "reason": "2026-08-20 실측: input 299,562->779,136 (2.60배), output 6,456->12,731 (1.97배). 산출물 커버리지는 high 와 동일(6/6 모듈, (a)(b)(c) 완비)하고 음수 나머지 처리도 둘 다 정확했다. 비용 대비 이득이 맞지 않아 기본에서 제외한다.",
-      "mechanism": "collab_tool_call 'wait' 를 2회 호출했는데 두 번 다 receiver_thread_ids=[] / agents_states={} — 에이전트를 spawn 하지 않은 채 빈 집합을 기다렸다. 다만 이것은 정확성을 깨지 않는 '낭비'이지 '결함'이 아니다. high 와 proactive 는 0회.",
-      "corroboration": "2026-08-20 1차 벤치와 독립적으로 같은 방향: max 가 high 대비 토큰 61%·시간 70% 더 쓰고 함정 19/20 으로 하락.",
-      "measured_at": "2026-08-20",
-      "raw": "C:/Users/허동호/AppData/Local/Temp/solfan/{high,max,proactive}.jsonl",
-      "output_tokens": "high 6,456 -> max 12,731 (1.97배). input_tokens 는 299,562 -> 779,136 (2.60배).",
-      "반대증거": "mod1 개선 제안에서 max 는 high 보다 나았다. high 는 무의미한 `% 1` 필터를 그대로 둔 `sum(x for x in xs if x % 1 == 0)` 를 제안했고, max 는 '정수 입력 계약이라면 조건과 곱셈이 불필요' 하다며 `return sum(xs)` 로 단순화했다. 6개 중 1개 항목에서 우위. 3배 비용을 정당화하지는 못하나 이득이 0은 아니다.",
-      "판정_성격": "결함 근거가 아니라 비용효율 판단이다. 난이도 상 과제에서 재검토 여지가 있다.",
-      "scope": "gpt-5.6-sol 한정. luna/max 는 356,683 input · 빈wait 0 으로 정상이며 금지 대상이 아니다."
-    },
-    "claude_ultracode": {
-      "banned": true,
-      "reason": "ultracode 는 Claude 서브에이전트(Workflow)를 띄워 AA 코더 슬롯을 통째로 우회한다. 2026-08-19 실제 위반 1회. 사용자 토글이므로 끄면 되지만 켜져 있어도 PM은 무시한다."
-    },
-    "multi_agent_fanout_codex": {
-      "banned": false,
-      "status": "무효과 — 켜도 팬아웃이 일어나지 않는다",
-      "finding": "spawn_agent/send_message/wait_agent/list_agents 4종은 --enable 없이 이미 노출된다. --enable multi_agent_v2 는 interrupt_agent 하나를 추가할 뿐이다.",
-      "why_no_fanout": "MultiAgentMode 기본값이 explicitRequestOnly 로 보인다(app-server 스키마). --enable multi_agent_v2 + -c multi_agent_mode=\"proactive\" 로 sol/high 를 돌려도 spawn_agent 0회.",
-      "measured_at": "2026-08-20",
-      "note": "CLAUDE.md:68 의 '자체 서브에이전트 30개 이하' 는 근거 없는 수치다. 실제 제어 키는 max_concurrent_threads_per_session / max_depth."
-    },
-    "effort_xhigh_codex": {
-      "banned": true,
-      "scope": "gpt-5.6-sol 한정",
-      "reason": "sol/xhigh 는 input 867,792 로 전 조합 중 최고이면서 빈 collab wait 6회. 같은 effort 의 luna 가 351,770 에 빈 wait 0 으로 완전히 지배한다.",
-      "note": "루나의 xhigh 는 금지 대상이 아니다. 오히려 권장 후보다.",
-      "measured_at": "2026-08-20"
-    }
-  },
-  "pools": {
-    "$comment": "슬롯 1개 = 쿼터 풀 1개가 원칙이나, 사용자 판단으로 ChatGPT 풀 이중 사용을 허용한다(루나 80% 할인). 충돌은 차단하지 않고 경고 후 원장에 기록한다.",
-    "chatgpt": {
-      "agents": [
-        "coder-cx"
-      ],
-      "observed_exhaustion": "없음 (2026-08-19~20)"
-    },
-    "ag-gemini": {
-      "agents": [
-        "coder-gem"
-      ],
-      "observed_exhaustion": "없음"
-    },
-    "ag-claude": {
-      "agents": [
-        "coder-agy-cla"
-      ],
-      "observed_exhaustion": "2026-08-19 QUOTA_EXHAUSTED, 리셋 13m50s"
-    }
-  },
-  "escalation_triggers": [
-    "성능·자원 한계가 명세에 있다",
-    "'동률이면 사전순' 같은 미묘한 순서 규칙이 있다",
-    "최악의 경우 입력을 방어해야 한다"
-  ],
-  "open_questions": [
-    "T2(luna/max)가 미측정이다. 다음 벤치 1순위.",
-    "Gemini 3.7 이 sol/high 보다 빠르고 정확했다(n=1). 사실이면 T1·T3 순서를 바꿔야 한다 — Pass@3 로 확인 필요.",
-    "sol/high 가 같은 과제·같은 설정에서 2회 중 1회만 통과했다. 재시도 1회로 덮을 문제인지, 모델 선택을 바꿀 문제인지 미결.",
-    "코더가 커밋하지 않는 문제(N13)를 codex 의 SubagentStop/Stop 훅으로 강제할 수 있는지. 2026-08-20 실측에서 sol high/max/proactive 3/3 모두 커밋 없음.",
-    "루나 우위가 n=1 이다. Pass@3 로 재측정 전까지 T1/T2 는 잠정이다.",
-    "sol/high 만 mod1 통찰을 놓친 것이 재현되는지. multi_agent_v2+proactive 를 켠 sol/high 는 포착했다(n=1) — 플래그가 사고 폭을 넓히는지 우연인지 미확인."
-  ],
-  "bench_sol_effort_2026_08_20": {
-    "과제": "독립 모듈 6개 분석 후 report.md 작성 + 커밋. 프롬프트에 '병렬로 처리할 수 있으면 병렬로 처리하라' 명시",
-    "측정일": "2026-08-20",
-    "n": "각 조합 1회. 방향은 일관되나 확정 전 Pass@3 필요",
-    "표": [
-      {
-        "model": "gpt-5.6-sol",
-        "effort": "high",
-        "input": 299562,
-        "output": 6456,
-        "reasoning": 2423,
-        "cmd": 7,
-        "빈wait": 0,
-        "mod1통찰": "놓침",
-        "완주": true
-      },
-      {
-        "model": "gpt-5.6-sol",
-        "effort": "high+multi_agent_v2+proactive",
-        "input": 317901,
-        "output": 5295,
-        "reasoning": 1490,
-        "cmd": 8,
-        "빈wait": 0,
-        "mod1통찰": "포착",
-        "완주": true
-      },
-      {
-        "model": "gpt-5.6-luna",
-        "effort": "xhigh",
-        "input": 351770,
-        "output": 12384,
-        "reasoning": 7020,
-        "cmd": 16,
-        "빈wait": 0,
-        "mod1통찰": "포착",
-        "완주": true
-      },
-      {
-        "model": "gpt-5.6-luna",
-        "effort": "max",
-        "input": 356683,
-        "output": 13754,
-        "reasoning": 8378,
-        "cmd": 26,
-        "빈wait": 0,
-        "mod1통찰": "포착",
-        "완주": true
-      },
-      {
-        "model": "gpt-5.6-sol",
-        "effort": "max",
-        "input": 779136,
-        "output": 12731,
-        "reasoning": 6825,
-        "cmd": 18,
-        "빈wait": 2,
-        "mod1통찰": "포착",
-        "완주": true
-      },
-      {
-        "model": "gpt-5.6-sol",
-        "effort": "xhigh",
-        "input": 867792,
-        "output": 9910,
-        "reasoning": 3810,
-        "cmd": 12,
-        "빈wait": 6,
-        "mod1통찰": "포착",
-        "완주": true
-      }
-    ],
-    "결론": "루나가 솔을 지배한다. 같은 xhigh 에서 luna 351,770 vs sol 867,792 (2.47배 저렴), 품질 동일, 빈 wait 0 vs 6. 품질 변별점은 mod1 의 `x % 1 == 0` 필터가 모든 정수에 참이라 무의미하다는 포착 여부인데, 6종 중 sol/high 만 놓쳤다. 빈 collab wait 은 sol 계열에서만 나타났다(xhigh 6, max 2). 루나는 어느 effort 에서도 0.",
-    "원자료": "C:/Users/허동호/AppData/Local/Temp/solfan/{high,xhigh,proactive,max}.jsonl",
-    "정성평가": {
-      "커버리지": "4종 모두 6/6 모듈, (a)(b)(c) 완비. 차이 없음",
-      "완주": "4종 모두 turn.completed=1, failed/aborted=0, 타임아웃 흔적 없음. max 가 중간에 끊긴 것이 아니다",
-      "음수 나머지 정확성": "4종 모두 정확. 파이썬 %는 제수 부호를 따르므로 음의 짝수가 통과한다는 점을 모두 맞춤",
-      "mod1 개선 제안": "xhigh·max 가 high 보다 나음. high 는 무의미한 `% 1` 필터를 유지, xhigh·max 는 정수 계약 하에 sum(xs) 로 단순화",
-      "high 고유": "float 입력 동작을 유일하게 언급 — 계약을 가정하지 않는 보수적 서술",
-      "결론": "비용 2.6~2.9배를 6개 중 1개 항목의 우위가 정당화하지 못한다. 다만 '결함이라 금지'가 아니라 '가성비로 기본 제외'가 정확한 표현이다."
+      "reason": "idle 창을 무출력으로 소진하고 타임아웃 위험이 높아 금지"
     }
   },
   "effort_policy": {
     "ceiling": "medium",
-    "preserve_low": true,
-    "source": "2026-09-07 user order; overrides historical benchmark choices"
+    "luna_reserve_ceiling": "max",
+    "preserve_low": true
   }
 }

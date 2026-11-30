@@ -1,13 +1,14 @@
 export function isLunaModel(target) {
   if (!target) return false;
+  const lunaRe = /(^|\/)gpt-(?:5\.6|6(?:\.\d+)?)-luna$/i;
   if (typeof target === 'string') {
-    return /(^|\/)gpt-5\.6-luna$/i.test(target.trim());
+    return lunaRe.test(target.trim());
   }
   if (typeof target === 'object') {
     const vendor = target.vendor ? String(target.vendor).toLowerCase() : null;
     if (vendor && vendor !== 'codex' && vendor !== 'chatgpt') return false;
     const model = target.model || target.id || '';
-    return typeof model === 'string' && /(^|\/)gpt-5\.6-luna$/i.test(model.trim());
+    return typeof model === 'string' && lunaRe.test(model.trim());
   }
   return false;
 }

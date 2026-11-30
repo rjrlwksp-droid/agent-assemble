@@ -80,13 +80,27 @@ export function planWorkers({ agents, current, telemetry = {}, availability = {}
       model_max_support: 'unverified', registered_max_effort: entry.max_effort || null, runtime_effort_ceiling: runtimeCeiling,
       limitation: reserve && effort !== 'max' ? 'runtime/registered effort ceiling; max unavailable' : null });
   }
-  for (const names of [['coder-agy-claude', 'coder-agy-cla'], ['coder-gem'], ['coder-cla']]) {
-    const agent = names.find(id => agents[id]?.role === 'worker' && !agents[id].review_only);
-    const entry = agents[agent]?.chain?.[0];
-    const ready = !!entry && availability[agent]?.state === 'AVAILABLE';
-    workers.push({ agent: agent || names[0], status: ready ? 'ready' : 'unavailable',
-      reason: ready ? null : !entry ? 'slot not registered' : 'provider availability unavailable',
-      ...(ready ? { tier: 0, model: entry.model, effort: boundedEffort(entry, contract.difficulty <= 2 ? 'low' : entry.effort) } : {}) });
+  const hasLegacyWorkers = Object.keys(agents).length === 0
+    || ['coder-agy-claude', 'coder-agy-cla', 'coder-gem', 'coder-cla'].some(id => Object.hasOwn(agents, id));
+  if (hasLegacyWorkers) {
+    for (const names of [['coder-agy-claude', 'coder-agy-cla'], ['coder-gem'], ['coder-cla']]) {
+      const agent = names.find(id => agents[id]?.role === 'worker' && !agents[id].review_only);
+      const entry = agents[agent]?.chain?.[0];
+      const ready = !!entry && availability[agent]?.state === 'AVAILABLE';
+      workers.push({ agent: agent || names[0], status: ready ? 'ready' : 'unavailable',
+        reason: ready ? null : !entry ? 'slot not registered' : 'provider availability unavailable',
+        ...(ready ? { tier: 0, model: entry.model, effort: boundedEffort(entry, contract.difficulty <= 2 ? 'low' : entry.effort) } : {}) });
+    }
+  } else {
+    for (const [agent, def] of Object.entries(agents)) {
+      if (def?.role !== 'worker' || def.review_only || def.enabled === false || def.disabled) continue;
+      const entry = def.chain?.[0];
+      if (!entry || entry.vendor === 'codex' || entry.model === null) continue;
+      const ready = availability[agent]?.state === 'AVAILABLE';
+      workers.push({ agent, status: ready ? 'ready' : 'unavailable',
+        reason: ready ? null : 'provider availability unavailable',
+        ...(ready ? { tier: 0, model: entry.model, effort: boundedEffort(entry, contract.difficulty <= 2 ? 'low' : entry.effort) } : {}) });
+    }
   }
   return { status: 'planned', current_pm: current, workers };
 }
