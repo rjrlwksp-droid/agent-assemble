@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import test from 'node:test';
 
 import {
@@ -209,13 +209,21 @@ test('aa-resume emits structured JSON on corrupted/invalid invocations and allow
   assert.equal(resolved.command, join(exeBin, 'codex.exe'));
   assert.deepEqual(resolved.args, ['hello & calc']);
 
+  const prevTestCwd = process.cwd();
+  process.chdir(exeBin);
+  t.after(() => process.chdir(prevTestCwd));
+  const resolvedRel = resolveLaunchCommand('codex', ['hello'], 'win32', '.');
+  assert.equal(isAbsolute(resolvedRel.command), true);
+  assert.equal(resolvedRel.command, resolve(exeBin, 'codex.exe'));
+  process.chdir(prevTestCwd);
+
   const unsafeBin = join(root, 'unsafe-bin');
   mkdirSync(unsafeBin, { recursive: true });
   writeFileSync(join(unsafeBin, 'codex.cmd'), '@echo off\r\n', 'utf8');
   assert.throws(() => resolveLaunchCommand('codex', ['hello'], 'win32', unsafeBin), /Refusing unsafe cmd\.exe/);
 });
 
-test('handoff journal resists inherited GIT_* overrides, reports status errors, and folds lock-free JSONL appends', (t) => {
+test('handoff journal resists inherited GIT_* overrides, reports status errors, and recovers/preserves concurrent JSONL appends', async (t) => {
   const { root, repo: repoA } = createTempGitRepo(t);
   const { repo: repoB } = createTempGitRepo(t);
   const badGlobalCfg = join(root, 'bad-gitconfig');
@@ -247,17 +255,54 @@ test('handoff journal resists inherited GIT_* overrides, reports status errors, 
   assert.match(dotGitBundle.resume_prompt, /dirty_files=unknown/);
 
   saveHandoffJournal(repoB, { goal: 'Interleaved goal', next_queue: ['Step 1'] });
+  const beforeBytes = readFileSync(resolveHandoffPath(repoB), 'utf8');
   recordTaskHandoff(repoB, { task_id: 't-interleave-1', status: 'completed', summary: 'First task' });
+  const afterAppendBytes = readFileSync(resolveHandoffPath(repoB), 'utf8');
+  assert.equal(afterAppendBytes.startsWith(beforeBytes), true);
+
   saveHandoffJournal(repoB, { note: 'Updated note' });
   recordReviewHandoff(repoB, { diff_sha256: 'deadbeef01', verdict: 'PASS', summary: 'Reviewed cleanly' });
+
+  // Simulate incomplete short-write without trailing newline, then retry save
+  appendFileSync(resolveHandoffPath(repoB), '{"type":"patch","goal":"torn', 'utf8');
+  saveHandoffJournal(repoB, { note: 'Recovered after short write' });
 
   const folded = readHandoffJournal(repoB);
   assert.equal(existsSync(`${resolveHandoffPath(repoB)}.lock`), false);
   assert.equal(folded.goal, 'Interleaved goal');
   assert.deepEqual(folded.next_queue, ['Step 1']);
-  assert.equal(folded.note, 'Updated note');
+  assert.equal(folded.note, 'Recovered after short write');
+  assert.equal(folded.corrupt_lines?.length, 1);
   assert.equal(folded.recent_tasks[0].task_id, 't-interleave-1');
   assert.equal(folded.recent_reviews[0].diff_sha256, 'deadbeef01');
+
+  // Real concurrent multi-process O_APPEND writes preserve all records
+  const { repo: concRepo } = createTempGitRepo(t);
+  const journalModUrl = new URL('../core/handoff-journal.mjs', import.meta.url).href;
+  const runWorker = (code) =>
+    new Promise((resolvePromise, rejectPromise) => {
+      const child = spawn(process.execPath, ['--input-type=module', '-e', code], { stdio: ['ignore', 'pipe', 'pipe'] });
+      let stderr = '';
+      child.stderr.on('data', (d) => { stderr += d; });
+      child.on('exit', (codeExit) => {
+        if (codeExit === 0) resolvePromise();
+        else rejectPromise(new Error(`Worker exited ${codeExit}: ${stderr}`));
+      });
+    });
+
+  await Promise.all([
+    runWorker(`import { recordTaskHandoff } from ${JSON.stringify(journalModUrl)}; recordTaskHandoff(${JSON.stringify(concRepo)}, { task_id: 'p-1', status: 'done' });`),
+    runWorker(`import { recordTaskHandoff } from ${JSON.stringify(journalModUrl)}; recordTaskHandoff(${JSON.stringify(concRepo)}, { task_id: 'p-2', status: 'done' });`),
+    runWorker(`import { recordReviewHandoff } from ${JSON.stringify(journalModUrl)}; recordReviewHandoff(${JSON.stringify(concRepo)}, { diff_sha256: 'p-sha-1', verdict: 'PASS' });`),
+    runWorker(`import { saveHandoffJournal } from ${JSON.stringify(journalModUrl)}; saveHandoffJournal(${JSON.stringify(concRepo)}, { goal: 'Concurrent goal' });`),
+  ]);
+
+  const concJournal = readHandoffJournal(concRepo);
+  assert.equal(concJournal.goal, 'Concurrent goal');
+  assert.equal(concJournal.recent_tasks.some((item) => item.task_id === 'p-1'), true);
+  assert.equal(concJournal.recent_tasks.some((item) => item.task_id === 'p-2'), true);
+  assert.equal(concJournal.recent_reviews.some((item) => item.diff_sha256 === 'p-sha-1'), true);
+  assert.equal(existsSync(`${resolveHandoffPath(concRepo)}.lock`), false);
 });
 
 test('buildResumeBundle and aa-resume CLI (--json and --launch codex|claude|agy --dry-run)', (t) => {

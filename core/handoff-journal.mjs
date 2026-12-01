@@ -69,18 +69,19 @@ function buildPatchPayload(patch) {
 
 function appendJournalEvent(handoffPath, event) {
   mkdirSync(dirname(handoffPath), { recursive: true });
-  appendFileSync(handoffPath, `${JSON.stringify(event)}\n`, 'utf8');
+  appendFileSync(handoffPath, `\n${JSON.stringify(event)}\n`, 'utf8');
 }
 
-function readJournalEvents(handoffPath) {
+function readJournalEvents(handoffPath, { strict = false } = {}) {
   let raw;
   try {
     raw = readFileSync(handoffPath, 'utf8');
   } catch (error) {
-    if (error?.code === 'ENOENT') return [];
+    if (error?.code === 'ENOENT') return { events: [], corruptLines: [] };
     throw error;
   }
   const events = [];
+  const corruptLines = [];
   const lines = raw.split(/\r?\n/);
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i].trim();
@@ -89,14 +90,23 @@ function readJournalEvents(handoffPath) {
     try {
       parsed = JSON.parse(line);
     } catch (error) {
-      throw new Error(`Invalid handoff journal JSONL at line ${i + 1}: ${error?.message || error}`);
+      corruptLines.push({ line: i + 1, message: `Invalid handoff journal JSONL at line ${i + 1}: ${error?.message || error}` });
+      continue;
     }
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      throw new Error(`Invalid handoff journal event at line ${i + 1}: expected JSON object`);
+      corruptLines.push({ line: i + 1, message: `Invalid handoff journal event at line ${i + 1}: expected JSON object` });
+      continue;
+    }
+    if (parsed.type !== 'patch' && parsed.type !== 'task' && parsed.type !== 'review') {
+      corruptLines.push({ line: i + 1, message: `Unsupported handoff journal event type at line ${i + 1}: ${String(parsed.type)}` });
+      continue;
     }
     events.push(parsed);
   }
-  return events;
+  if (strict && corruptLines.length > 0) {
+    throw new Error(corruptLines[0].message);
+  }
+  return { events, corruptLines };
 }
 
 function foldEventsToJournal(events, cwd) {
@@ -144,9 +154,7 @@ function foldEventsToJournal(events, cwd) {
       };
       journal.recent_reviews = upsertBounded(journal.recent_reviews, 'diff_sha256', diffSha, entry);
       if (ts) journal.updated_at = ts;
-      continue;
     }
-    throw new Error(`Unsupported handoff journal event type: ${String(event.type)}`);
   }
   return journal;
 }
@@ -163,7 +171,7 @@ export function resolveHandoffPath(cwd = process.cwd()) {
   throw new Error(`Not inside a git repository: ${targetCwd}`);
 }
 
-export function readHandoffJournal(cwd = process.cwd()) {
+export function readHandoffJournal(cwd = process.cwd(), { strict = false } = {}) {
   const targetCwd = resolve(cwd || process.cwd());
   let handoffPath;
   try {
@@ -171,8 +179,12 @@ export function readHandoffJournal(cwd = process.cwd()) {
   } catch {
     return createDefaultJournal(targetCwd);
   }
-  const events = readJournalEvents(handoffPath);
-  return foldEventsToJournal(events, targetCwd);
+  const { events, corruptLines } = readJournalEvents(handoffPath, { strict });
+  const journal = foldEventsToJournal(events, targetCwd);
+  if (corruptLines.length > 0) {
+    journal.corrupt_lines = corruptLines;
+  }
+  return journal;
 }
 
 export function saveHandoffJournal(cwd = process.cwd(), patch = {}) {
@@ -470,7 +482,7 @@ function formatResumePrompt({ handoff_path, journal, git, agents_summary }) {
 export function buildResumeBundle(cwd = process.cwd(), { agentsRoster = null } = {}) {
   const targetCwd = resolve(cwd || process.cwd());
   const handoff_path = resolveHandoffPath(targetCwd);
-  const journal = readHandoffJournal(targetCwd);
+  const journal = readHandoffJournal(targetCwd, { strict: true });
   const git = readGitState(targetCwd);
   const agents_summary = summarizeAgentsRoster(agentsRoster);
   const resume_prompt = formatResumePrompt({ handoff_path, journal, git, agents_summary });

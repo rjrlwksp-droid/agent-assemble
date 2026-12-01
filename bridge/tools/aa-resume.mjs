@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
-import { delimiter, join, resolve } from 'node:path';
+import { existsSync, statSync } from 'node:fs';
+import { delimiter, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildResumeBundle } from '../../core/handoff-journal.mjs';
 
@@ -64,11 +64,12 @@ export function resolveLaunchCommand(bin, args, platform = process.platform, env
   const dirs = envPath.split(delimiter).filter(Boolean);
   let sawBatch = null;
   for (const dir of dirs) {
-    const exe = join(dir, `${bin}.exe`);
-    if (existsSync(exe)) return { command: exe, args };
+    const absDir = isAbsolute(dir) ? dir : resolve(process.cwd(), dir);
+    const exe = resolve(absDir, `${bin}.exe`);
+    if (existsSync(exe) && statSync(exe).isFile()) return { command: exe, args };
     for (const ext of ['.cmd', '.bat']) {
-      const candidate = join(dir, `${bin}${ext}`);
-      if (existsSync(candidate) && !sawBatch) sawBatch = candidate;
+      const candidate = resolve(absDir, `${bin}${ext}`);
+      if (existsSync(candidate) && statSync(candidate).isFile() && !sawBatch) sawBatch = candidate;
     }
   }
   if (sawBatch) {
