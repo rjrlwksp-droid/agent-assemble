@@ -127,21 +127,21 @@ test('recordTaskHandoff upserts by task_id, caps at 15, tracks open_worktrees, a
   assert.equal(journal.open_worktrees.some((wt) => wt.task_id === 'task-10'), false);
   assert.equal(journal.open_worktrees.some((wt) => wt.task_id === 'task-18'), true);
 
-  // Best-effort on IO failure: directory collision at aa-handoff.json & non-git dir must not throw
-  const blockedDir = join(root, 'blocked-task-repo');
-  mkdirSync(join(blockedDir, '.git', 'aa-handoff.json'), { recursive: true });
+  // Best-effort on IO failure: real git repo with directory collision at aa-handoff.json & non-git dir
+  const { repo: blockedRepo } = createTempGitRepo(t);
+  mkdirSync(join(resolve(blockedRepo, '.git'), 'aa-handoff.json'), { recursive: true });
   assert.doesNotThrow(() => {
-    const failed = recordTaskHandoff(blockedDir, { task_id: 'task-err', status: 'failed' });
+    const failed = recordTaskHandoff(blockedRepo, { task_id: 'task-err', status: 'failed' });
     assert.equal(failed.ok, false);
+    assert.ok(failed.error);
   });
   const nonGitDir = join(root, 'non-git-dir');
-  mkdirSync(nonGitDir, { recursive: true });
+  mkdirSync(join(nonGitDir, '.git'), { recursive: true });
   assert.throws(() => resolveHandoffPath(nonGitDir), /Not inside a git repository/);
-  assert.equal(existsSync(join(nonGitDir, '.git')), false);
 });
 
 test('recordReviewHandoff upserts by diff_sha256, caps at 15, and is best-effort on IO error', (t) => {
-  const { root, repo } = createTempGitRepo(t);
+  const { repo } = createTempGitRepo(t);
 
   for (let i = 1; i <= 17; i += 1) {
     const res = recordReviewHandoff(repo, {
@@ -164,16 +164,21 @@ test('recordReviewHandoff upserts by diff_sha256, caps at 15, and is best-effort
   assert.equal(journal.recent_reviews[0].verdict, 'REVISE');
   assert.equal(journal.recent_reviews.some((r) => r.diff_sha256 === 'sha-1'), false);
 
-  const blockedDir = join(root, 'blocked-review-repo');
-  mkdirSync(join(blockedDir, '.git', 'aa-handoff.json'), { recursive: true });
+  const { repo: blockedReviewRepo } = createTempGitRepo(t);
+  mkdirSync(join(resolve(blockedReviewRepo, '.git'), 'aa-handoff.json'), { recursive: true });
   assert.doesNotThrow(() => {
-    const failed = recordReviewHandoff(blockedDir, { diff_sha256: 'sha-err', verdict: 'FAIL' });
+    const failed = recordReviewHandoff(blockedReviewRepo, { diff_sha256: 'sha-err', verdict: 'FAIL' });
     assert.equal(failed.ok, false);
+    assert.ok(failed.error);
   });
 });
 
-test('aa-resume emits structured JSON on corrupted journal and resolves Windows .cmd launchers', (t) => {
+test('aa-resume emits structured JSON on corrupted/invalid invocations and avoids unsafe cmd.exe on Windows', (t) => {
   const { root, repo } = createTempGitRepo(t);
+  const badArg = spawnSync(process.execPath, [RESUME_CLI_PATH, '--cwd', repo, '--json', '--unknown-flag'], { encoding: 'utf8', timeout: 10_000 });
+  assert.equal(badArg.status, 1);
+  assert.equal(JSON.parse(badArg.stdout).ok, false);
+
   writeFileSync(resolveHandoffPath(repo), '{corrupted', 'utf8');
   const res = spawnSync(process.execPath, [RESUME_CLI_PATH, '--cwd', repo, '--json'], { encoding: 'utf8', timeout: 10_000 });
   assert.equal(res.status, 1);
@@ -182,14 +187,18 @@ test('aa-resume emits structured JSON on corrupted journal and resolves Windows 
   assert.ok(payload.error);
 
   const fakeBin = join(root, 'bin');
-  mkdirSync(fakeBin, { recursive: true });
-  writeFileSync(join(fakeBin, 'codex.cmd'), '@echo off\r\n', 'utf8');
-  const resolved = resolveLaunchCommand('codex', ['hello'], 'win32', fakeBin);
-  assert.match(resolved.command, /cmd\.exe$/i);
-  assert.equal(resolved.args[0], '/d');
-  assert.equal(resolved.args[1], '/c');
-  assert.ok(resolved.args[2].endsWith('codex.cmd'));
-  assert.equal(resolved.args[3], 'hello');
+  mkdirSync(join(fakeBin, 'node_modules', 'demo'), { recursive: true });
+  writeFileSync(join(fakeBin, 'node_modules', 'demo', 'cli.mjs'), '// demo\n', 'utf8');
+  writeFileSync(join(fakeBin, 'codex.cmd'), '@"%~dp0\\node.exe" "%~dp0\\node_modules\\demo\\cli.mjs" %*\r\n', 'utf8');
+  const resolved = resolveLaunchCommand('codex', ['hello & calc'], 'win32', fakeBin);
+  assert.equal(resolved.command, process.execPath);
+  assert.ok(resolved.args[0].endsWith('cli.mjs'));
+  assert.equal(resolved.args[1], 'hello & calc');
+
+  const unsafeBin = join(root, 'unsafe-bin');
+  mkdirSync(unsafeBin, { recursive: true });
+  writeFileSync(join(unsafeBin, 'codex.cmd'), '@echo off\r\n', 'utf8');
+  assert.throws(() => resolveLaunchCommand('codex', ['hello'], 'win32', unsafeBin), /Refusing unsafe cmd\.exe/);
 });
 
 test('buildResumeBundle and aa-resume CLI (--json and --launch codex|claude|agy --dry-run)', (t) => {

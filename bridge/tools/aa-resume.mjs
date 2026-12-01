@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
-import { delimiter, join, resolve } from 'node:path';
+import { existsSync, readFileSync } from 'node:fs';
+import { delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildResumeBundle } from '../../core/handoff-journal.mjs';
 
@@ -55,16 +55,35 @@ export function parseArgs(argv) {
   return parsed;
 }
 
+function extractBatchNodeScript(cmdPath) {
+  try {
+    const content = readFileSync(cmdPath, 'utf8');
+    const match = content.match(/["']?(?:%~dp0|%dp0%)([\\/][^"'\r\n\s]+\.(?:m?js|cjs))["']?/i);
+    if (!match) return null;
+    const scriptPath = resolve(dirname(cmdPath), match[1].replace(/^[/\\]+/, ''));
+    return existsSync(scriptPath) ? scriptPath : null;
+  } catch {
+    return null;
+  }
+}
+
 export function resolveLaunchCommand(bin, args, platform = process.platform, envPath = process.env.PATH || '') {
   if (platform !== 'win32') return { command: bin, args };
   const dirs = envPath.split(delimiter).filter(Boolean);
-  for (const ext of ['.exe', '.cmd', '.bat']) {
-    for (const dir of dirs) {
+  let sawBatch = null;
+  for (const dir of dirs) {
+    const exe = join(dir, `${bin}.exe`);
+    if (existsSync(exe)) return { command: exe, args };
+    for (const ext of ['.cmd', '.bat']) {
       const candidate = join(dir, `${bin}${ext}`);
       if (!existsSync(candidate)) continue;
-      if (ext === '.exe') return { command: candidate, args };
-      return { command: process.env.ComSpec || 'cmd.exe', args: ['/d', '/c', candidate, ...args] };
+      const script = extractBatchNodeScript(candidate);
+      if (script) return { command: process.execPath, args: [script, ...args] };
+      if (!sawBatch) sawBatch = candidate;
     }
+  }
+  if (sawBatch) {
+    throw new Error(`Refusing unsafe cmd.exe invocation for batch launcher without an .exe or JS entrypoint: ${sawBatch}`);
   }
   return { command: bin, args };
 }
@@ -78,12 +97,14 @@ export function buildLaunchSpec(cli, prompt) {
 }
 
 export function main(argv = process.argv.slice(2)) {
+  const wantsJson = argv.includes('--json') || argv.includes('--dry-run');
   let opts;
   try {
     opts = parseArgs(argv);
   } catch (error) {
     const errPayload = { ok: false, error: error.message };
-    console.error(JSON.stringify(errPayload));
+    if (wantsJson) console.log(JSON.stringify(errPayload));
+    else console.error(errPayload.error);
     process.exitCode = 1;
     return errPayload;
   }
@@ -140,7 +161,16 @@ export function main(argv = process.argv.slice(2)) {
     return dryPayload;
   }
 
-  const resolved = resolveLaunchCommand(spec.bin, spec.args);
+  let resolved;
+  try {
+    resolved = resolveLaunchCommand(spec.bin, spec.args);
+  } catch (error) {
+    const errPayload = { ok: false, cli: opts.launch, bin: spec.bin, error: error.message };
+    if (opts.json) console.log(JSON.stringify(errPayload));
+    else console.error(errPayload.error);
+    process.exitCode = 1;
+    return errPayload;
+  }
   const child = spawnSync(resolved.command, resolved.args, {
     cwd: opts.cwd,
     stdio: 'inherit',

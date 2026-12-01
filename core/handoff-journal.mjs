@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { readJsonFile, writeJsonFileAtomic } from './state-store.mjs';
 
@@ -13,19 +13,37 @@ function sleepMs(ms) {
   Atomics.wait(SLEEP_BUF, 0, 0, ms);
 }
 
-function withHandoffLock(handoffPath, fn, timeoutMs = 5000) {
+function acquireHandoffLock(handoffPath, timeoutMs = 5000) {
   const lockDir = `${handoffPath}.lock`;
+  const ownerPath = join(lockDir, 'owner');
+  const gcDir = `${handoffPath}.lock.gc`;
+  const token = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
   mkdirSync(dirname(handoffPath), { recursive: true });
   const deadline = Date.now() + timeoutMs;
   while (true) {
     try {
       mkdirSync(lockDir);
-      break;
+      try {
+        writeFileSync(ownerPath, token, 'utf8');
+      } catch (error) {
+        try { rmSync(lockDir, { recursive: true, force: true }); } catch { /* best-effort cleanup */ }
+        throw error;
+      }
+      return { lockDir, ownerPath, token };
     } catch (error) {
       if (error?.code !== 'EEXIST') throw error;
       try {
         if (Date.now() - statSync(lockDir).mtimeMs > 30_000) {
-          rmSync(lockDir, { recursive: true, force: true });
+          let gcAcquired = false;
+          try {
+            mkdirSync(gcDir);
+            gcAcquired = true;
+            if (existsSync(lockDir) && Date.now() - statSync(lockDir).mtimeMs > 30_000) {
+              rmSync(lockDir, { recursive: true, force: true });
+            }
+          } catch { /* another worker owns gc or lock cleared */ } finally {
+            if (gcAcquired) try { rmSync(gcDir, { recursive: true, force: true }); } catch { /* ignore */ }
+          }
           continue;
         }
       } catch { /* race with unlock */ }
@@ -35,10 +53,18 @@ function withHandoffLock(handoffPath, fn, timeoutMs = 5000) {
       sleepMs(15);
     }
   }
+}
+
+function withHandoffLock(handoffPath, fn, timeoutMs = 5000) {
+  const lease = acquireHandoffLock(handoffPath, timeoutMs);
   try {
     return fn();
   } finally {
-    rmSync(lockDir, { recursive: true, force: true });
+    try {
+      if (existsSync(lease.ownerPath) && readFileSync(lease.ownerPath, 'utf8') === lease.token) {
+        rmSync(lease.lockDir, { recursive: true, force: true });
+      }
+    } catch { /* owner already changed or lock removed */ }
   }
 }
 
@@ -97,21 +123,12 @@ function normalizeJournal(raw, cwd) {
 
 export function resolveHandoffPath(cwd = process.cwd()) {
   const targetCwd = resolve(cwd || process.cwd());
-  const commonDir = runGitCommand(targetCwd, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
-  if (commonDir && existsSync(commonDir)) {
-    return join(commonDir, 'aa-handoff.json');
+  if (!existsSync(targetCwd) || !statSync(targetCwd).isDirectory()) {
+    throw new Error(`Target directory does not exist: ${targetCwd}`);
   }
-  let current = targetCwd;
-  while (true) {
-    const candidate = join(current, '.git');
-    try {
-      if (existsSync(candidate) && statSync(candidate).isDirectory()) {
-        return join(candidate, 'aa-handoff.json');
-      }
-    } catch { /* ignore stat errors */ }
-    const parent = dirname(current);
-    if (parent === current) break;
-    current = parent;
+  const commonDir = runGitCommand(targetCwd, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
+  if (commonDir && existsSync(commonDir) && statSync(commonDir).isDirectory()) {
+    return join(commonDir, 'aa-handoff.json');
   }
   throw new Error(`Not inside a git repository: ${targetCwd}`);
 }
@@ -295,7 +312,8 @@ export function recordReviewHandoff(cwd = process.cwd(), reviewSummary) {
 function readGitState(cwd) {
   const head = runGitCommand(cwd, ['rev-parse', 'HEAD']);
   const branch = runGitCommand(cwd, ['rev-parse', '--abbrev-ref', 'HEAD']);
-  let dirtyFiles = 0;
+  let dirtyFiles = null;
+  let statusError = null;
   try {
     const statusRaw = execFileSync('git', ['--no-optional-locks', '-C', cwd, 'status', '--porcelain'], {
       encoding: 'utf8',
@@ -304,13 +322,15 @@ function readGitState(cwd) {
       timeout: 10_000,
     });
     dirtyFiles = statusRaw.split(/\r?\n/).filter((line) => line.trim().length > 0).length;
-  } catch {
-    dirtyFiles = 0;
+  } catch (error) {
+    statusError = error?.message || 'git status failed';
   }
   return {
     head: head || null,
     branch: branch || null,
     dirty_files: dirtyFiles,
+    status_ok: statusError === null,
+    ...(statusError ? { status_error: statusError } : {}),
   };
 }
 
@@ -349,11 +369,12 @@ function summarizeAgentsRoster(agentsRoster) {
 }
 
 function formatResumePrompt({ handoff_path, journal, git, agents_summary }) {
+  const dirtyLabel = git.status_ok ? git.dirty_files : `unknown (${git.status_error})`;
   const lines = [
     '[AA PM 인수인계 / Resume Handoff]',
     `저장소: ${journal.repo}`,
     `저널: ${handoff_path}`,
-    `Git: branch=${git.branch ?? 'unknown'}, head=${git.head ? git.head.slice(0, 12) : 'none'}, dirty_files=${git.dirty_files}`,
+    `Git: branch=${git.branch ?? 'unknown'}, head=${git.head ? git.head.slice(0, 12) : 'none'}, dirty_files=${dirtyLabel}`,
   ];
 
   if (journal.last_pm_host) {
