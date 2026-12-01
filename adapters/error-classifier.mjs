@@ -27,6 +27,7 @@ export const TRANSIENT_RE = /econnreset|etimedout|network|temporarily|\b503\b|\b
 // Bare 429/"Too Many Requests"/"rate limit"/"rate_limit_exceeded" alone is not
 // evidence of account-wide quota exhaustion; keep it out of QUOTA_RE.
 export const RATE_LIMITED_RE = /\b429\b|too many requests|rate.?limit/i;
+export const TOS_RECERT_RE = /\b(?:tos_recert_required|recertif(?:y|ication)|account\s+(?:has\s+been\s+)?(?:suspended|disabled|restricted|flagged)|verify\s+your\s+account|complete\s+(?:account\s+)?verification|terms\s+of\s+service|appeal\s+(?:your\s+)?(?:account|suspension)|permission_denied|403\s+forbidden|(?:error|status(?:[_\s]?code)?|http(?:\/(?:1(?:\.\d)?|2))?)\s*[:=]?\s*403)\b/i;
 export const RESET_RE = /reset[s]?\s+(?:at|in)\s+([^\n.]+)/i;
 
 // A line that is exactly a conversation role marker (as echoed by some CLIs
@@ -57,6 +58,7 @@ const EVIDENCE_PATTERNS = [
   DEAD_RE,
   TRANSIENT_RE,
   RATE_LIMITED_RE,
+  TOS_RECERT_RE,
   /login|sign.?in|auth|oauth|permission_denied|forbidden|\b403\b/i,
   /resource_exhausted|exhausted your capacity|(?:usage|quota) limit reached/i,
   /overloaded|temporarily unavailable|\b503\b|\b502\b|MODEL_CAPACITY_EXHAUSTED/i,

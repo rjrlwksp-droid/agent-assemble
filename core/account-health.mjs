@@ -2,6 +2,7 @@
 // concern; this store is keyed by the identity the provider actually observed.
 
 const MAX_TTL_MS = 7 * 24 * 60 * 60_000;
+export const QUARANTINE_TTL_MS = 7 * 24 * 60 * 60_000;
 const DEFAULT_TTL_MS = 5 * 60_000;
 
 export function modelFamily(entry = {}) {
@@ -50,7 +51,7 @@ export function boundedExpiry(resetHint, now = Date.now()) {
   return new Date(until).toISOString();
 }
 
-export function recordHealth(state, { entry, scope, routeId, verdict, resetHint = null, reason = null, now = Date.now(), processStarted = true }) {
+export function recordHealth(state, { entry, scope, routeId, verdict, resetHint = null, reason = null, now = Date.now(), processStarted = true, clearQuarantine = false }) {
   const store = normalizeHealthStore(state);
   if (verdict === 'OK') {
     const id = healthIdentity(entry);
@@ -58,6 +59,8 @@ export function recordHealth(state, { entry, scope, routeId, verdict, resetHint 
     state.health_success[healthKey(entry, 'unknown')] = new Date(now).toISOString();
     for (const [key, row] of Object.entries(store)) {
       if (row.provider !== id.provider || row.pool !== id.pool || row.account !== id.account) continue;
+      if (row.scope === 'account' && clearQuarantine !== true
+        && (row.quarantined === true || row.kind === 'tos_quarantine')) continue;
       if (row.scope === 'account' || (row.scope === 'model_family' && row.family === id.family)
         || (row.scope === 'unknown' && row.model === String(entry.model || 'default').toLowerCase())) delete store[key];
     }
@@ -66,10 +69,16 @@ export function recordHealth(state, { entry, scope, routeId, verdict, resetHint 
   // A bare 429, connection failure, or timeout must never become quota health.
   // A terminal authentication failure is distinct account-scoped health with
   // the same bounded revalidation semantics as legacy DEAD.
-  if (!processStarted || !['QUOTA_EXHAUSTED', 'DEAD'].includes(verdict)) return;
-  const normalizedScope = verdict === 'DEAD' ? 'account'
+  const quarantined = verdict === 'TOS_RECERT_REQUIRED';
+  if (!processStarted || (!quarantined && !['QUOTA_EXHAUSTED', 'DEAD'].includes(verdict))) return;
+  const normalizedScope = quarantined || verdict === 'DEAD' ? 'account'
     : (['account', 'model_family'].includes(scope) ? scope : 'unknown');
   const key = healthKey(entry, normalizedScope, routeId);
+  const existing = store[key];
+  if (!quarantined && existing && (existing.quarantined === true || existing.kind === 'tos_quarantine')) {
+    const expiry = Date.parse(existing.expires_at || '');
+    if (Number.isFinite(expiry) && expiry > now) return;
+  }
   const id = healthIdentity(entry);
   store[key] = {
     ...id,
@@ -78,11 +87,12 @@ export function recordHealth(state, { entry, scope, routeId, verdict, resetHint 
     family: normalizedScope === 'account' ? null : id.family,
     route_id: normalizedScope === 'unknown' ? healthKey(entry, 'unknown') : null,
     verdict,
-    kind: verdict === 'DEAD' ? 'auth' : 'quota',
+    kind: quarantined ? 'tos_quarantine' : verdict === 'DEAD' ? 'auth' : 'quota',
+    ...(quarantined ? { quarantined: true } : {}),
     reason,
     observed_at: new Date(now).toISOString(),
-    expires_at: boundedExpiry(resetHint, now),
-    reset_at: resetHint ? boundedExpiry(resetHint, now) : null,
+    expires_at: quarantined ? new Date(now + QUARANTINE_TTL_MS).toISOString() : boundedExpiry(resetHint, now),
+    reset_at: !quarantined && resetHint ? boundedExpiry(resetHint, now) : null,
   };
 }
 
