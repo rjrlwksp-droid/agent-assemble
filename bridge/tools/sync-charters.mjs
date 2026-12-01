@@ -1,6 +1,6 @@
-import { readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 
@@ -26,7 +26,10 @@ export function syncCharterFile(targetPath, blockContent, { dryRun = false } = {
   }
   const next = syncCharterContent(existing, blockContent);
   const changed = next !== existing;
-  if (changed && !dryRun) writeFileSync(targetPath, next, 'utf8');
+  if (changed && !dryRun) {
+    mkdirSync(dirname(targetPath), { recursive: true });
+    writeFileSync(targetPath, next, 'utf8');
+  }
   return { targetPath, changed, dryRun };
 }
 

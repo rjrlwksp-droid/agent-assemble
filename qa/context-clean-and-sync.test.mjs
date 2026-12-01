@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, linkSync, mkdtempSync, readFileSync, rmdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -88,4 +89,50 @@ test('in-place sync updates both hard links without changing the inode', t => {
     assert.equal(readFileSync(file, 'utf8'), `${block}\n`);
     assert.equal(statSync(file, { bigint: true }).ino, inode);
   }
+});
+
+test('default --source resolves pm-charter.md and --apply creates missing parent dirs', t => {
+  const root = mkdtempSync(join(tmpdir(), 'aa-sync-default-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const nestedTarget = join(root, 'nested', 'dir', 'GEMINI.md');
+  const dry = JSON.parse(execFileSync(process.execPath, [script, '--dry-run', '--target', nestedTarget, '--json'], { encoding: 'utf8' }));
+  assert.equal(dry.ok, true);
+  assert.equal(dry.dryRun, true);
+  assert.equal(existsSync(nestedTarget), false);
+  const applied = JSON.parse(execFileSync(process.execPath, [script, '--apply', '--target', nestedTarget, '--json'], { encoding: 'utf8' }));
+  assert.equal(applied.ok, true);
+  assert.equal(readFileSync(nestedTarget, 'utf8').includes(AA_BEGIN), true);
+  assert.equal(readFileSync(nestedTarget, 'utf8').includes('author !== reviewer'), true);
+});
+
+test('dispatchCodex spawns fake codex CLI with project_doc_max_bytes=0', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'aa-codex-clean-'));
+  t.after(() => {
+    rmSync(join(tmpdir(), 'aa-worktrees', 'clean-sess'), { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true });
+  });
+  const binDir = join(root, 'bin');
+  const repoDir = join(root, 'repo');
+  const argvFile = join(root, 'argv.json');
+  const fakeBin = join(binDir, 'codex');
+  execFileSync('git', ['init', repoDir], { stdio: 'ignore' });
+  execFileSync('git', ['-C', repoDir, 'config', 'user.name', 'Test'], { stdio: 'ignore' });
+  execFileSync('git', ['-C', repoDir, 'config', 'user.email', 'test@example.invalid'], { stdio: 'ignore' });
+  execFileSync('git', ['-C', repoDir, 'commit', '--allow-empty', '-m', 'init'], { stdio: 'ignore' });
+  mkdirSync(binDir, { recursive: true });
+  writeFileSync(fakeBin, `#!/usr/bin/env node\nimport { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(argvFile)}, JSON.stringify(process.argv.slice(2)), 'utf8');\nconsole.log('RESULT_OK::clean-sess');\n`, 'utf8');
+  chmodSync(fakeBin, 0o755);
+  const prevCodexDir = process.env.AA_CODEX_DIR;
+  process.env.AA_CODEX_DIR = binDir;
+  t.after(() => {
+    if (prevCodexDir === undefined) delete process.env.AA_CODEX_DIR;
+    else process.env.AA_CODEX_DIR = prevCodexDir;
+  });
+  const { dispatchCodex } = await import(new URL(`../adapters/codex.mjs?v=${Date.now()}`, import.meta.url).href);
+  const res = await dispatchCodex({ id: 'w-clean', vendor: 'codex', model: 'gpt-6.2-sol', effort: 'medium' }, 'hello', repoDir, 'clean-sess', async () => ({ diff: '', files: [] }));
+  assert.equal(res.verdict.verdict, 'OK');
+  const spawned = JSON.parse(readFileSync(argvFile, 'utf8'));
+  const flagIdx = spawned.indexOf('-c');
+  assert.ok(spawned.some((v, idx) => v === '-c' && spawned[idx + 1] === 'project_doc_max_bytes=0'), `missing project_doc_max_bytes=0 in ${JSON.stringify(spawned)}`);
+  assert.notEqual(flagIdx, -1);
 });

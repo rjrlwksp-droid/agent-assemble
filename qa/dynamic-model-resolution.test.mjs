@@ -220,7 +220,7 @@ test('native claude adapter: sonnet alias argv unchanged (regression)', async ()
   const mod = await import(claudeUrl.href + '?v=' + Date.now() + '-h');
   const buildClaudeArgv = mod.buildClaudeArgv;
   const argv = buildClaudeArgv({ model: 'sonnet', effort: 'medium' });
-  assert.deepEqual(argv, ['-p', '--dangerously-skip-permissions', '--model', 'sonnet', '--effort', 'medium']);
+  assert.deepEqual(argv, ['-p', '--dangerously-skip-permissions', '--setting-sources', 'project,local', '--model', 'sonnet', '--effort', 'medium']);
 });
 
 test('buildAgyArgv receives the already-resolved literal model, never the raw alias text', async () => {
