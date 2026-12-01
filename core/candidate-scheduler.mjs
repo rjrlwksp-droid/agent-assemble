@@ -98,7 +98,8 @@ export function buildCandidateSchedule({ requestedAgent, requestedTier = 0, requ
         if (!entry.vendor || entry.vendor === 'codex' || !account || fallbackAccounts.has(account)) continue;
         if (pmAccountIds.includes(account) || account === activePmAccount || (!activePmAccount && account === primaryPmAccount)
           || entry.shares_pm_quota === true) continue;
-        if (entry.sunset === true || entry.disabled === true || entry.enabled === false) continue;
+        const sunsetAt = entry.sunset_after ? Date.parse(entry.sunset_after) : NaN;
+        if (entry.sunset === true || (Number.isFinite(sunsetAt) && sunsetAt <= now) || entry.disabled === true || entry.enabled === false) continue;
         const health = applicableHealth(state || {}, entry, { routeId: `${agent}:${tier}`, now });
         if (health && (health.quarantined === true || health.kind === 'tos_quarantine' || health.kind === 'quota'
           || !['OK', 'AVAILABLE'].includes(health.verdict))) continue;

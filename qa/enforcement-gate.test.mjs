@@ -95,6 +95,13 @@ test('merge options do not hide the ref from any of the three gates', t => {
   git('branch', 'aa/task/0');
   const commands = [
     'git merge -m "bypass" aa/task/0',
+    'git merge -nm "bypass" aa/task/0',
+    'git merge -qm "bypass" aa/task/0',
+    'git merge -Xours aa/task/0',
+    'git merge -Xtheirs aa/task/0',
+    'git merge -sours aa/task/0',
+    'git merge -mpass aa/task/0',
+    'git merge -S aa/task/0',
     'git merge -s ort refs/heads/aa/task/0',
     'git merge --message="two words" --log=3 -n -- refs/heads/aa/task/0',
     'git merge --log refs/heads/aa/task/0',

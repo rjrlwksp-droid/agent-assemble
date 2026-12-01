@@ -103,6 +103,35 @@ test('snapshots detect tracked content, untracked content, Git refs, index, and 
   assert.notEqual(await gitMetaDigest(repo, 'source'), configured.gitmeta);
 });
 
+test('review exclusions ignore state and lock files without hiding unrelated or tracked changes', async context => {
+  const { repo } = fixture(context);
+  for (const stateFile of ['state.json', 'dist/state.json']) {
+    const options = { excludePaths: [stateFile] };
+    const before = await snapshotReviewTree(repo, options);
+    write(repo, stateFile, 'state');
+    write(repo, `${stateFile}.lock`, '123');
+    assert.deepEqual(await snapshotReviewTree(repo, options), before);
+    fs.unlinkSync(join(repo, `${stateFile}.lock`));
+    write(repo, `${stateFile}.lock/pid`, '123');
+    assert.deepEqual(await snapshotReviewTree(repo, options), before);
+  }
+
+  const options = { excludePaths: ['state.json'] };
+  const before = await snapshotReviewTree(repo, options);
+  write(repo, 'state.json.lock-other/pid', '456');
+  const untracked = await snapshotReviewTree(repo, options);
+  assert.notEqual(untracked.untracked, before.untracked);
+  assert.notEqual(untracked.gitmeta, before.gitmeta);
+
+  git(repo, 'add', 'state.json.lock/pid');
+  git(repo, 'commit', '-m', 'Track lock file');
+  const tracked = await snapshotReviewTree(repo, options);
+  write(repo, 'state.json.lock/pid', '789');
+  const modified = await snapshotReviewTree(repo, options);
+  assert.notEqual(modified.tracked, tracked.tracked);
+  assert.notEqual(modified.gitmeta, tracked.gitmeta);
+});
+
 test('ignored files use metadata only and node_modules paths are not inspected', async context => {
   const { repo } = fixture(context);
   const skipped = ['node_modules/pkg/file.js', 'packages/app/node_modules/pkg/file.js', 'dist/node_modules/pkg/file.js'];

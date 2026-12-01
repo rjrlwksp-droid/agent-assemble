@@ -89,7 +89,7 @@ test('ineligible cross-provider workers and tiers leave room for an eligible tie
     orchestrator: { role: 'orchestrator', chain: [agy] },
     'worker-3': { ...worker(pmAgy), review_only: true },
     'worker-4': { ...worker(pmAgy), enabled: false },
-    'worker-5': worker({ ...agy, shares_pm_quota: true }, { ...agy, sunset: true }, { ...agy, disabled: true }),
+    'worker-5': worker({ ...agy, shares_pm_quota: true }, { ...agy, sunset: true }, { ...agy, sunset_after: new Date(now).toISOString() }, { ...agy, disabled: true }),
   } });
   assert.deepEqual(fallbackAgents(plan), ['worker-6']);
 });

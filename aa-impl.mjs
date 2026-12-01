@@ -15,7 +15,6 @@
 
 import {
   existsSync,
-  mkdtempSync,
   mkdirSync,
   readFileSync,
   renameSync,
@@ -27,7 +26,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { homedir, tmpdir } from 'node:os';
+import { homedir } from 'node:os';
 
 import {
   AGY_BIN,
@@ -37,14 +36,18 @@ import {
 
 import { reserveRelay, RELAY_TOOL } from './pm-relay/control.mjs';
 import { capEffort, capTier, isLunaModel } from './adapters/effort-policy.mjs';
-import { classifyRisk } from './bridge/policy/risk.mjs';
+import { classifyRisk } from './bridge/policy/risk.mjs?v=risk-20261201';
 import { runDeterministicDiffCheck } from './bridge/hooks/lib/deterministic-diff-check.mjs';
 import { readJsonFile, writeJsonFileAtomic } from './core/state-store.mjs';
 import { createTeamcodexQuotaProvider } from './pm-relay/quota-adapter.mjs?p1=20260922';
 import { planWorkers, contractPrompt } from './core/operating-model.mjs?p1=20260922';
 import { migrateLegacyHealth, applicableHealth, recordHealth, modelFamily, sharedSuccessAt } from './core/account-health.mjs?v=p0-tos-20261201';
-import { buildCandidateSchedule, nextRetryAt, resolvePmPrimaryAccount } from './core/candidate-scheduler.mjs';
+import { buildCandidateSchedule, nextRetryAt, resolvePmPrimaryAccount } from './core/candidate-scheduler.mjs?v=failover-20261201';
+import { createReviewClone, reviewSnapshotsMatch, snapshotReviewTree } from './core/review-isolation.mjs?v=iso-20261201';
+import { canFailoverAttempt, consumerFallbackBlock, isConsumerOAuthFailure, isConsumerRotationBlocked as isConsumerRotationBlockedPolicy, resolveAccountLockKey } from './core/failover-policy.mjs?v=policy-20261201';
 import { DEFAULT_STATE_DIR as PM_STATE_DIR, resolveSession as resolvePmSession } from './pm-relay/state.mjs';
+
+export { createReviewClone, reviewSnapshotsMatch, snapshotReviewTree };
 
 const HOME = process.env.USERPROFILE || process.env.HOME || homedir();
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -960,7 +963,8 @@ async function dispatchChainEntry(entry, agentId, task, cwd, sessionId, timerOpt
       wsl_distro: entry.wsl_distro || null,
       wsl_agy_bin: entry.wsl_agy_bin || null,
     };
-    return finalize(await dispatchAgy(tierObj, coderTask, cwd, sessionId, diffFromTaskBase, timerOpts));
+    const dispatchCwd = continuation?.worktree || cwd;
+    return finalize(await dispatchAgy(tierObj, coderTask, dispatchCwd, sessionId, diffFromTaskBase, { ...timerOpts, inPlace: Boolean(continuation) }));
   }
 
   if (vendor === 'gemini-api') {
@@ -1008,12 +1012,14 @@ export function shouldFailover(verdict) {
 
 const { createAccountLeases } = await importAdapter('./core/account-leases.mjs');
 const accountLeases = createAccountLeases();
-const liveQuotaProvider = () => createTeamcodexQuotaProvider()();
+const liveQuotaProvider = () => createTeamcodexQuotaProvider({ upstream: CONFIG?.teamcodex?.base_url ? `${CONFIG.teamcodex.base_url.replace(/\/$/, '')}/teamcodex/status` : undefined })();
 export function tryLockAccountId(accountId, taskId) {
-  return !accountId || accountLeases.acquire(accountId, 'worker:' + taskId);
+  const key = (accountId && String(accountId).trim()) || '__unnamed_default__';
+  return accountLeases.acquire(key, 'worker:' + taskId);
 }
 export function unlockAccountId(accountId, taskId) {
-  if (accountId) accountLeases.release(accountId, 'worker:' + taskId);
+  const key = (accountId && String(accountId).trim()) || '__unnamed_default__';
+  accountLeases.release(key, 'worker:' + taskId);
 }
 export function accountLockSnapshot() {
   return accountLeases.snapshot();
@@ -1032,23 +1038,8 @@ export function shouldSkipKnownState(state, now = new Date()) {
   return Number.isFinite(cooldownUntil) && Number.isFinite(nowMs) && cooldownUntil > nowMs;
 }
 
-const isConsumerOAuth = entry => normalizeVendor(entry?.vendor) === 'antigravity' && !entry?.api_key_env;
-const isConsumerOAuthFailure = (entry, verdict) => isConsumerOAuth(entry)
-  && ['QUOTA_EXHAUSTED', 'RATE_LIMITED', 'DEAD', 'TOS_RECERT_REQUIRED'].includes(verdict);
-
 export function isConsumerRotationBlocked(prevEntry, nextEntry, verdict, config = CONFIG) {
-  if (!isConsumerOAuth(nextEntry)) return false;
-  if (verdict === 'TOS_RECERT_REQUIRED') return true;
-  return config?.policy?.no_consumer_account_rotation !== false
-    && isConsumerOAuthFailure(prevEntry, verdict)
-    && (prevEntry?.account_id || 'default') !== (nextEntry?.account_id || 'default');
-}
-
-function consumerFallbackBlock(entry, tosBrakeActive, lastConsumerOAuthFailure) {
-  if (tosBrakeActive && isConsumerOAuth(entry)) return 'BLOCKED_TOS_BRAKE';
-  if (lastConsumerOAuthFailure && isConsumerRotationBlocked(lastConsumerOAuthFailure.entry, entry,
-    lastConsumerOAuthFailure.verdict, CONFIG)) return 'BLOCKED_CONSUMER_ROTATION';
-  return null;
+  return isConsumerRotationBlockedPolicy(prevEntry, nextEntry, verdict, config);
 }
 
 function verdictToStatus(verdict) {
@@ -1626,6 +1617,8 @@ export async function delegateTask(args) {
     explicitModel: args.model || null,
     explicitEffort: args.effort || null,
     singleTierOnly: Boolean(args.__single_tier_only),
+    allowCrossProviderFailover: CONFIG?.policy?.codex_cross_provider_failover === true,
+    pmAccountIds: Object.values(CONFIG.agents).filter(d => d.role === 'orchestrator' || d.role === 'pm' || d.chain?.some(e => inferPmQuotaRelation(CONFIG, e).shares_pm_quota)).flatMap(d => (d.chain || []).map(e => e.account_id)).filter(Boolean),
   });
   effectiveChain = schedule.candidates;
 
@@ -1660,6 +1653,11 @@ export async function delegateTask(args) {
   let tosBrakeActive = false;
   let lastConsumerOAuthFailure = null;
   let continuation = null;
+  let timeoutRetriesUsed = 0;
+  let transientRetriesUsed = 0;
+  const canReceiveContinuation = (entry, sourceAccount, sourceFamily) => entry?.vendor === 'antigravity'
+    || (entry?.vendor === 'codex' && entry.account_pool === 'teamcodex' && entry.account_id
+      && (entry.account_id !== sourceAccount || modelFamily(entry) !== sourceFamily));
 
   for (let i = 0; i < effectiveChain.length; i++) {
     const entry = effectiveChain[i];
@@ -1667,7 +1665,7 @@ export async function delegateTask(args) {
     const globalTierIdx = entry.candidate_tier ?? (Number(args.tier ?? 0) + i);
     const routeId = `${candidateAgent}:${globalTierIdx}`;
     log(`chain[${globalTierIdx}] ${candidateAgent} vendor=${entry.vendor} model=${entry.model || '(default)'}`);
-    const policyBlock = consumerFallbackBlock(entry, tosBrakeActive, lastConsumerOAuthFailure);
+    const policyBlock = consumerFallbackBlock(entry, tosBrakeActive, lastConsumerOAuthFailure, CONFIG);
     if (policyBlock) {
       chainAttempts.push({
         tier_index: globalTierIdx, source_agent: candidateAgent, source_tier: globalTierIdx,
@@ -1729,9 +1727,7 @@ export async function delegateTask(args) {
       if (isConsumerOAuthFailure(entry, verdict)) lastConsumerOAuthFailure = { entry, verdict };
       const status = verdictToStatus(verdict);
       const skippedContinuation = continuation
-        && entry.vendor === 'codex'
-        && entry.account_pool === 'teamcodex'
-        && (entry.account_id !== continuation.accountId || modelFamily(entry) !== continuation.family)
+        && canReceiveContinuation(entry, continuation.accountId, continuation.family)
         && resolve(continuation.worktree) !== resolve(cwd)
         ? continuation
         : null;
@@ -1799,12 +1795,14 @@ export async function delegateTask(args) {
       });
     if (isKillProtected(providerState)) return providerState.result || { status: providerState.status, task_id: taskId };
 
-    if (entry.account_id) {
-      const lockOk = tryLockAccountId(entry.account_id, taskId);
+    const lockInfo = resolveAccountLockKey(entry, candidateAgent);
+    if (lockInfo.fallback) log(`warning: ${candidateAgent} has no account_id; using lock '${lockInfo.key}'`);
+    {
+      const lockOk = tryLockAccountId(lockInfo.key, taskId);
       if (!lockOk) {
         const verdict = 'ACCOUNT_LOCKED';
         const status = 'ACCOUNT_LOCKED';
-        const exitReason = `Account '${entry.account_id}' is locked by another running task`;
+        const exitReason = `Account '${lockInfo.key}' is locked by another running task`;
         const out = {
           result: { code: -1, stdout: '', stderr: exitReason, timedOut: false, idleTimedOut: false, ms: 0 },
           worktree: null,
@@ -1839,7 +1837,7 @@ export async function delegateTask(args) {
         chainAttempts.push(chainAttempt);
         chainAttempt.process_started = false;
         last = { taskId, status, verdict, entry, out, agent: candidateAgent };
-        log(`chain[${globalTierIdx}] ${candidateAgent} account '${entry.account_id}' is locked, failing over`);
+        log(`chain[${globalTierIdx}] ${candidateAgent} account '${lockInfo.key}' is locked`);
         const willFailover = i < effectiveChain.length - 1;
         updateState(state => {
           const current = state.tasks[taskId] || {};
@@ -1859,15 +1857,13 @@ export async function delegateTask(args) {
     }
 
     if (shouldSkipKnownState(freshRouteAvailability(candidateAgent, entry, now.getTime()), now)) {
-      if (entry.account_id) unlockAccountId(entry.account_id, taskId);
+      unlockAccountId(lockInfo.key, taskId);
       i--;
       continue;
     }
 
     const continuingHere = continuation
-      && entry.vendor === 'codex'
-      && entry.account_pool === 'teamcodex'
-      && (entry.account_id !== continuation.accountId || modelFamily(entry) !== continuation.family)
+      && canReceiveContinuation(entry, continuation.accountId, continuation.family)
       && resolve(continuation.worktree) !== resolve(cwd)
       ? continuation
       : null;
@@ -1903,7 +1899,7 @@ export async function delegateTask(args) {
             resetHint: out.verdict.reset_hint, reason: out.verdict.reason, processStarted: out.process_started === true });
         });
       } finally {
-        if (entry.account_id) unlockAccountId(entry.account_id, taskId);
+        unlockAccountId(lockInfo.key, taskId);
       }
     }
     const verdict = out.verdict.verdict;
@@ -1943,9 +1939,13 @@ export async function delegateTask(args) {
     chainAttempt.process_started = out.process_started === true;
     chainAttempts.push(chainAttempt);
 
-    const canFailover = managedRoute ? ['QUOTA_EXHAUSTED', 'RATE_LIMITED'].includes(verdict)
-      : shouldFailover(verdict) || verdict === 'TOS_RECERT_REQUIRED';
+    const nextEntry = effectiveChain[i + 1];
+    const failoverDecision = canFailoverAttempt({ verdict, nextEntry: nextEntry || null, timeoutRetriesUsed, transientRetriesUsed, policy: CONFIG?.policy || {}, managedRoute: Boolean(managedRoute) });
+    const canFailover = failoverDecision.allow;
+    if (!canFailover && shouldFailover(verdict)) chainAttempt.failover_blocked_reason = failoverDecision.reason;
     const willFailover = canFailover && i < effectiveChain.length - 1;
+    if (willFailover && verdict === 'TIMEOUT') timeoutRetriesUsed++;
+    if (willFailover && verdict === 'TRANSIENT') transientRetriesUsed++;
     updateState(state => {
       const current = state.tasks[taskId] || {};
       const terminal = isKillProtected(current);
@@ -1964,11 +1964,10 @@ export async function delegateTask(args) {
     last = { taskId, status, verdict, entry, out, agent: candidateAgent };
     if (chainAttempt.process_started) lastActualEntryOut = { entry, out };
 
-    const nextEntry = effectiveChain[i + 1];
     const sourceProcessTerminated = Number.isInteger(out.result.code)
       && !out.result.timedOut
       && !out.result.idleTimedOut;
-    const canContinueQuota = ['QUOTA_EXHAUSTED', 'RATE_LIMITED'].includes(verdict)
+    const canContinueQuota = willFailover && ['QUOTA_EXHAUSTED', 'RATE_LIMITED'].includes(verdict)
       && sourceProcessTerminated
       && !out.escaped
       && out.worktree
@@ -1977,11 +1976,9 @@ export async function delegateTask(args) {
       && resolve(out.worktree) !== resolve(cwd)
       && entry.vendor === 'codex'
       && entry.account_pool === 'teamcodex'
-      && nextEntry?.vendor === 'codex'
-      && nextEntry?.account_pool === 'teamcodex'
-      && nextEntry?.account_id
-      && (nextEntry.account_id !== entry.account_id || modelFamily(nextEntry) !== modelFamily(entry))
-      && !isSunset(nextEntry, now);
+      && canReceiveContinuation(nextEntry, entry.account_id, modelFamily(entry))
+      && !isSunset(nextEntry, now)
+      && !consumerFallbackBlock(nextEntry, tosBrakeActive, lastConsumerOAuthFailure, CONFIG);
     if (canContinueQuota) {
       Object.assign(chainAttempt, {
         continuation_role: 'source',
@@ -2851,6 +2848,7 @@ export function selectReviewRoute({
   tier = null,
   risk = 'LOW',
   effort = null,
+  excludeAgents = [],
 } = {}) {
   if (!config || !config.agents) {
     return { ok: false, reason: 'Invalid configuration' };
@@ -2942,7 +2940,7 @@ export function selectReviewRoute({
   // Auto route selection
   const candidates = [];
   for (const [agentId, def] of Object.entries(config.agents)) {
-    if (agentId === config.entry) continue;
+    if (agentId === config.entry || excludeAgents.includes(agentId)) continue;
     if (def.disabled === true || def.enabled === false) continue;
     if (def.role === 'orchestrator' || def.role === 'pm') continue;
     const chain = def.chain || [];
@@ -3239,89 +3237,6 @@ function reviewStatus(reviewVerdict) {
   return reviewVerdict === 'PASS' || reviewVerdict === 'WARNING' ? 'SUCCESS' : 'FAIL';
 }
 
-async function gitMetaDigest(repo, scope = 'strict') {
-  const parts = [];
-  // Always capture HEAD, index entries and working-tree status.
-  for (const args of [
-    ['rev-parse', 'HEAD'],
-    ['symbolic-ref', '--quiet', 'HEAD'],
-    ['ls-files', '--stage', '-z'],
-    ['config', '--local', '--list'],
-    ['status', '--porcelain=v1', '--untracked-files=all'],
-  ]) {
-    const r = await runGit(repo, args);
-    parts.push(args.join(' ') + '\n' + (r.stdout || ''));
-  }
-  if (scope === 'source') {
-    // Source scope: bind the symbolic HEAD ref (current branch name) and its
-    // resolved OID only.  Unrelated branch refs written by other worktrees are
-    // intentionally excluded so they do not trigger false read-only violations.
-    const symRef = await runGit(repo, ['symbolic-ref', '--quiet', 'HEAD']);
-    const symRefName = symRef.code === 0 ? symRef.stdout.trim() : '';
-    parts.push('symbolic-ref HEAD\n' + symRefName);
-    if (symRefName) {
-      const branchOid = await runGit(repo, ['rev-parse', '--verify', '--quiet', symRefName]);
-      parts.push('rev-parse ' + symRefName + '\n' + (branchOid.code === 0 ? branchOid.stdout.trim() : ''));
-    }
-  } else {
-    // Strict scope (default): capture all refs so any ref mutation is detected.
-    const r = await runGit(repo, ['for-each-ref', '--format=%(refname) %(objectname)']);
-    parts.push('for-each-ref --format=%(refname) %(objectname)\n' + (r.stdout || ''));
-  }
-  return createHash('sha256').update(parts.join('\0')).digest('hex');
-}
-
-export async function snapshotReviewTree(worktree, { scope = 'strict' } = {}) {
-  const groups = [
-    ['tracked', ['ls-files', '-z']],
-    ['untracked', ['ls-files', '-z', '-o', '--exclude-standard']],
-    ['ignored', ['ls-files', '-z', '-o', '-i', '--exclude-standard']],
-  ];
-  const hashes = {};
-  for (const [name, args] of groups) {
-    const listed = await runGit(worktree, args);
-    if (listed.code !== 0) throw new Error(`Unable to snapshot ${name} files in ${worktree}.`);
-    const digest = createHash('sha256');
-    for (const path of listed.stdout.split('\0').filter(Boolean)) {
-      const contents = readFileSync(join(worktree, path));
-      digest.update(path); digest.update('\0');
-      digest.update(createHash('sha256').update(contents).digest()); digest.update('\0');
-    }
-    hashes[name] = digest.digest('hex');
-  }
-  hashes.gitmeta = await gitMetaDigest(worktree, scope);
-  return hashes;
-}
-
-export function reviewSnapshotsMatch(before, after) {
-  return ['tracked', 'untracked', 'ignored', 'gitmeta'].every(group => before[group] === after[group]);
-}
-
-export async function createReviewClone(target, candidateSha) {
-  const root = mkdtempSync(join(tmpdir(), 'aa-review-'));
-  const clone = join(root, 'candidate');
-  const cloned = await runProc('git', ['clone', '--no-local', '--no-checkout', target, clone], {
-    cwd: target, env: process.env, wallMs: 60_000, idleMs: 60_000,
-  });
-  if (cloned.code !== 0) {
-    rmSync(root, { recursive: true, force: true });
-    throw new Error(`Unable to create review clone: ${stripAnsi(cloned.stderr || cloned.stdout)}`);
-  }
-  const checkout = await runGit(clone, ['checkout', '--detach', candidateSha]);
-  const head = await runGit(clone, ['rev-parse', 'HEAD']);
-  if (checkout.code !== 0 || head.code !== 0 || head.stdout.trim() !== candidateSha) {
-    rmSync(root, { recursive: true, force: true });
-    throw new Error(`Review clone HEAD does not match candidate_sha ${candidateSha}.`);
-  }
-  const rm = await runGit(clone, ['remote', 'remove', 'origin']);
-  const remotes = await runGit(clone, ['remote']);
-  if (rm.code !== 0 || remotes.stdout.trim()) {
-    rmSync(root, { recursive: true, force: true });
-    throw new Error('Review clone origin not neutralized.');
-  }
-  return { root, clone };
-}
-
 function reviewRisk(files) {
   return classifyRisk(files);
 }
@@ -3596,7 +3511,7 @@ async function fastReviewTask(args, internalCtx = null) {
     } else if (known && shouldSkipKnownState(known)) {
       const skipVerdict = known.state === 'QUARANTINED' ? 'TOS_RECERT_REQUIRED'
         : known.state === 'DEAD' ? 'DEAD' : known.state === 'SUNSET' ? 'SUNSET' : 'QUOTA_EXHAUSTED';
-      const reason = known.quarantine_reason || `known ${known.state} state; tier not launched`;
+      const reason = (known.state === 'QUARANTINED' && known.quarantine_reason) ? known.quarantine_reason : `known ${known.state} state; tier not launched`;
       out = {
         result: { code: -1, stdout: '', stderr: reason, timedOut: false, idleTimedOut: false, ms: 0 },
         worktree: null, branch: null, verdict: { verdict: skipVerdict, reason, reset_hint: known.reset_eta || null },
@@ -3607,7 +3522,7 @@ async function fastReviewTask(args, internalCtx = null) {
     // clone changes (strict scope) prove a reviewer attempted a write; source
     // changes (source scope) prove a containment failure while ignoring
     // unrelated branch refs written by linked worktrees.
-    const sourceBefore = await snapshotReviewTree(target, { scope: 'source' });
+    const sourceBefore = internalCtx?.skipSourceSnapshot === true ? null : await snapshotReviewTree(target, { scope: 'source' });
     const isolated = await createReviewClone(target, candidateSha);
     reviewRoot = isolated.root;
     const reviewClone = isolated.clone;
@@ -3655,9 +3570,9 @@ async function fastReviewTask(args, internalCtx = null) {
     }
 
     const [cloneAfter, sourceAfter] = await Promise.all([
-      snapshotReviewTree(reviewClone), snapshotReviewTree(target, { scope: 'source' }),
+      snapshotReviewTree(reviewClone), sourceBefore ? snapshotReviewTree(target, { scope: 'source' }) : null,
     ]);
-    if (!reviewSnapshotsMatch(cloneBefore, cloneAfter) || !reviewSnapshotsMatch(sourceBefore, sourceAfter)) {
+    if (!reviewSnapshotsMatch(cloneBefore, cloneAfter) || (sourceBefore && !reviewSnapshotsMatch(sourceBefore, sourceAfter))) {
       readOnlyViolation = 'READ_ONLY_VIOLATION';
     }
     }
@@ -3732,16 +3647,29 @@ async function fastReviewTask(args, internalCtx = null) {
   const lastConsumerOAuthFailure = isConsumerOAuthFailure(entry, verdict)
     ? { entry, verdict } : internalCtx?.lastConsumerOAuthFailure || null;
   const nextIndex = effectiveChain.slice(1).findIndex(candidate =>
-    !isEntryDisabled(candidate) && !isSunset(candidate) && !consumerFallbackBlock(candidate, tosBrakeActive, lastConsumerOAuthFailure));
+    !isEntryDisabled(candidate) && !isSunset(candidate) && !consumerFallbackBlock(candidate, tosBrakeActive, lastConsumerOAuthFailure, CONFIG));
   const eligibleOffset = nextIndex === -1 ? -1 : nextIndex + 1;
   const shouldTryNextTier = !safetyViolation
     && (executionStatus !== 'OK' || reviewVerdict === 'INDETERMINATE')
     && eligibleOffset !== -1;
-  if (shouldTryNextTier) {
+  const autoSelected = internalCtx?.autoSelected ?? !args.agent;
+  const triedReviewAgents = [...new Set([...(internalCtx?.triedReviewAgents || []), agentId])];
+  let nextReviewRoute = shouldTryNextTier ? { agent: agentId, tier: route.tier + eligibleOffset } : null;
+  if (!shouldTryNextTier && !safetyViolation && autoSelected
+    && ['QUOTA_EXHAUSTED', 'RATE_LIMITED', 'ACCOUNT_LOCKED', 'DEAD', 'ACCOUNT_QUARANTINED'].includes(executionStatus === 'ACCOUNT_QUARANTINED' ? executionStatus : verdict || executionStatus)) {
+    updateState(state => recordReviewHealth(state, agentId, entry, verdict || executionStatus, out.verdict?.reset_hint || null, out));
+    const nextRoute = selectReviewRoute({ config: CONFIG, state: loadState(), authorIdentity, authorAgent, authorAccount,
+      risk, effort: args.effort || null, excludeAgents: triedReviewAgents });
+    const nextEntry = CONFIG.agents[nextRoute.agent]?.chain?.[nextRoute.tier];
+    if (nextRoute.ok && nextEntry && nextRoute.agent !== authorAgent
+      && (!authorAccount || nextEntry.account_id !== authorAccount)
+      && !consumerFallbackBlock(nextEntry, tosBrakeActive, lastConsumerOAuthFailure, CONFIG)) nextReviewRoute = nextRoute;
+  }
+  if (nextReviewRoute) {
     updateState(state => {
       const providerStateVerdict = executionStatus === 'OK' ? 'OK' : (out?.verdict?.verdict || 'FAILED');
       const providerResetHint = executionStatus === 'OK' ? null : (out?.verdict?.reset_hint || null);
-      recordReviewHealth(state, agentId, entry, providerStateVerdict, providerResetHint, out);
+      if (shouldTryNextTier) recordReviewHealth(state, agentId, entry, providerStateVerdict, providerResetHint, out);
       state.tasks[taskId] = {
         ...(state.tasks[taskId] || {}), status: 'RUNNING', attempts: chainAttempts.length,
         chain_attempts: chainAttempts, updated_ts: new Date().toISOString(),
@@ -3750,8 +3678,8 @@ async function fastReviewTask(args, internalCtx = null) {
     return fastReviewTask(
       {
         ...args,
-        agent: agentId,
-        tier: route.tier + eligibleOffset,
+        agent: nextReviewRoute.agent,
+        tier: nextReviewRoute.tier,
       },
       {
         isRecursion: true,
@@ -3761,6 +3689,9 @@ async function fastReviewTask(args, internalCtx = null) {
         initialOverrideApplied: effectiveOverrideApplied,
         tosBrakeActive,
         lastConsumerOAuthFailure,
+        skipSourceSnapshot: internalCtx?.skipSourceSnapshot,
+        autoSelected,
+        triedReviewAgents,
       }
     );
   }
@@ -3977,10 +3908,14 @@ async function deepReviewTask(args) {
   const { discoveryAgents, verifierAgent } = selection;
 
   const discoveryStarted = Date.now();
+  const sourceTarget = boundTask?.worktree || args.worktree || receiptCwd;
+  const sourceBefore = sourceTarget ? await snapshotReviewTree(sourceTarget, { scope: 'source', excludePaths: [STATE_PATH] }).catch(() => null) : null;
+  if (!sourceBefore) return { status: 'FAIL', execution_status: 'INDETERMINATE', review_verdict: 'INDETERMINATE', mode: 'deep', reason: 'SOURCE_SNAPSHOT_UNAVAILABLE' };
+  const passContext = { skipSourceSnapshot: true };
   const settled = await Promise.allSettled(discoveryAgents.map((agent, index) => fastReviewTask({
     ...args, mode: 'fast', phase: `discovery:${lenses[index]}`, focus: [args.focus, `Lens: ${lenses[index]}`].filter(Boolean).join('\n'),
     agent, internal_pass: true, lenses, min_severity: minSeverity,
-  })));
+  }, passContext)));
   const discovery = settled.map((entry, index) => entry.status === 'fulfilled'
     ? { lens: lenses[index], ...entry.value }
     : { lens: lenses[index], execution_status: 'FAILED', review_verdict: 'INDETERMINATE', finding_parse_error: 'PASS_EXCEPTION', review_stdout: String(entry.reason || '') });
@@ -3991,7 +3926,10 @@ async function deepReviewTask(args) {
   if (!discoveryFailed) verifier = await fastReviewTask({
     ...args, mode: 'fast', phase: 'verify', focus: [args.focus, 'Verify deduplicated findings only.'].filter(Boolean).join('\n'),
     agent: verifierAgent, candidates, internal_pass: true, lenses, min_severity: minSeverity,
-  });
+  }, passContext);
+  const sourceAfter = await snapshotReviewTree(sourceTarget, { scope: 'source', excludePaths: [STATE_PATH] }).catch(() => null);
+  const sourceFailure = !sourceAfter ? 'SOURCE_SNAPSHOT_UNAVAILABLE'
+    : !reviewSnapshotsMatch(sourceBefore, sourceAfter) ? 'READ_ONLY_VIOLATION' : null;
   const verifierFailed = !verifier || verifier.execution_status !== 'OK' || verifier.review_verdict === 'INDETERMINATE'
     || verifier.finding_parse_error || !parseReviewFindings(verifier?.review_stdout, {
       requireStatuses: true, allowBareJson: verifier?.review_adapter === 'agy-plan-sandbox',
@@ -4000,8 +3938,9 @@ async function deepReviewTask(args) {
   const verifierDiversityOk = authorIdentity ? reviewDiversityOk(authorIdentity, verifierIdentity) : null;
 
   const normalized = (verifierFailed || verifierDiversityOk === false) ? [] : dedupeReviewFindings(verifier.findings || []);
-  let reviewVerdict = (discoveryFailed || verifierFailed || verifierDiversityOk === false) ? 'INDETERMINATE' : policyVerdict(normalized, minSeverity);
-  let executionStatus = (discoveryFailed || verifierFailed || verifierDiversityOk === false) ? 'INDETERMINATE' : 'OK';
+  const requiredPassSuccess = !sourceFailure && !discoveryFailed && !verifierFailed && verifierDiversityOk !== false;
+  let reviewVerdict = requiredPassSuccess ? policyVerdict(normalized, minSeverity) : 'INDETERMINATE';
+  let executionStatus = sourceFailure || (requiredPassSuccess ? 'OK' : 'INDETERMINATE');
   const diffSha = discovery[0]?.diff_sha256 || verifier?.diff_sha256 || null;
   const baseSha = discovery[0]?.base_sha || verifier?.base_sha || null;
   const candidateSha = discovery[0]?.candidate_sha || verifier?.candidate_sha || null;
@@ -4031,7 +3970,7 @@ async function deepReviewTask(args) {
     reviewer_backend: verifierIdentity?.backend || null,
     reviewer_family: verifierIdentity?.family || null,
     reviewer_model: verifierIdentity?.model || null,
-    required_pass_success: !discoveryFailed && !verifierFailed && verifierDiversityOk !== false, passes: allPasses,
+    required_pass_success: requiredPassSuccess, passes: allPasses,
     raw_finding_count: discovery.reduce((count, pass) => count + (pass.findings || []).length, 0),
     deduped_finding_count: candidates.length, confirmed_finding_count: normalized.filter(f => f.status === 'confirmed').length,
     findings: normalized, deterministic_checks_receipt_sha256: detHash,
@@ -4055,7 +3994,7 @@ async function deepReviewTask(args) {
     deduped_finding_count: candidates.length, confirmed_finding_count: receipt.confirmed_finding_count,
     diversity_ok: verifierDiversityOk, reviewer_identity: verifierIdentity,
     passes: allPasses, receipt_path: receiptPath, receipt_error: receiptError, duration_ms: Date.now() - discoveryStarted,
-    reason: executionStatus === 'OK' ? null : 'DEEP_REVIEW_PASS_FAILED_OR_MALFORMED',
+    reason: sourceFailure || (executionStatus === 'OK' ? null : 'DEEP_REVIEW_PASS_FAILED_OR_MALFORMED'),
   };
 }
 

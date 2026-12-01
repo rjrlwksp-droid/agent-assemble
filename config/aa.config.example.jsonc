@@ -11,7 +11,12 @@
   "version": 2,
   "entry": "pm",
   "strict": false,
-  "policy": { "no_consumer_account_rotation": true },
+  "policy": {
+    "no_consumer_account_rotation": true,
+    "codex_cross_provider_failover": false,
+    "max_timeout_failovers": 0,
+    "max_transient_failovers": 1
+  },
 
   "timeouts": {
     "idle_ms": 300000,

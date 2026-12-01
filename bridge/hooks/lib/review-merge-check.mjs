@@ -9,8 +9,7 @@ import { scanConflictMarkersInDiff } from './deterministic-diff-check.mjs';
 const HERE = dirname(fileURLToPath(import.meta.url));
 const AA_ROOT = resolve(HERE, '../../..');
 const MERGE_OPTIONS_WITH_VALUE = new Set([
-  '-m', '--message', '-s', '--strategy', '-X', '--strategy-option',
-  '-F', '--file', '--into-name', '--cleanup',
+  '--strategy', '--strategy-option', '--file', '--message', '--into-name', '--cleanup', '--log',
 ]);
 
 function git(args) {
@@ -108,7 +107,15 @@ function extractMergeTarget(tokens, mergeIndex) {
     const token = tokens[index];
     if (token === '--') return tokens[index + 1];
     if (!token.startsWith('-')) return token;
-    if (MERGE_OPTIONS_WITH_VALUE.has(token)) index++;
+    if (MERGE_OPTIONS_WITH_VALUE.has(token) && token !== '--log') index++;
+    if (/^-[A-Za-z]+$/.test(token)) {
+      for (let k = 1; k < token.length; k++) {
+        if ('msXF'.includes(token[k])) {
+          if (k === token.length - 1) index++;
+          break;
+        }
+      }
+    }
   }
   return undefined;
 }

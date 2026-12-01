@@ -122,8 +122,12 @@ function configFor(modulePath, statePath, attemptMs = 10_000) {
   };
 }
 
-async function importWithConfig(root, modulePath, statePath, attemptMs = 10_000) {
+async function importWithConfig(root, modulePath, statePath, attemptMs = 10_000, optInTimeout = false) {
   const config = configFor(modulePath, statePath, attemptMs);
+  if (optInTimeout) {
+    config.policy = { max_timeout_failovers: 1 };
+    config.agents['coder-cx-2'].chain[1].model = 'gpt-5.6-sol';
+  }
   delete config.__statePath;
   const configPath = join(root, `aa-${Date.now()}-${Math.random()}.jsonc`);
   writeFileSync(configPath, JSON.stringify(config, null, 2), 'utf8');
@@ -224,9 +228,10 @@ test('explicit TeamCodex quota continues in-place, preserves partial work, and k
       agent: 'coder-cx-2', cwd: timeoutRepo, task: 'MODE_TIMEOUT_RETRY_9173: timeout is not quota',
     });
     results.push([timeoutRepo, timeout]);
-    const timeoutCalls = readLog(timeoutLog);
-    assert.equal(timeout.status, 'SUCCESS');
-    assert.notEqual(timeoutCalls[0].target, timeoutCalls[1].target, 'TIMEOUT keeps normal new-worktree failover');
+    assert.equal(timeout.status, 'TIMEOUT');
+    assert.equal(readLog(timeoutLog).length, 1);
+    assert.equal(timeout.chain_attempts.length, 1);
+    assert.equal(timeout.chain_attempts[0].failover_blocked_reason, 'TIMEOUT_NO_LUNA_BURN');
     assert.equal(timeout.chain_attempts[0].verdict, 'TIMEOUT');
     assert.equal(timeout.chain_attempts[0].continuation_role, undefined);
     const timeoutState = JSON.parse(readFileSync(timeoutStatePath, 'utf8'));
@@ -235,6 +240,18 @@ test('explicit TeamCodex quota continues in-place, preserves partial work, and k
     assert.equal(timeoutAccount.last_verdict, 'TIMEOUT');
     assert.equal(timeoutAccount.cooldown_until, null);
     assert.equal(timeoutState.quota_events.length, 0, 'TIMEOUT is not recorded as quota exhaustion');
+
+    const optInRepo = createRepo(root, 'timeout-opt-in-repo');
+    process.env.FAKE_CODEX_LOG = join(root, 'timeout-opt-in.jsonl');
+    const optIn = await (await importWithConfig(root, modulePath, join(root, 'timeout-opt-in-state.json'), 250, true)).delegateTask({
+      agent: 'coder-cx-2', cwd: optInRepo, task: 'MODE_TIMEOUT_RETRY_9173: ordinary successor',
+    });
+    results.push([optInRepo, optIn]);
+    const timeoutCalls = readLog(process.env.FAKE_CODEX_LOG);
+    assert.equal(optIn.status, 'SUCCESS');
+    assert.equal(optIn.chain_attempts[0].verdict, 'TIMEOUT');
+    assert.equal(timeoutCalls[1].account, 'codex-3');
+    assert.notEqual(timeoutCalls[0].target, timeoutCalls[1].target, 'opt-in TIMEOUT uses a fresh worktree');
 
     assert.equal(successImpl.shouldSkipKnownState({ state: 'COOLDOWN', reset_eta: null }), false, 'legacy null reset is retryable');
     assert.equal(successImpl.shouldSkipKnownState({ state: 'COOLDOWN', cooldown_until: '2026-09-07T00:01:00.000Z' }, new Date('2026-09-07T00:00:00.000Z')), true);
