@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, statSync, writeSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 
 const JOURNAL_VERSION = 1;
@@ -69,26 +70,59 @@ function buildPatchPayload(patch) {
 
 function appendJournalEvent(handoffPath, event) {
   mkdirSync(dirname(handoffPath), { recursive: true });
-  appendFileSync(handoffPath, `\n${JSON.stringify(event)}\n`, 'utf8');
+  const eventId = event.event_id || randomUUID();
+  const payloadBuf = Buffer.from(`\n${JSON.stringify({ ...event, event_id: eventId })}\n`, 'utf8');
+  const fd = openSync(handoffPath, 'a');
+  try {
+    const written = writeSync(fd, payloadBuf, 0, payloadBuf.length, null);
+    if (written !== payloadBuf.length) {
+      throw new Error(`Incomplete handoff journal append (${written}/${payloadBuf.length} bytes)`);
+    }
+  } finally {
+    closeSync(fd);
+  }
+  return eventId;
 }
 
 function readJournalEvents(handoffPath, { strict = false } = {}) {
-  let raw;
+  let rawBuf;
   try {
-    raw = readFileSync(handoffPath, 'utf8');
+    rawBuf = readFileSync(handoffPath);
   } catch (error) {
     if (error?.code === 'ENOENT') return { events: [], corruptLines: [] };
     throw error;
   }
   const events = [];
   const corruptLines = [];
-  const lines = raw.split(/\r?\n/);
-  for (let i = 0; i < lines.length; i += 1) {
-    const line = lines[i].trim();
-    if (!line) continue;
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  const lineBuffers = [];
+  let start = 0;
+  for (let i = 0; i < rawBuf.length; i += 1) {
+    if (rawBuf[i] === 0x0a) {
+      lineBuffers.push(rawBuf.subarray(start, i));
+      start = i + 1;
+    }
+  }
+  if (start <= rawBuf.length) {
+    lineBuffers.push(rawBuf.subarray(start));
+  }
+
+  for (let i = 0; i < lineBuffers.length; i += 1) {
+    let lineBuf = lineBuffers[i];
+    if (lineBuf.length > 0 && lineBuf[lineBuf.length - 1] === 0x0d) {
+      lineBuf = lineBuf.subarray(0, lineBuf.length - 1);
+    }
+    let decoded;
+    try {
+      decoded = decoder.decode(lineBuf).trim();
+    } catch (error) {
+      corruptLines.push({ line: i + 1, message: `Invalid UTF-8 in handoff journal at line ${i + 1}: ${error?.message || error}` });
+      continue;
+    }
+    if (!decoded) continue;
     let parsed;
     try {
-      parsed = JSON.parse(line);
+      parsed = JSON.parse(decoded);
     } catch (error) {
       corruptLines.push({ line: i + 1, message: `Invalid handoff journal JSONL at line ${i + 1}: ${error?.message || error}` });
       continue;
@@ -187,17 +221,29 @@ export function readHandoffJournal(cwd = process.cwd(), { strict = false } = {})
   return journal;
 }
 
+function appendAndVerifyEvent(handoffPath, targetCwd, event) {
+  const eventId = appendJournalEvent(handoffPath, event);
+  const { events, corruptLines } = readJournalEvents(handoffPath, { strict: false });
+  if (!events.some((item) => item.event_id === eventId)) {
+    throw new Error(`Appended handoff event (${eventId}) was corrupted or lost during concurrent write`);
+  }
+  const journal = foldEventsToJournal(events, targetCwd);
+  if (corruptLines.length > 0) {
+    journal.corrupt_lines = corruptLines;
+  }
+  return journal;
+}
+
 export function saveHandoffJournal(cwd = process.cwd(), patch = {}) {
   const targetCwd = resolve(cwd || process.cwd());
   const handoffPath = resolveHandoffPath(targetCwd);
   const now = new Date().toISOString();
   const payload = buildPatchPayload(patch);
-  appendJournalEvent(handoffPath, {
+  const journal = appendAndVerifyEvent(handoffPath, targetCwd, {
     type: 'patch',
     ts: now,
     ...payload,
   });
-  const journal = readHandoffJournal(targetCwd);
   return { ok: true, handoff_path: handoffPath, journal };
 }
 
@@ -285,7 +331,7 @@ export function recordTaskHandoff(cwd = process.cwd(), taskSummary) {
     const targetCwd = resolve(cwd || process.cwd());
     const handoffPath = resolveHandoffPath(targetCwd);
     const now = new Date().toISOString();
-    appendJournalEvent(handoffPath, {
+    const journal = appendAndVerifyEvent(handoffPath, targetCwd, {
       type: 'task',
       ts: now,
       task: {
@@ -294,7 +340,6 @@ export function recordTaskHandoff(cwd = process.cwd(), taskSummary) {
         recorded_at: taskSummary.recorded_at || now,
       },
     });
-    const journal = readHandoffJournal(targetCwd);
     return { ok: true, handoff_path: handoffPath, journal };
   } catch (error) {
     return { ok: false, error: error?.message || String(error) };
@@ -314,7 +359,7 @@ export function recordReviewHandoff(cwd = process.cwd(), reviewSummary) {
     const targetCwd = resolve(cwd || process.cwd());
     const handoffPath = resolveHandoffPath(targetCwd);
     const now = new Date().toISOString();
-    appendJournalEvent(handoffPath, {
+    const journal = appendAndVerifyEvent(handoffPath, targetCwd, {
       type: 'review',
       ts: now,
       review: {
@@ -323,7 +368,6 @@ export function recordReviewHandoff(cwd = process.cwd(), reviewSummary) {
         recorded_at: reviewSummary.recorded_at || now,
       },
     });
-    const journal = readHandoffJournal(targetCwd);
     return { ok: true, handoff_path: handoffPath, journal };
   } catch (error) {
     return { ok: false, error: error?.message || String(error) };

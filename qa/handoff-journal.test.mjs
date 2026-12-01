@@ -195,6 +195,16 @@ test('aa-resume emits structured JSON on corrupted/invalid invocations and allow
   assert.equal(payload.ok, false);
   assert.ok(payload.error);
 
+  const { repo: utf8Repo } = createTempGitRepo(t);
+  writeFileSync(resolveHandoffPath(utf8Repo), Buffer.concat([
+    Buffer.from('{"type":"patch","ts":"2026-01-01T00:00:00Z","goal":"', 'utf8'),
+    Buffer.from([0xff, 0xfe]),
+    Buffer.from('"}\n', 'utf8'),
+  ]));
+  const utf8Res = spawnSync(process.execPath, [RESUME_CLI_PATH, '--cwd', utf8Repo, '--json'], { encoding: 'utf8', timeout: 10_000 });
+  assert.equal(utf8Res.status, 1);
+  assert.equal(JSON.parse(utf8Res.stdout).ok, false);
+
   const emptyBin = join(root, 'empty-bin');
   mkdirSync(emptyBin, { recursive: true });
   assert.throws(
@@ -255,12 +265,13 @@ test('handoff journal resists inherited GIT_* overrides, reports status errors, 
   assert.match(dotGitBundle.resume_prompt, /dirty_files=unknown/);
 
   saveHandoffJournal(repoB, { goal: 'Interleaved goal', next_queue: ['Step 1'] });
-  const beforeBytes = readFileSync(resolveHandoffPath(repoB), 'utf8');
+  const beforeBuf = readFileSync(resolveHandoffPath(repoB));
   recordTaskHandoff(repoB, { task_id: 't-interleave-1', status: 'completed', summary: 'First task' });
-  const afterAppendBytes = readFileSync(resolveHandoffPath(repoB), 'utf8');
-  assert.equal(afterAppendBytes.startsWith(beforeBytes), true);
+  const afterAppendBuf = readFileSync(resolveHandoffPath(repoB));
+  assert.equal(afterAppendBuf.subarray(0, beforeBuf.length).equals(beforeBuf), true);
 
   saveHandoffJournal(repoB, { note: 'Updated note' });
+  assert.equal(readHandoffJournal(repoB).note, 'Updated note');
   recordReviewHandoff(repoB, { diff_sha256: 'deadbeef01', verdict: 'PASS', summary: 'Reviewed cleanly' });
 
   // Simulate incomplete short-write without trailing newline, then retry save
