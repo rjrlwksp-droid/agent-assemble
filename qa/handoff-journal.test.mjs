@@ -13,7 +13,7 @@ import {
   resolveHandoffPath,
   saveHandoffJournal,
 } from '../core/handoff-journal.mjs';
-import { resolveLaunchCommand } from '../bridge/tools/aa-resume.mjs';
+import { main as resumeMain, resolveLaunchCommand } from '../bridge/tools/aa-resume.mjs';
 
 const RESUME_CLI_PATH = resolve(import.meta.dirname, '..', 'bridge', 'tools', 'aa-resume.mjs');
 
@@ -257,6 +257,28 @@ test('aa-resume emits structured JSON on corrupted/invalid invocations and allow
 
   const { repo: nestedListRepo } = createTempGitRepo(t);
   saveHandoffJournal(nestedListRepo, { goal: 'Nested list check' });
+  const sparseRes = saveHandoffJournal(nestedListRepo, {
+    confirmed_requirements: new Array(1),
+    decisions: [Symbol('s'), () => {}],
+    next_queue: ['ok'],
+  });
+  assert.equal(sparseRes.ok, true);
+  assert.deepEqual(sparseRes.journal.confirmed_requirements, ['']);
+  assert.deepEqual(sparseRes.journal.decisions, ['[symbol]', '[function]']);
+  assert.equal(buildResumeBundle(nestedListRepo).ok, true);
+
+  const prevExitCode = process.exitCode;
+  const circularOut = resumeMain(['--cwd', nestedListRepo, '--json'], {
+    buildBundle: () => {
+      const c = {};
+      c.self = c;
+      return c;
+    },
+  });
+  assert.equal(circularOut.ok, false);
+  assert.equal(process.exitCode, 1);
+  process.exitCode = prevExitCode;
+
   appendFileSync(resolveHandoffPath(nestedListRepo), '{"type":"patch","confirmed_requirements":[["nested"]]}\n', 'utf8');
   assert.throws(() => buildResumeBundle(nestedListRepo), /Invalid handoff patch event/);
   const nestedJsonRes = spawnSync(process.execPath, [RESUME_CLI_PATH, '--cwd', nestedListRepo, '--json'], { encoding: 'utf8', timeout: 10_000 });

@@ -81,7 +81,7 @@ function safeDisplay(value) {
   }
   if (Array.isArray(value)) return `[array(${value.length})]`;
   try {
-    return JSON.stringify(value);
+    return JSON.stringify(value) ?? `[${typeof value}]`;
   } catch {
     return `[${typeof value}]`;
   }
@@ -98,7 +98,7 @@ function buildPatchPayload(patch) {
     for (const key of LIST_PATCH_KEYS) {
       if (patch[key] !== undefined) {
         payload[key] = Array.isArray(patch[key])
-          ? patch[key].map((item) => (typeof item === 'string' ? item : safeDisplay(item)))
+          ? Array.from(patch[key], (item) => (typeof item === 'string' ? item : safeDisplay(item)))
           : [];
       }
     }

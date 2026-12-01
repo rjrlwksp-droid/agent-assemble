@@ -85,7 +85,7 @@ export function buildLaunchSpec(cli, prompt) {
   return CLI_BUILDERS.get(cli)(prompt);
 }
 
-export function main(argv = process.argv.slice(2)) {
+export function main(argv = process.argv.slice(2), { buildBundle = buildResumeBundle } = {}) {
   const wantsJson = argv.includes('--json') || argv.includes('--dry-run');
   let opts;
   try {
@@ -108,7 +108,7 @@ export function main(argv = process.argv.slice(2)) {
 
   let bundle;
   try {
-    bundle = buildResumeBundle(opts.cwd);
+    bundle = buildBundle(opts.cwd);
   } catch (error) {
     const errPayload = { ok: false, error: error?.message || String(error) };
     if (opts.json || opts.dryRun) console.log(JSON.stringify(errPayload));
