@@ -160,7 +160,8 @@ function readJournalEvents(handoffPath, { strict = false } = {}) {
     }
     if (parsed.type !== 'patch' && parsed.type !== 'task' && parsed.type !== 'review') {
       lastCorruptLine = i + 1;
-      corruptLines.push({ line: lastCorruptLine, message: `Unsupported handoff journal event type at line ${lastCorruptLine}: ${String(parsed.type)}` });
+      const typeLabel = typeof parsed.type === 'string' ? parsed.type : (JSON.stringify(parsed.type) ?? typeof parsed.type);
+      corruptLines.push({ line: lastCorruptLine, message: `Unsupported handoff journal event type at line ${lastCorruptLine}: ${typeLabel}` });
       continue;
     }
     if (parsed.type === 'task') {
@@ -222,7 +223,7 @@ function foldEventsToJournal(events, cwd) {
     if (event.type === 'task') {
       const summary = event.task && typeof event.task === 'object' ? event.task : event;
       const taskId = summary.task_id ?? summary.id;
-      if (!taskId) continue;
+      if (!isValidTaskId(taskId)) continue;
       const now = ts || summary.recorded_at || new Date().toISOString();
       const entry = {
         ...summary,
@@ -237,7 +238,7 @@ function foldEventsToJournal(events, cwd) {
     if (event.type === 'review') {
       const summary = event.review && typeof event.review === 'object' ? event.review : event;
       const diffSha = summary.diff_sha256;
-      if (!diffSha) continue;
+      if (!isValidDiffSha(diffSha)) continue;
       const now = ts || summary.recorded_at || new Date().toISOString();
       const entry = {
         ...summary,
@@ -342,7 +343,7 @@ function updateOpenWorktrees(openWorktrees, taskSummary, taskId, now) {
     return openWorktrees.filter((item) => {
       if (!item || typeof item !== 'object') return false;
       if (worktree && item.worktree === worktree) return false;
-      if (taskId && item.task_id === taskId) return false;
+      if (isValidTaskId(taskId) && item.task_id === taskId) return false;
       return true;
     });
   }
@@ -370,7 +371,7 @@ function updateOpenWorktrees(openWorktrees, taskSummary, taskId, now) {
   const filtered = openWorktrees.filter((item) => {
     if (!item || typeof item !== 'object') return false;
     if (item.worktree === worktree) return false;
-    if (taskId && item.task_id === taskId) return false;
+    if (isValidTaskId(taskId) && item.task_id === taskId) return false;
     return true;
   });
   return [wtEntry, ...filtered].slice(0, MAX_RECENT_ITEMS);

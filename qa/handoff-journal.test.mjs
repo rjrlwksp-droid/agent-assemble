@@ -234,8 +234,39 @@ test('aa-resume emits structured JSON on corrupted/invalid invocations and allow
   appendFileSync(resolveHandoffPath(trailingUtf8Repo), '{"type":"review","review":{"diff_sha256":{}}}\n', 'utf8');
   assert.throws(() => buildResumeBundle(trailingUtf8Repo), /diff_sha256/);
 
-  assert.equal(recordTaskHandoff(trailingUtf8Repo, { task_id: {} }).ok, false);
-  assert.equal(recordReviewHandoff(trailingUtf8Repo, { diff_sha256: {} }).ok, false);
+  appendFileSync(resolveHandoffPath(trailingUtf8Repo), '{"type":"patch","note":{}}\n', 'utf8');
+  assert.throws(() => buildResumeBundle(trailingUtf8Repo), /Invalid handoff patch event/);
+
+  appendFileSync(resolveHandoffPath(trailingUtf8Repo), '{"type":"patch","next_queue":"not-array"}\n', 'utf8');
+  assert.throws(() => buildResumeBundle(trailingUtf8Repo), /Invalid handoff patch event/);
+
+  appendFileSync(resolveHandoffPath(trailingUtf8Repo), '{"type":{"toString":null},"goal":"ignored"}\n', 'utf8');
+  saveHandoffJournal(trailingUtf8Repo, { note: 'Recovered after null-proto type' });
+  const nullProtoBundle = buildResumeBundle(trailingUtf8Repo);
+  assert.equal(nullProtoBundle.ok, true);
+  assert.equal(nullProtoBundle.journal.goal, 'Valid baseline goal');
+  assert.equal(nullProtoBundle.journal.note, 'Recovered after null-proto type');
+
+  const { repo: invalidWriteRepo } = createTempGitRepo(t);
+  const invalidPath = resolveHandoffPath(invalidWriteRepo);
+  assert.deepEqual(recordTaskHandoff(invalidWriteRepo, {}), { ok: false, error: 'MISSING_TASK_ID' });
+  assert.deepEqual(recordTaskHandoff(invalidWriteRepo, { task_id: {} }), { ok: false, error: 'INVALID_TASK_ID' });
+  assert.deepEqual(recordReviewHandoff(invalidWriteRepo, {}), { ok: false, error: 'MISSING_DIFF_SHA256' });
+  assert.deepEqual(recordReviewHandoff(invalidWriteRepo, { diff_sha256: {} }), { ok: false, error: 'INVALID_DIFF_SHA256' });
+  assert.equal(existsSync(invalidPath), false);
+
+  const zeroTaskRes = recordTaskHandoff(invalidWriteRepo, {
+    task_id: 0,
+    status: 'completed',
+    worktree: '/tmp/wt-zero',
+    merged: false,
+  });
+  assert.equal(zeroTaskRes.ok, true);
+  assert.equal(readHandoffJournal(invalidWriteRepo).recent_tasks[0]?.task_id, 0);
+  assert.equal(readHandoffJournal(invalidWriteRepo).open_worktrees[0]?.task_id, 0);
+  const zeroMerged = recordTaskHandoff(invalidWriteRepo, { task_id: 0, status: 'merged', merged: true });
+  assert.equal(zeroMerged.ok, true);
+  assert.equal(zeroMerged.journal.open_worktrees.length, 0);
 
   const emptyBin = join(root, 'empty-bin');
   mkdirSync(emptyBin, { recursive: true });
