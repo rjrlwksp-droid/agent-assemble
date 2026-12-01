@@ -179,7 +179,7 @@ async function handle(msg) {
     reply(id, {
       protocolVersion: (params && params.protocolVersion) || '2024-11-05',
       capabilities: { tools: { listChanged: true } },
-      serverInfo: { name: 'agent-assemble', version: '0.4.0' },
+      serverInfo: { name: 'agent-assemble', version: '2.0.0' },
     });
     return;
   }
