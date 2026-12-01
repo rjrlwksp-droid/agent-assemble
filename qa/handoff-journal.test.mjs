@@ -268,16 +268,35 @@ test('aa-resume emits structured JSON on corrupted/invalid invocations and allow
   assert.equal(buildResumeBundle(nestedListRepo).ok, true);
 
   const prevExitCode = process.exitCode;
-  const circularOut = resumeMain(['--cwd', nestedListRepo, '--json'], {
-    buildBundle: () => {
-      const c = {};
-      c.self = c;
-      return c;
-    },
-  });
+  const origLog = console.log;
+  const origError = console.error;
+  const logs = [];
+  const errors = [];
+  let circularOut;
+  let exitAfterCall;
+  console.log = (...items) => { logs.push(items.join(' ')); };
+  console.error = (...items) => { errors.push(items.join(' ')); };
+  try {
+    circularOut = resumeMain(['--cwd', nestedListRepo, '--json'], {
+      buildBundle: () => {
+        const c = {};
+        c.self = c;
+        return c;
+      },
+    });
+    exitAfterCall = process.exitCode;
+  } finally {
+    console.log = origLog;
+    console.error = origError;
+    process.exitCode = prevExitCode;
+  }
+  assert.equal(logs.length, 1);
+  assert.equal(errors.length, 0);
+  const parsedCircular = JSON.parse(logs[0]);
+  assert.equal(parsedCircular.ok, false);
+  assert.ok(parsedCircular.error);
   assert.equal(circularOut.ok, false);
-  assert.equal(process.exitCode, 1);
-  process.exitCode = prevExitCode;
+  assert.equal(exitAfterCall, 1);
 
   appendFileSync(resolveHandoffPath(nestedListRepo), '{"type":"patch","confirmed_requirements":[["nested"]]}\n', 'utf8');
   assert.throws(() => buildResumeBundle(nestedListRepo), /Invalid handoff patch event/);
