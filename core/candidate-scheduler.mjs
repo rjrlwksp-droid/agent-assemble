@@ -1,5 +1,5 @@
-import { modelFamily } from './account-health.mjs';
-import { capEffort } from '../adapters/effort-policy.mjs';
+import { applicableHealth, modelFamily } from './account-health.mjs';
+import { capEffort, isLunaModel } from '../adapters/effort-policy.mjs';
 import { quotaState } from './operating-model.mjs?p1=20260922';
 
 const tuple = entry => [entry.vendor, entry.account_pool || '', entry.account_id || '', entry.model || ''].join('|');
@@ -18,7 +18,8 @@ export function resolvePmPrimaryAccount(agents = {}, fallback = null) {
 
 export function buildCandidateSchedule({ requestedAgent, requestedTier = 0, requestedChain, agents,
   state, telemetry = {}, now = Date.now(), activePmAccount = null, primaryPmAccount = null,
-  explicitVendor = null, explicitModel = null, singleTierOnly = false, explicitEffort = null }) {
+  explicitVendor = null, explicitModel = null, singleTierOnly = false, explicitEffort = null,
+  allowCrossProviderFailover = false, pmAccountIds = [], skipExhaustedRequested = true }) {
   const candidates = [];
   const exclusions = [];
   const seen = new Set();
@@ -39,8 +40,19 @@ export function buildCandidateSchedule({ requestedAgent, requestedTier = 0, requ
     seen.add(id);
     candidates.push({ ...entry, candidate_agent: agent, candidate_tier: tier, candidate_origin: origin,
       successor_order: candidates.length });
+    return true;
   };
-  requestedChain.forEach((entry, offset) => add(requestedAgent, entry, requestedTier + offset, offset ? 'requested_chain' : 'requested'));
+  requestedChain.forEach((entry, offset) => {
+    const tier = requestedTier + offset;
+    if (skipExhaustedRequested && entry.vendor === 'codex' && entry.account_pool === 'teamcodex' && !isLunaModel(entry)) {
+      const observation = quotaState(telemetry[entry.account_id], now);
+      if (observation.status === 'quota_exhausted') {
+        exclusions.push({ agent: requestedAgent, tier, reason: 'fresh telemetry quota_exhausted' });
+        return;
+      }
+    }
+    add(requestedAgent, entry, tier, offset ? 'requested_chain' : 'requested');
+  });
   if (singleTierOnly) return { candidates: candidates.slice(0, 1), exclusions };
 
   if (!requestedChain.some(entry => entry.vendor === 'codex' && entry.account_pool === 'teamcodex')) return { candidates, exclusions };
@@ -75,6 +87,23 @@ export function buildCandidateSchedule({ requestedAgent, requestedTier = 0, requ
       // missing/stale/rate-limited/connection-failed telemetry is unknown, not
       // exhaustion. It neither invents health nor blocks a real provider try.
       add(agent, entry, tier, 'registered_successor');
+    }
+  }
+  if (allowCrossProviderFailover === true && !explicitVendor && !explicitModel) {
+    const fallbackAccounts = new Set();
+    for (const [agent, def] of Object.entries(agents || {})) {
+      if (def.disabled === true || def.enabled === false || def.review_only || ['pm', 'orchestrator'].includes(def.role)) continue;
+      for (const [tier, entry] of (def.chain || []).entries()) {
+        const account = entry.account_id;
+        if (!entry.vendor || entry.vendor === 'codex' || !account || fallbackAccounts.has(account)) continue;
+        if (pmAccountIds.includes(account) || account === activePmAccount || (!activePmAccount && account === primaryPmAccount)
+          || entry.shares_pm_quota === true) continue;
+        if (entry.sunset === true || entry.disabled === true || entry.enabled === false) continue;
+        const health = applicableHealth(state || {}, entry, { routeId: `${agent}:${tier}`, now });
+        if (health && (health.quarantined === true || health.kind === 'tos_quarantine' || health.kind === 'quota'
+          || !['OK', 'AVAILABLE'].includes(health.verdict))) continue;
+        if (add(agent, entry, tier, 'cross_provider_fallback')) fallbackAccounts.add(account);
+      }
     }
   }
   return { candidates, exclusions };
