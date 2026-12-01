@@ -39,6 +39,7 @@ import { capEffort, capTier, isLunaModel } from './adapters/effort-policy.mjs';
 import { classifyRisk } from './bridge/policy/risk.mjs?v=risk-20261201';
 import { runDeterministicDiffCheck } from './bridge/hooks/lib/deterministic-diff-check.mjs';
 import { readJsonFile, writeJsonFileAtomic } from './core/state-store.mjs';
+import { composeExecutionHints, findDuplicateAccounts, findFocusPathOverlaps } from './core/batch-preflight.mjs';
 import { createTeamcodexQuotaProvider } from './pm-relay/quota-adapter.mjs?p1=20260922';
 import { planWorkers, contractPrompt } from './core/operating-model.mjs?p1=20260922';
 import { migrateLegacyHealth, applicableHealth, recordHealth, modelFamily, sharedSuccessAt } from './core/account-health.mjs?v=p0-tos-20261201';
@@ -612,11 +613,13 @@ function newTaskId() {
 }
 
 // ─── Coder prompt ────────────────────────────────────────────────────────────
-export function composeCoderPrompt(task) {
+export function composeCoderPrompt(task, hints = {}) {
+  const executionHints = composeExecutionHints(hints);
   try {
-    return `${readFileSync(CODER_CHARTER_PATH, 'utf8').trimEnd()}\n\n${task}`;
+    const charter = readFileSync(CODER_CHARTER_PATH, 'utf8').trimEnd();
+    return `${charter}${executionHints ? `\n\n${executionHints}` : ''}\n\n${task}`;
   } catch {
-    return task;
+    return executionHints ? `${executionHints}\n\n${task}` : task;
   }
 }
 
@@ -923,7 +926,7 @@ function composeQuotaContinuationTask(task, continuation, entry) {
   ].join('\n');
 }
 
-async function dispatchChainEntry(entry, agentId, task, cwd, sessionId, timerOpts, continuation = null) {
+async function dispatchChainEntry(entry, agentId, task, cwd, sessionId, timerOpts, continuation = null, hints = {}) {
   entry = capTier(entry);
   const { vendor, model, effort, cliModel } = entry;
   const accountSuffix = entry.account_id ? `-${entry.account_id}` : '';
@@ -931,7 +934,7 @@ async function dispatchChainEntry(entry, agentId, task, cwd, sessionId, timerOpt
   const destBefore = await inspectDestRepo(cwd);
   const baseCommit = continuation?.baseCommit || destBefore.head;
   const diffFromTaskBase = worktree => computeDiff(worktree, baseCommit);
-  const coderTask = composeCoderPrompt(continuation ? composeQuotaContinuationTask(task, continuation, entry) : task);
+  const coderTask = composeCoderPrompt(continuation ? composeQuotaContinuationTask(task, continuation, entry) : task, hints);
   const finalize = async dispatched => {
     const destAfter = await inspectDestRepo(cwd);
     const headChanged = Boolean(destBefore.head && destAfter.head && destBefore.head !== destAfter.head);
@@ -1536,6 +1539,7 @@ export async function delegateTask(args) {
   if (isPmAgent(args?.agent)) return pmRouteRequired();
 
   let { agent, task, cwd } = args;
+  const hints = { focus_paths: args.focus_paths, verify_cmd: args.verify_cmd };
   if (!agent) return { error: 'Missing required arg: agent' };
   if (!task)  return { error: 'Missing required arg: task' };
   if (!cwd)   return { error: 'Missing required arg: cwd' };
@@ -1880,10 +1884,10 @@ export async function delegateTask(args) {
             baseCommit: continuingHere.baseCommit, escaped: false, escapeDetail: null, process_started: false,
           };
         } else {
-          out = await dispatchChainEntry(entry, candidateAgent, task, cwd, sessionId, timerOpts, continuingHere);
+          out = await dispatchChainEntry(entry, candidateAgent, task, cwd, sessionId, timerOpts, continuingHere, hints);
         }
       } else {
-        out = await dispatchChainEntry(entry, candidateAgent, task, cwd, sessionId, timerOpts, null);
+        out = await dispatchChainEntry(entry, candidateAgent, task, cwd, sessionId, timerOpts, null, hints);
       }
       if (out?.process_started && ['QUOTA_EXHAUSTED', 'RATE_LIMITED'].includes(out.verdict.verdict)
         && Number.isInteger(out.result.code) && !out.result.timedOut && !out.result.idleTimedOut && out.worktree && out.baseCommit && !out.escaped) {
@@ -2172,6 +2176,20 @@ function preflightBatch(tasks, toolName) {
     const taskRouteError = validateWorkerTaskArgs(task);
     if (!routeError && taskRouteError) routeError = taskRouteError;
   }
+  if (!routeError) {
+    findDuplicateAccounts(tasks, task => {
+      const def = CONFIG.agents[task.agent];
+      const activeChain = (def.chain || []).filter(entry => !isEntryDisabled(entry));
+      const diffRes = applyDifficultyRouting(activeChain, task);
+      const override = buildOverriddenChain(diffRes.chain, {
+        tier: Number(task.tier ?? 0),
+        vendor: task.vendor || null,
+        model: task.model || null,
+        effort: task.effort || null,
+      });
+      return override.effectiveChain?.[0] || null;
+    }, toolName);
+  }
   return routeError;
 }
 
@@ -2314,7 +2332,9 @@ async function startSteerableTask(task) {
   const threadId = threadRes?.threadId || threadRes?.thread_id;
   if (!threadId) throw new Error('startThread failed to return threadId');
 
-  const turnRes = await adapter.startTurn(threadId, task.task);
+  const executionHints = composeExecutionHints({ focus_paths: task.focus_paths, verify_cmd: task.verify_cmd });
+  const turnPrompt = executionHints ? `${executionHints}\n\n${task.task}` : task.task;
+  const turnRes = await adapter.startTurn(threadId, turnPrompt);
   const turnId = turnRes?.turnId || turnRes?.turn_id;
   if (!turnId) throw new Error('startTurn failed to return turnId');
 
@@ -2501,6 +2521,12 @@ async function dispatchTasks(args) {
   const response = { task_ids: dispatched.map(item => item.task_id) };
   if (dispatched.length === 1) Object.assign(response, dispatched[0]);
   else response.tasks = dispatched;
+  if (Array.isArray(many)) {
+    const overlaps = findFocusPathOverlaps(tasks);
+    if (overlaps.length > 0) {
+      response.scope_overlap_warning = { message: 'Advisory: overlapping focus_paths across concurrent tasks', overlaps };
+    }
+  }
   return response;
 }
 
@@ -4050,6 +4076,8 @@ export const TOOLS = [
         agent:  { type: 'string', description: 'Agent ID from config.' },
         pm_session_id: { type: 'string', description: 'Apply confirmed requirements and dynamic worker policy from this PM relay session.' },
         task:   { type: 'string', description: 'Precise task for the agent.' },
+        focus_paths: { type: 'array', items: { type: 'string' }, description: 'Advisory soft-scope file paths to start from (not a hard lock).' },
+        verify_cmd: { type: 'string', description: 'Single verification command; worker commits and exits on first pass.' },
         cwd:    { type: 'string', description: 'Absolute path to the git repository.' },
         tier:   { type: 'integer', description: 'Chain start index (0-based). Skip preceding tiers and begin at this tier. Default: 0.' },
         vendor: { type: 'string', description: 'Override vendor for the start tier. Supported: claude|codex|chatgpt|antigravity. "chatgpt" is an alias for "codex".' },
@@ -4075,6 +4103,8 @@ export const TOOLS = [
               agent:  { type: 'string', description: 'Agent ID from config.' },
               pm_session_id: { type: 'string' },
               task:   { type: 'string', description: 'Precise task for the agent.' },
+              focus_paths: { type: 'array', items: { type: 'string' }, description: 'Advisory soft-scope file paths to start from (not a hard lock).' },
+              verify_cmd: { type: 'string', description: 'Single verification command; worker commits and exits on first pass.' },
               cwd:    { type: 'string', description: 'Absolute path to the git repository.' },
               tier:   { type: 'integer', description: 'Optional chain start index (0-based).' },
               vendor: { type: 'string', description: 'Optional start-tier vendor override.' },
@@ -4098,6 +4128,8 @@ export const TOOLS = [
         agent:     { type: 'string', description: 'Agent ID from config (single-task form).' },
         pm_session_id: { type: 'string' },
         task:      { type: 'string', description: 'Precise task for the agent (single-task form).' },
+        focus_paths: { type: 'array', items: { type: 'string' }, description: 'Advisory soft-scope file paths to start from (not a hard lock).' },
+        verify_cmd: { type: 'string', description: 'Single verification command; worker commits and exits on first pass.' },
         cwd:       { type: 'string', description: 'Absolute path to the git repository (single-task form).' },
         tier:      { type: 'integer', description: 'Optional chain start index (single-task form).' },
         vendor:    { type: 'string', description: 'Optional start-tier vendor override (single-task form).' },
@@ -4114,6 +4146,8 @@ export const TOOLS = [
               agent:     { type: 'string' },
               pm_session_id: { type: 'string' },
               task:      { type: 'string' },
+              focus_paths: { type: 'array', items: { type: 'string' }, description: 'Advisory soft-scope file paths to start from (not a hard lock).' },
+              verify_cmd: { type: 'string', description: 'Single verification command; worker commits and exits on first pass.' },
               cwd:       { type: 'string' },
               tier:      { type: 'integer' },
               vendor:    { type: 'string' },

@@ -374,6 +374,7 @@ export async function dispatchCodex(tier, task, cwd, sessionId, computeDiff, opt
 
   let res = await runProc(codexInvocation.bin, [...codexInvocation.prefix, ...activeArgs], {
     cwd: targetDir,
+    watchDir: targetDir,
     env: activeEnv,
     wallMs: options.wallMs ?? 1_800_000,
     idleMs: options.idleMs ?? 240_000,
@@ -432,6 +433,7 @@ export async function dispatchCodex(tier, task, cwd, sessionId, computeDiff, opt
     if (promptArgs) {
       res = await runProc(codexInvocation.bin, [...codexInvocation.prefix, ...promptArgs], {
         cwd: targetDir,
+        watchDir: targetDir,
         env: promptEnv,
         wallMs: options.wallMs ?? 1_800_000,
         idleMs: options.idleMs ?? 240_000,
