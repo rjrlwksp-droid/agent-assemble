@@ -7,6 +7,7 @@ import { parseArgs } from 'node:util';
 const defaultInvariantsPath = fileURLToPath(new URL('../charter/invariants.json', import.meta.url));
 const defaultTargets = () => ({
   'coder-charter': fileURLToPath(new URL('../charter/coder-charter.md', import.meta.url)),
+  'pm-charter': fileURLToPath(new URL('../charter/pm-charter.md', import.meta.url)),
   pm: join(homedir(), '.gemini', 'GEMINI.md'),
   'worker-codex': join(homedir(), '.codex', 'AGENTS.md'),
   'worker-claude': join(homedir(), '.claude', 'CLAUDE.md'),
