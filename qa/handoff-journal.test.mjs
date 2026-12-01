@@ -274,8 +274,12 @@ test('handoff journal resists inherited GIT_* overrides, reports status errors, 
   assert.equal(readHandoffJournal(repoB).note, 'Updated note');
   recordReviewHandoff(repoB, { diff_sha256: 'deadbeef01', verdict: 'PASS', summary: 'Reviewed cleanly' });
 
-  // Simulate incomplete short-write without trailing newline, then retry save
-  appendFileSync(resolveHandoffPath(repoB), '{"type":"patch","goal":"torn', 'utf8');
+  // Simulate missing-LF short write (valid JSON body without trailing newline)
+  appendFileSync(resolveHandoffPath(repoB), '{"type":"patch","ts":"2026-01-01T00:00:00Z","goal":"Uncommitted short write"}', 'utf8');
+  assert.equal(readHandoffJournal(repoB).goal, 'Interleaved goal');
+  assert.throws(() => buildResumeBundle(repoB), /Unterminated handoff journal JSONL/);
+
+  // Retry write must quarantine the unterminated tail rather than committing it
   saveHandoffJournal(repoB, { note: 'Recovered after short write' });
 
   const folded = readHandoffJournal(repoB);
@@ -287,7 +291,7 @@ test('handoff journal resists inherited GIT_* overrides, reports status errors, 
   assert.equal(folded.recent_tasks[0].task_id, 't-interleave-1');
   assert.equal(folded.recent_reviews[0].diff_sha256, 'deadbeef01');
 
-  // Real concurrent multi-process O_APPEND writes preserve all records
+  // Real concurrent multi-process O_APPEND writes must each return ok:true and preserve all records
   const { repo: concRepo } = createTempGitRepo(t);
   const journalModUrl = new URL('../core/handoff-journal.mjs', import.meta.url).href;
   const runWorker = (code) =>
@@ -302,10 +306,10 @@ test('handoff journal resists inherited GIT_* overrides, reports status errors, 
     });
 
   await Promise.all([
-    runWorker(`import { recordTaskHandoff } from ${JSON.stringify(journalModUrl)}; recordTaskHandoff(${JSON.stringify(concRepo)}, { task_id: 'p-1', status: 'done' });`),
-    runWorker(`import { recordTaskHandoff } from ${JSON.stringify(journalModUrl)}; recordTaskHandoff(${JSON.stringify(concRepo)}, { task_id: 'p-2', status: 'done' });`),
-    runWorker(`import { recordReviewHandoff } from ${JSON.stringify(journalModUrl)}; recordReviewHandoff(${JSON.stringify(concRepo)}, { diff_sha256: 'p-sha-1', verdict: 'PASS' });`),
-    runWorker(`import { saveHandoffJournal } from ${JSON.stringify(journalModUrl)}; saveHandoffJournal(${JSON.stringify(concRepo)}, { goal: 'Concurrent goal' });`),
+    runWorker(`import assert from 'node:assert/strict'; import { recordTaskHandoff } from ${JSON.stringify(journalModUrl)}; assert.equal(recordTaskHandoff(${JSON.stringify(concRepo)}, { task_id: 'p-1', status: 'done' }).ok, true);`),
+    runWorker(`import assert from 'node:assert/strict'; import { recordTaskHandoff } from ${JSON.stringify(journalModUrl)}; assert.equal(recordTaskHandoff(${JSON.stringify(concRepo)}, { task_id: 'p-2', status: 'done' }).ok, true);`),
+    runWorker(`import assert from 'node:assert/strict'; import { recordReviewHandoff } from ${JSON.stringify(journalModUrl)}; assert.equal(recordReviewHandoff(${JSON.stringify(concRepo)}, { diff_sha256: 'p-sha-1', verdict: 'PASS' }).ok, true);`),
+    runWorker(`import assert from 'node:assert/strict'; import { saveHandoffJournal } from ${JSON.stringify(journalModUrl)}; assert.equal(saveHandoffJournal(${JSON.stringify(concRepo)}, { goal: 'Concurrent goal' }).ok, true);`),
   ]);
 
   const concJournal = readHandoffJournal(concRepo);

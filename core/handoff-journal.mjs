@@ -71,7 +71,7 @@ function buildPatchPayload(patch) {
 function appendJournalEvent(handoffPath, event) {
   mkdirSync(dirname(handoffPath), { recursive: true });
   const eventId = event.event_id || randomUUID();
-  const payloadBuf = Buffer.from(`\n${JSON.stringify({ ...event, event_id: eventId })}\n`, 'utf8');
+  const payloadBuf = Buffer.from(`null\n${JSON.stringify({ ...event, event_id: eventId })}\n`, 'utf8');
   const fd = openSync(handoffPath, 'a');
   try {
     const written = writeSync(fd, payloadBuf, 0, payloadBuf.length, null);
@@ -103,9 +103,8 @@ function readJournalEvents(handoffPath, { strict = false } = {}) {
       start = i + 1;
     }
   }
-  if (start <= rawBuf.length) {
-    lineBuffers.push(rawBuf.subarray(start));
-  }
+  const hasUnterminatedTail =
+    start < rawBuf.length && rawBuf.subarray(start).some((b) => b !== 0x0d && b !== 0x20 && b !== 0x09);
 
   for (let i = 0; i < lineBuffers.length; i += 1) {
     let lineBuf = lineBuffers[i];
@@ -127,6 +126,7 @@ function readJournalEvents(handoffPath, { strict = false } = {}) {
       corruptLines.push({ line: i + 1, message: `Invalid handoff journal JSONL at line ${i + 1}: ${error?.message || error}` });
       continue;
     }
+    if (parsed === null) continue;
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       corruptLines.push({ line: i + 1, message: `Invalid handoff journal event at line ${i + 1}: expected JSON object` });
       continue;
@@ -136,6 +136,12 @@ function readJournalEvents(handoffPath, { strict = false } = {}) {
       continue;
     }
     events.push(parsed);
+  }
+  if (hasUnterminatedTail) {
+    corruptLines.push({
+      line: lineBuffers.length + 1,
+      message: `Unterminated handoff journal JSONL record at line ${lineBuffers.length + 1}`,
+    });
   }
   if (strict && corruptLines.length > 0) {
     throw new Error(corruptLines[0].message);
