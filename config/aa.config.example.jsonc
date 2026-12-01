@@ -71,9 +71,10 @@
     },
     "worker-6": {
       "role": "worker",
-      "enabled": false,
+      "enabled": true,
       "chain": [
-        { "vendor": "antigravity", "account_id": "agy-1", "transport": "wsl", "wsl_distro": "Ubuntu-24.04", "wsl_agy_bin": "/home/ubuntu/.local/bin/agy", "family": "claude", "model": null }
+        { "vendor": "antigravity", "account_id": "agy-1", "transport": "wsl", "wsl_distro": "Ubuntu-24.04", "wsl_agy_bin": "/home/ubuntu/.local/bin/agy", "family": "gemini", "model": "gemini-4-hydrogen-high" },
+        { "vendor": "antigravity", "account_id": "agy-1", "transport": "wsl", "wsl_distro": "Ubuntu-24.04", "wsl_agy_bin": "/home/ubuntu/.local/bin/agy", "family": "gemini", "model": "gemini-4-hydrogen-medium" }
       ]
     }
   }
