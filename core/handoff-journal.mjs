@@ -66,7 +66,7 @@ function isValidPatchShape(event) {
     }
   }
   for (const key of LIST_PATCH_KEYS) {
-    if (event[key] !== undefined && !Array.isArray(event[key])) {
+    if (event[key] !== undefined && (!Array.isArray(event[key]) || !event[key].every((item) => typeof item === 'string'))) {
       return false;
     }
   }
@@ -97,7 +97,9 @@ function buildPatchPayload(patch) {
     }
     for (const key of LIST_PATCH_KEYS) {
       if (patch[key] !== undefined) {
-        payload[key] = Array.isArray(patch[key]) ? [...patch[key]] : [];
+        payload[key] = Array.isArray(patch[key])
+          ? patch[key].map((item) => (typeof item === 'string' ? item : safeDisplay(item)))
+          : [];
       }
     }
   }

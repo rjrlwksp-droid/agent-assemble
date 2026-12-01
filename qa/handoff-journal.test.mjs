@@ -253,6 +253,15 @@ test('aa-resume emits structured JSON on corrupted/invalid invocations and allow
   const deepBundle = buildResumeBundle(trailingUtf8Repo);
   assert.equal(deepBundle.ok, true);
   assert.equal(deepBundle.journal.note, 'Recovered after deep-nested type');
+  assert.equal(deepBundle.journal.corrupt_lines.some((entry) => /\[array\(1\)\]$/.test(entry.message)), true);
+
+  const { repo: nestedListRepo } = createTempGitRepo(t);
+  saveHandoffJournal(nestedListRepo, { goal: 'Nested list check' });
+  appendFileSync(resolveHandoffPath(nestedListRepo), '{"type":"patch","confirmed_requirements":[["nested"]]}\n', 'utf8');
+  assert.throws(() => buildResumeBundle(nestedListRepo), /Invalid handoff patch event/);
+  const nestedJsonRes = spawnSync(process.execPath, [RESUME_CLI_PATH, '--cwd', nestedListRepo, '--json'], { encoding: 'utf8', timeout: 10_000 });
+  assert.equal(nestedJsonRes.status, 1);
+  assert.equal(JSON.parse(nestedJsonRes.stdout).ok, false);
 
   const { repo: invalidWriteRepo } = createTempGitRepo(t);
   const invalidPath = resolveHandoffPath(invalidWriteRepo);

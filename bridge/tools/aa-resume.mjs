@@ -118,12 +118,20 @@ export function main(argv = process.argv.slice(2)) {
   }
 
   if (!opts.launch) {
-    if (opts.json) {
-      console.log(JSON.stringify(bundle, null, 2));
-    } else {
-      console.log(bundle.resume_prompt);
+    try {
+      if (opts.json) {
+        console.log(JSON.stringify(bundle, null, 2));
+      } else {
+        console.log(bundle.resume_prompt);
+      }
+      return bundle;
+    } catch (error) {
+      const errPayload = { ok: false, error: error?.message || String(error) };
+      if (opts.json || opts.dryRun) console.log(JSON.stringify(errPayload));
+      else console.error(errPayload.error);
+      process.exitCode = 1;
+      return errPayload;
     }
-    return bundle;
   }
 
   let spec;
