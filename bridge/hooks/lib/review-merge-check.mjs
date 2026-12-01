@@ -8,6 +8,10 @@ import { scanConflictMarkersInDiff } from './deterministic-diff-check.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const AA_ROOT = resolve(HERE, '../../..');
+const MERGE_OPTIONS_WITH_VALUE = new Set([
+  '-m', '--message', '-s', '--strategy', '-X', '--strategy-option',
+  '-F', '--file', '--into-name', '--cleanup',
+]);
 
 function git(args) {
   return execFileSync('git', ['-c', 'core.quotepath=false', ...args], {
@@ -28,14 +32,13 @@ function gitRaw(args) {
 }
 
 export function tokenize(cmd) {
-  const out = [];
-  const re = /"([^"]*)"|'([^']*)'|(\S+)/g;
-  let m;
-  while ((m = re.exec(cmd)) !== null) out.push(m[1] ?? m[2] ?? m[3]);
-  return out;
+  const quoted = /"([^"]*)"|'([^']*)'/g;
+  return Array.from(cmd.matchAll(/(?:"[^"]*"|'[^']*'|\S)+/g),
+    ([token]) => token.replace(quoted, (_, double, single) => double ?? single));
 }
 
 export function splitCommands(cmd) {
+  cmd = cmd.replace(/\\\r?\n/g, '');
   const parts = [];
   let start = 0;
   let quote = null;
@@ -100,6 +103,16 @@ function resolveRepoFromTokens(tokens, fallbackCwd = '.') {
   return resolve(fallbackCwd || '.');
 }
 
+function extractMergeTarget(tokens, mergeIndex) {
+  for (let index = mergeIndex + 1; index < tokens.length; index++) {
+    const token = tokens[index];
+    if (token === '--') return tokens[index + 1];
+    if (!token.startsWith('-')) return token;
+    if (MERGE_OPTIONS_WITH_VALUE.has(token)) index++;
+  }
+  return undefined;
+}
+
 function checkWorktree(command, tokens, fallbackCwd) {
   const i = tokens.findIndex((x, k) => x === 'remove' && tokens[k - 1] === 'worktree');
   if (i < 0) return null;
@@ -130,15 +143,21 @@ function checkMergeZeroAhead(command, tokens, fallbackCwd) {
   if (mi < 0) return null;
   if (/(?:^|\s)#\s*DISCARD-OK\b/.test(command)) return null;
 
-  const branch = tokens.slice(mi + 1).find(x => !x.startsWith('-'));
-  if (!branch || !branch.startsWith('aa/')) return null;
-  const repo = resolveRepoFromTokens(tokens, fallbackCwd);
+  const branch = extractMergeTarget(tokens, mi);
+  if (!branch) return null;
+  const repo = resolveRepoFromTokens(tokens.slice(0, mi), fallbackCwd);
 
-  let ahead;
+  let candSha;
   try {
-    ahead = Number(git(['-C', repo, 'rev-list', '--count', `HEAD..${branch}`, '--']));
+    candSha = git(['-C', repo, 'rev-parse', '--verify', '--end-of-options', `${branch}^{commit}`]);
   } catch {
     return null;
+  }
+  let ahead;
+  try {
+    ahead = Number(git(['-C', repo, 'rev-list', '--count', `HEAD..${candSha}`, '--']));
+  } catch {
+    return `[merge-gate] failed to count commits ahead for ${branch}.`;
   }
   if (ahead !== 0) return null;
 
@@ -154,10 +173,10 @@ function checkProtectedPaths(tokens, fallbackCwd) {
   const mi = tokens.indexOf('merge');
   if (mi < 0) return null;
 
-  const branch = tokens.slice(mi + 1).find(x => !x.startsWith('-'));
+  const branch = extractMergeTarget(tokens, mi);
   if (!branch) return null;
 
-  const repo = resolveRepoFromTokens(tokens, fallbackCwd);
+  const repo = resolveRepoFromTokens(tokens.slice(0, mi), fallbackCwd);
 
   let diffOutput;
   try {
@@ -215,18 +234,23 @@ function checkProtectedPaths(tokens, fallbackCwd) {
   return null;
 }
 
-function loadTaskAuthorFromState(branch, statePath = process.env.AA_STATE || resolve(AA_ROOT, '.aa-state.json')) {
-  const m = String(branch || '').match(/^aa\/([^/]+)\/([^/]+)$/);
-  if (!m) return { taskId: null, authorAgent: null, authorAccount: null, worktree: null };
-  const [, taskId, tierSegment] = m;
+function findTaskAuthorFromState(branch, candSha, statePath = process.env.AA_STATE || resolve(AA_ROOT, '.aa-state.json')) {
+  const normalizedBranch = branch.replace(/^refs\/heads\//, '');
+  const match = normalizedBranch.match(/^aa\/([^/]+)\/([^/]+)$/);
   let state = null;
   try {
     if (existsSync(statePath)) state = JSON.parse(readFileSync(statePath, 'utf8'));
   } catch { /* best-effort */ }
-  const task = state?.tasks?.[taskId] || null;
+  const entries = Object.entries(state?.tasks || {});
+  const branchNames = [branch, normalizedBranch];
+  const linked = entries.find(([, task]) =>
+    branchNames.includes(task?.branch) || branchNames.includes(task?.result?.branch)) ||
+    (!match && candSha && entries.find(([, task]) => task?.candidate_sha === candSha || task?.result?.candidate_sha === candSha));
+  const taskId = match?.[1] || linked?.[0] || null;
+  const task = (match && state?.tasks?.[taskId]) || linked?.[1];
   return {
     taskId,
-    tierSegment,
+    tierSegment: match?.[2] || null,
     authorAgent: task?.author_agent || task?.agent || null,
     authorAccount: task?.author_account || task?.result?.account_id_used || null,
     worktree: task?.worktree || task?.result?.worktree || null,
@@ -239,11 +263,18 @@ function checkReviewReceiptAndAuthor(command, tokens, fallbackCwd) {
   if (mi < 0) return null;
   if (/(?:^|\s)#\s*(?:REVIEW-BYPASS-OK|DISCARD-OK)\b/.test(command)) return null;
 
-  const branch = tokens.slice(mi + 1).find(x => !x.startsWith('-'));
-  if (!branch || !branch.startsWith('aa/')) return null;
+  const branch = extractMergeTarget(tokens, mi);
+  if (!branch) return null;
 
-  const repo = resolveRepoFromTokens(tokens, fallbackCwd);
-  const stateAuthor = loadTaskAuthorFromState(branch);
+  const normalizedBranch = branch.replace(/^refs\/heads\//, '');
+  const repo = resolveRepoFromTokens(tokens.slice(0, mi), fallbackCwd);
+  let candSha;
+  try {
+    candSha = git(['-C', repo, 'rev-parse', '--verify', '--end-of-options', `${branch}^{commit}`]);
+  } catch {
+    return null;
+  }
+  const stateAuthor = findTaskAuthorFromState(branch, candSha);
 
   if (stateAuthor.worktree && existsSync(stateAuthor.worktree)) {
     try {
@@ -259,21 +290,13 @@ function checkReviewReceiptAndAuthor(command, tokens, fallbackCwd) {
     } catch { /* best-effort */ }
   }
 
-  let mergeBase;
-  let candSha;
   let gitDir;
   let changedRaw;
-  try {
-    candSha = git(['-C', repo, 'rev-parse', branch]);
-    mergeBase = git(['-C', repo, 'merge-base', 'HEAD', candSha]);
-    gitDir = git(['-C', repo, 'rev-parse', '--git-common-dir']);
-    changedRaw = git(['-C', repo, 'diff', '--name-only', `${mergeBase}..${candSha}`]);
-  } catch {
-    return null;
-  }
-
   let diffText;
   try {
+    const mergeBase = git(['-C', repo, 'merge-base', 'HEAD', candSha]);
+    gitDir = git(['-C', repo, 'rev-parse', '--git-common-dir']);
+    changedRaw = git(['-C', repo, 'diff', '--name-only', `${mergeBase}..${candSha}`]);
     diffText = gitRaw(['-C', repo, '--no-pager', 'diff', `${mergeBase}..${candSha}`]);
   } catch {
     return `[review-gate] failed to compute diff for ${branch}; run aa_review before merging.`;
@@ -298,10 +321,10 @@ function checkReviewReceiptAndAuthor(command, tokens, fallbackCwd) {
   }
 
   const files = changedRaw.split(/\r?\n/).map(s => s.trim().replace(/\\/g, '/').replace(/^\.\//, '')).filter(Boolean);
-  if (files.length === 0) return null;
-  if (classifyRisk(files) === 'LOW') return null;
+  const mustEnforceReview = normalizedBranch.startsWith('aa/') || Boolean(stateAuthor.taskId) || process.env.AA_ENFORCE_ALL_BRANCHES === '1';
   const receiptPath = resolve(repo, gitDir, 'aa-reviews', `${diffSha}.json`);
   if (!existsSync(receiptPath)) {
+    if (!mustEnforceReview || classifyRisk(files) === 'LOW') return null;
     return (
       `[review-gate] independent review receipt missing for ${branch} (diff_sha256=${diffSha.slice(0, 12)}).\n` +
       `Run aa_review with an author-independent worker slot before merging (or append # REVIEW-BYPASS-OK only when explicitly approved).`
@@ -315,8 +338,8 @@ function checkReviewReceiptAndAuthor(command, tokens, fallbackCwd) {
     return `[review-gate] review receipt is malformed JSON: ${receiptPath}`;
   }
 
-  if (receipt?.candidate_sha != null && receipt.candidate_sha !== candSha) {
-    return `[review-gate] review receipt candidate_sha mismatch for ${branch} (expected=${candSha.slice(0, 12)}, got=${String(receipt.candidate_sha).slice(0, 12)}).`;
+  if (receipt?.candidate_sha !== candSha) {
+    return `[review-gate] review receipt candidate_sha mismatch for ${branch} (expected=${candSha.slice(0, 12)}, got=${String(receipt?.candidate_sha).slice(0, 12)}).`;
   }
 
   const verdict = String(receipt?.review_verdict || '').toUpperCase();
@@ -340,8 +363,8 @@ function checkReviewReceiptAndAuthor(command, tokens, fallbackCwd) {
   const reviewerAgent = receipt?.reviewer_agent || receipt?.passes?.[0]?.agent || null;
   const reviewerAccount = receipt?.reviewer_account || null;
 
-  const sameAgent = Boolean(authorAgent && reviewerAgent && authorAgent === reviewerAgent);
-  const sameAccount = Boolean(authorAccount && reviewerAccount && authorAccount === reviewerAccount);
+  const sameAgent = Boolean(reviewerAgent && [authorAgent, stateAuthor.authorAgent].includes(reviewerAgent));
+  const sameAccount = Boolean(reviewerAccount && [authorAccount, stateAuthor.authorAccount].includes(reviewerAccount));
   if (sameAgent || sameAccount || receipt?.diversity_ok === false) {
     return (
       `[review-gate] self-review blocked: author (${authorAgent || authorAccount || 'unknown'}) ` +

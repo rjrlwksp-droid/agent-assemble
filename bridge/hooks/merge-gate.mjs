@@ -4,7 +4,7 @@
 // merge-gate.mjs — Claude/Codex PreToolUse guardrail
 // Delegates validation to shared lib/review-merge-check.mjs (uncommitted worktree,
 // 0-commit merge, protected paths, and author-independent aa_review receipt gate).
-// SAFETY: every error exits 0 (fail-open), so this hook never blocks a session itself.
+// Inspection errors deny git merge and worktree remove; unrelated failures allow.
 
 import { parseJson, readStdinSync } from './lib/stdin.mjs';
 import { inspectGitCommand } from './lib/review-merge-check.mjs';
@@ -34,7 +34,15 @@ function main() {
   if (tool !== 'Bash' && tool !== 'PowerShell') return pass();
 
   const cmd = (input.tool_input && input.tool_input.command) || '';
-  const denyReason = inspectGitCommand(cmd, input.cwd || '.');
+  let denyReason;
+  try {
+    denyReason = inspectGitCommand(cmd, input.cwd || '.');
+  } catch {
+    if (/\bgit\b.*\b(?:merge|worktree\s+remove)\b/is.test(cmd)) {
+      return deny('[merge-gate] fail-closed on internal error while inspecting git command.');
+    }
+    return pass();
+  }
   if (denyReason) return deny(denyReason);
   return pass();
 }

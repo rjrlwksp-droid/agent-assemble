@@ -85,7 +85,7 @@ test('A04/A02: common review receipt is read in both worktrees; stale candidate 
   assert.equal(inspectGitCommand(command, repo),
     `[review-gate] review receipt candidate_sha mismatch for ${branch} (expected=${candidateSha.slice(0, 12)}, got=${baseSha.slice(0, 12)}).`);
   writeReview(linked, diffSha, {});
-  assert.equal(inspectGitCommand(command, repo), null);
+  assert.match(inspectGitCommand(command, repo), /candidate_sha mismatch/);
   writeReview(linked, diffSha, { candidate_sha: candidateSha });
   assert.equal(inspectGitCommand(command, repo), null);
   git(linked, 'checkout', '-q', '--detach', baseSha);

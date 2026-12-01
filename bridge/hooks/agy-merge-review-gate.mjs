@@ -2,7 +2,7 @@
 // Antigravity PreToolUse hook for run_command:
 // Enforces uncommitted worktree guard, 0-commit merge guard, protected paths,
 // and author-independent aa_review receipt gate.
-// SAFETY: every unexpected error is fail-open (allow, exit 0).
+// Inspection errors deny git merge and worktree remove; unrelated failures allow.
 
 import { readFileSync } from 'node:fs';
 import { inspectGitCommand } from './lib/review-merge-check.mjs';
@@ -33,7 +33,15 @@ function main() {
 
   const cmd = input?.toolCall?.args?.CommandLine || input?.toolCall?.args?.commandLine || '';
   const cwd = input?.cwd || '.';
-  const denyReason = inspectGitCommand(cmd, cwd);
+  let denyReason;
+  try {
+    denyReason = inspectGitCommand(cmd, cwd);
+  } catch {
+    if (/\bgit\b.*\b(?:merge|worktree\s+remove)\b/is.test(cmd)) {
+      return respond({ decision: 'deny', reason: '[merge-gate] fail-closed on internal error while inspecting git command.' });
+    }
+    return respond({ decision: 'allow' });
+  }
   if (denyReason) {
     return respond({
       decision: 'deny',
