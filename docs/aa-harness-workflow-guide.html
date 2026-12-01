@@ -737,21 +737,21 @@
       },
       pm: {
         badge: "ZONE A · 설계자",
-        path: "C:\\Users\\허동호\\.gemini\\GEMINI.md + aa.config.jsonc (entry: pm)",
+        path: "~/.gemini\\GEMINI.md + aa.config.jsonc (entry: pm)",
         title: "PM 슬롯 (총괄 설계·분할·통합 검증)",
         desc: "최고지능 메인 모델이 있는 자리입니다. 코드를 직접 길게 작성하면 쿼터가 말라버리므로, 레포 맥락을 읽고 계약(함수 시그니처)을 고정한 뒤 1~3파일 단위 청크로 쪼개 aa_delegate_many로 넘깁니다. 5줄 이하 외과적 수정과 최종 병합·통합 테스트는 직접 수행합니다.",
         io: "입력: 사용자 요구 + aa_agents 실시간 슬롯 상태 / 출력: 비중복 청크 명세(Scope 교집합 ∅)"
       },
       engine: {
         badge: "ZONE A · 핵심 두뇌",
-        path: "C:\\Users\\허동호\\AA\\aa-impl.mjs",
+        path: "<AA_ROOT>\\aa-impl.mjs",
         title: "AA 오케스트레이터 (자동 라우터 & 워크트리 관리자)",
         desc: "하드코딩 대신 현재 PM의 vendor/account_id/transport를 읽어 워커들과 비교합니다. PM과 쿼터를 공유하는 워커는 자동 최하순위(pm_shared_lowest)로 내리고, 각 워커가 충돌 없이 작업할 수 있게 독립 Git worktree와 autoCommitIfNeeded를 제공합니다.",
         io: "입력: 1~3파일 청크 명세 + 검증 명령 / 출력: 격리 worktree 실행 + 자동 커밋 diff"
       },
       hud: {
         badge: "ZONE A · 실시간 관제",
-        path: "C:\\Users\\허동호\\AA\\quota-widget\\server.mjs (:3470) & floating.ps1",
+        path: "<AA_ROOT>\\quota-widget\\server.mjs (:3470) & floating.ps1",
         title: "6-Pool 실시간 쿼터 HUD",
         desc: "AG1 Gem, AG1 Cla, AG2 Gem, AG2 Cla, Codex 2, Codex 1 등 6개 계정의 5시간/7일 잔여 쿼터를 314×204 크기 상단 고정 창으로 보여줍니다. WSL2 agy-1 상태는 Python statusline 훅이 전달합니다.",
         io: "입력: 로컬/WSL2/Codex 쿼터 스냅샷 / 출력: 6개 풀 실시간 퍼센트 막대"
@@ -765,7 +765,7 @@
       },
       w5: {
         badge: "ZONE B · 1순위 이종 (WSL2)",
-        path: "C:\\Users\\허동호\\AA\\adapters\\agy.mjs → WSL2 /home/ubuntu/.local/bin/agy",
+        path: "<AA_ROOT>\\adapters\\agy.mjs → WSL2 /home/ubuntu/.local/bin/agy",
         title: "worker-5 (WSL2 Ubuntu-24.04 · agy-1)",
         desc: "Windows agy-2와 OS 단위로 분리된 두 번째 Antigravity 계정입니다. Windows 경로를 /mnt/c/...로 자동 번역해 wsl.exe로 호출하므로 PM 쿼터를 전혀 건드리지 않고 Gemini 4 Hydrogen(high/xhigh)으로 구현 및 이종 리뷰를 수행합니다.",
         io: "입력: Win 경로 → /mnt/c 변환 지시 / 출력: 이종 모델 구현 또는 독립 리뷰 결과"
@@ -786,21 +786,21 @@
       },
       det: {
         badge: "ZONE C · 0초/0토큰 1차 방어",
-        path: "C:\\Users\\허동호\\AA\\bridge\\hooks\\lib\\deterministic-diff-check.mjs",
+        path: "<AA_ROOT>\\bridge\\hooks\\lib\\deterministic-diff-check.mjs",
         title: "1단계: 결정론적 사전 게이트",
         desc: "LLM 리뷰를 부르기 전에 <0.3초 동안 충돌 마커(<<<<<<<), JS/MJS node --check 구문 오류, JSON 파싱 오류를 검사합니다. 결함이 있으면 LLM 토큰을 1도 안 쓰고 FAIL을 내며, 테스트 assert 삭제·skip 삽입 시 HIGH로 자동 격상합니다.",
         io: "입력: worktree git diff + 변경 파일 목록 / 출력: PASS 또는 0토큰 즉시 FAIL / HIGH 격상"
       },
       rev: {
         badge: "ZONE C · 작성자 분리 감사",
-        path: "C:\\Users\\허동호\\AA\\aa-impl.mjs (selectReviewRoute / fastReviewTask)",
+        path: "<AA_ROOT>\\aa-impl.mjs (selectReviewRoute / fastReviewTask)",
         title: "2단계: 이종 모델 리뷰 (author ≠ reviewer)",
         desc: "selectReviewRoute()가 작성자 워커 본인을 배제하고, 가능한 PM 비경합(primary) 이종 슬롯에게 diff 검사를 배정합니다. 통과 시 해당 diff의 SHA-256 해시에 묶인 영수증을 생성합니다.",
         io: "입력: diff + 위험도(LOW/MEDIUM/HIGH) / 출력: PASS·WARNING·FAIL 영수증 JSON"
       },
       gate: {
         badge: "ZONE C · 최종 머지 빗장",
-        path: "C:\\Users\\허동호\\AA\\bridge\\hooks\\lib\\review-merge-check.mjs",
+        path: "<AA_ROOT>\\bridge\\hooks\\lib\\review-merge-check.mjs",
         title: "PreToolUse 머지 게이트 (5중 차단)",
         desc: "PM이 git merge나 worktree remove를 호출하기 직전에 자동 실행됩니다. ① 미커밋 worktree ② 0커밋 빈 브랜치 ③ 보호 경로 변조 ④ 결정론 게이트 실패 ⑤ PASS 영수증 누락 또는 자기평가(author==reviewer) 중 하나라도 걸리면 명령 자체를 거부합니다.",
         io: "입력: Git merge/worktree 명령 + diff SHA-256 / 출력: ALLOW 또는 BLOCK 사유"
