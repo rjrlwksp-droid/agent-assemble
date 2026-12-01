@@ -17,3 +17,7 @@ grader/e1/results/
 pm-relay-codex3-response.txt
 quota-*-preview.png
 quota-widget/*.bars-backup
+.env
+.env.*
+*.tmp
+quota-widget/*.bak-*
