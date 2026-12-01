@@ -39,6 +39,7 @@ import { capEffort, capTier, isLunaModel } from './adapters/effort-policy.mjs';
 import { classifyRisk } from './bridge/policy/risk.mjs?v=risk-20261201';
 import { runDeterministicDiffCheck } from './bridge/hooks/lib/deterministic-diff-check.mjs';
 import { readJsonFile, writeJsonFileAtomic } from './core/state-store.mjs';
+import { buildResumeBundle, recordReviewHandoff, recordTaskHandoff, saveHandoffJournal } from './core/handoff-journal.mjs';
 import { composeExecutionHints, findDuplicateAccounts, findFocusPathOverlaps } from './core/batch-preflight.mjs';
 import { createTeamcodexQuotaProvider } from './pm-relay/quota-adapter.mjs?p1=20260922';
 import { planWorkers, contractPrompt } from './core/operating-model.mjs?p1=20260922';
@@ -2122,6 +2123,14 @@ export async function delegateTask(args) {
   if (isKillProtected(finalizedTask)) {
     return finalizedTask.result || { status: finalizedTask.status, task_id: taskId };
   }
+  try {
+    recordTaskHandoff(cwd, {
+      task_id: taskId, status: result.status, agent: last?.agent || agent,
+      vendor: result.vendor_used, model: result.model_used, worktree: result.worktree, branch: result.branch,
+      candidate_sha: candidateCommit?.code === 0 ? candidateCommit.stdout.trim() : null,
+      summary: result.note,
+    });
+  } catch {}
   return result;
 }
 
@@ -3792,6 +3801,14 @@ async function fastReviewTask(args, internalCtx = null) {
     };
   });
 
+  try {
+    if (!args.internal_pass && receipt?.diff_sha256) recordReviewHandoff(cwd, {
+      diff_sha256: receipt.diff_sha256, verdict: reviewVerdict, task_id: receipt.task_id,
+      reviewer_agent: agentId, reviewer_vendor: entry.vendor, candidate_sha: candidateSha,
+      base_sha: baseSha, summary: `fast review ${reviewVerdict}`,
+    });
+  } catch {}
+
   return {
     status,
     task_id: taskId,
@@ -4013,6 +4030,13 @@ async function deepReviewTask(args) {
     executionStatus = 'INDETERMINATE';
     reviewVerdict = 'INDETERMINATE';
   }
+  try {
+    if (receiptCwd && receipt?.diff_sha256) recordReviewHandoff(receiptCwd, {
+      diff_sha256: receipt.diff_sha256, verdict: reviewVerdict, task_id: receipt.task_id,
+      reviewer_agent: verifierAgent, reviewer_vendor: receipt.reviewer_vendor, candidate_sha: candidateSha,
+      base_sha: baseSha, summary: `deep review ${reviewVerdict}`,
+    });
+  } catch {}
   return {
     status: reviewStatus(reviewVerdict), mode: 'deep', review_agent: verifierAgent, discovery_agents: discoveryAgents,
     base_sha: baseSha, candidate_sha: candidateSha, diff_sha256: diffSha, execution_status: executionStatus,
@@ -4266,6 +4290,32 @@ export const TOOLS = [
       properties: {},
     },
   },
+  {
+    name: 'aa_handoff_save',
+    description: 'Persist structured PM handoff state under .git/aa-handoff.jsonl without changing git status.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        cwd: { type: 'string' },
+        goal: { type: 'string' },
+        confirmed_requirements: { type: 'array', items: { type: 'string' } },
+        decisions: { type: 'array', items: { type: 'string' } },
+        next_queue: { type: 'array', items: { type: 'string' } },
+        note: { type: 'string' },
+        last_pm_host: { type: 'string' },
+      },
+      required: ['cwd'],
+    },
+  },
+  {
+    name: 'aa_handoff_resume',
+    description: 'Read .git/aa-handoff.jsonl, git state, and the active aa_agents summary to return a resume bundle and prompt.',
+    inputSchema: {
+      type: 'object',
+      properties: { cwd: { type: 'string' } },
+      required: ['cwd'],
+    },
+  },
   RELAY_TOOL,
   { ...RELAY_TOOL, name: 'reserve_delegate' },
 ];
@@ -4274,6 +4324,18 @@ export async function handleToolCall(name, args = {}) {
   if (name === 'aa_operating_plan') return CONFIG_ERROR ? { error: CONFIG_ERROR } : operatingPlan(args);
   if (name === 'aa_hierarchy') return getHierarchy();
   if (name === 'aa_agents') return getAgents();
+  if (name === 'aa_handoff_save' || name === 'aa_handoff_resume') {
+    const { cwd, ...patch } = args || {};
+    if (!cwd) return { ok: false, error: 'Missing required arg: cwd' };
+    if (typeof cwd !== 'string' || !cwd.trim()) return { ok: false, error: 'Invalid arg: cwd' };
+    try {
+      return name === 'aa_handoff_save'
+        ? saveHandoffJournal(cwd, patch)
+        : buildResumeBundle(cwd, { agentsRoster: getAgents() });
+    } catch (error) {
+      return { ok: false, error: error.message };
+    }
+  }
   if (name === 'aa_delegate') return delegateTask(args);
   if (name === 'reserve_delegate' || name === 'reserve_relay') return reserveRelay(args);
   if (name === 'aa_delegate_many') return delegateManyTasks(args);
