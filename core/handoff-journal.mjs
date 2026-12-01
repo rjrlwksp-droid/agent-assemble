@@ -141,6 +141,21 @@ function readJournalEvents(handoffPath, { strict = false } = {}) {
       corruptLines.push({ line: lastCorruptLine, message: `Unsupported handoff journal event type at line ${lastCorruptLine}: ${String(parsed.type)}` });
       continue;
     }
+    if (parsed.type === 'task') {
+      const summary = parsed.task === undefined ? parsed : (parsed.task && typeof parsed.task === 'object' && !Array.isArray(parsed.task) ? parsed.task : null);
+      if (!summary || !(summary.task_id ?? summary.id)) {
+        lastCorruptLine = i + 1;
+        corruptLines.push({ line: lastCorruptLine, message: `Invalid handoff task event at line ${lastCorruptLine}: missing task_id` });
+        continue;
+      }
+    } else if (parsed.type === 'review') {
+      const summary = parsed.review === undefined ? parsed : (parsed.review && typeof parsed.review === 'object' && !Array.isArray(parsed.review) ? parsed.review : null);
+      if (!summary || !summary.diff_sha256) {
+        lastCorruptLine = i + 1;
+        corruptLines.push({ line: lastCorruptLine, message: `Invalid handoff review event at line ${lastCorruptLine}: missing diff_sha256` });
+        continue;
+      }
+    }
     lastValidLine = i + 1;
     events.push(parsed);
   }

@@ -214,6 +214,17 @@ test('aa-resume emits structured JSON on corrupted/invalid invocations and allow
   ]));
   assert.throws(() => buildResumeBundle(trailingUtf8Repo), /Invalid UTF-8 in handoff journal/);
 
+  saveHandoffJournal(trailingUtf8Repo, { note: 'Recovered after bad UTF-8' });
+  const recoveredUtf8Bundle = buildResumeBundle(trailingUtf8Repo);
+  assert.equal(recoveredUtf8Bundle.ok, true);
+  assert.equal(recoveredUtf8Bundle.journal.goal, 'Valid baseline goal');
+  assert.equal(recoveredUtf8Bundle.journal.note, 'Recovered after bad UTF-8');
+  assert.equal(recoveredUtf8Bundle.journal.corrupt_lines?.length, 1);
+  assert.match(recoveredUtf8Bundle.resume_prompt, /경고: 손상\/미완료 저널 레코드 1건 건너뜀/);
+
+  appendFileSync(resolveHandoffPath(trailingUtf8Repo), '{"type":"task","task":{}}\n', 'utf8');
+  assert.throws(() => buildResumeBundle(trailingUtf8Repo), /missing task_id/);
+
   const emptyBin = join(root, 'empty-bin');
   mkdirSync(emptyBin, { recursive: true });
   assert.throws(
