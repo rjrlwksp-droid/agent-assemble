@@ -334,13 +334,13 @@ export async function dispatchCodex(tier, task, cwd, sessionId, computeDiff, opt
       args = ['exec', '-C', targetDir, '-s', sandbox, '--color', 'never', '--skip-git-repo-check'];
       if (tier.model) args.push('-m', tier.model);
       if (tier.effort) args.push('-c', `model_reasoning_effort="${tier.effort}"`);
-      args.push('-');
+      args.push('-c', 'project_doc_max_bytes=0', '-');
       effectiveCapabilities = { base: false, model: Boolean(tier.model), effort: Boolean(tier.effort), prompt: true };
     }
   } else {
     args = ['exec', '-C', targetDir, '-s', sandbox, '--color', 'never', '--skip-git-repo-check', '-m', tier.model || 'gpt-5.5'];
     if (tier.effort) args.push('-c', `model_reasoning_effort="${tier.effort}"`);
-    args.push('-');
+    args.push('-c', 'project_doc_max_bytes=0', '-');
   }
 
   async function applyTeamCodex(currentArgs, currentEnv) {
@@ -409,7 +409,7 @@ export async function dispatchCodex(tier, task, cwd, sessionId, computeDiff, opt
     let promptArgs = ['exec', '-C', targetDir, '-s', sandbox, '--color', 'never', '--skip-git-repo-check'];
     if (tier.model) promptArgs.push('-m', tier.model);
     if (tier.effort) promptArgs.push('-c', `model_reasoning_effort="${tier.effort}"`);
-    promptArgs.push('-');
+    promptArgs.push('-c', 'project_doc_max_bytes=0', '-');
 
     let promptEnv = env;
     if (tier.account_pool === 'teamcodex') {

@@ -86,7 +86,7 @@ function resolveClaudeBin() {
 
 export function buildClaudeArgv(tier) {
   tier = capTier(tier);
-  const args = ['-p', '--dangerously-skip-permissions'];
+  const args = ['-p', '--dangerously-skip-permissions', '--setting-sources', 'project,local'];
   if (tier.model) args.push('--model', tier.model);
   if (tier.effort) args.push('--effort', String(tier.effort));
   return args;
