@@ -94,6 +94,8 @@ function readJournalEvents(handoffPath, { strict = false } = {}) {
   }
   const events = [];
   const corruptLines = [];
+  let lastValidLine = 0;
+  let lastCorruptLine = 0;
   const decoder = new TextDecoder('utf-8', { fatal: true });
   const lineBuffers = [];
   let start = 0;
@@ -115,7 +117,8 @@ function readJournalEvents(handoffPath, { strict = false } = {}) {
     try {
       decoded = decoder.decode(lineBuf).trim();
     } catch (error) {
-      corruptLines.push({ line: i + 1, message: `Invalid UTF-8 in handoff journal at line ${i + 1}: ${error?.message || error}` });
+      lastCorruptLine = i + 1;
+      corruptLines.push({ line: lastCorruptLine, message: `Invalid UTF-8 in handoff journal at line ${lastCorruptLine}: ${error?.message || error}` });
       continue;
     }
     if (!decoded) continue;
@@ -123,28 +126,36 @@ function readJournalEvents(handoffPath, { strict = false } = {}) {
     try {
       parsed = JSON.parse(decoded);
     } catch (error) {
-      corruptLines.push({ line: i + 1, message: `Invalid handoff journal JSONL at line ${i + 1}: ${error?.message || error}` });
+      lastCorruptLine = i + 1;
+      corruptLines.push({ line: lastCorruptLine, message: `Invalid handoff journal JSONL at line ${lastCorruptLine}: ${error?.message || error}` });
       continue;
     }
     if (parsed === null) continue;
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      corruptLines.push({ line: i + 1, message: `Invalid handoff journal event at line ${i + 1}: expected JSON object` });
+      lastCorruptLine = i + 1;
+      corruptLines.push({ line: lastCorruptLine, message: `Invalid handoff journal event at line ${lastCorruptLine}: expected JSON object` });
       continue;
     }
     if (parsed.type !== 'patch' && parsed.type !== 'task' && parsed.type !== 'review') {
-      corruptLines.push({ line: i + 1, message: `Unsupported handoff journal event type at line ${i + 1}: ${String(parsed.type)}` });
+      lastCorruptLine = i + 1;
+      corruptLines.push({ line: lastCorruptLine, message: `Unsupported handoff journal event type at line ${lastCorruptLine}: ${String(parsed.type)}` });
       continue;
     }
+    lastValidLine = i + 1;
     events.push(parsed);
   }
   if (hasUnterminatedTail) {
+    lastCorruptLine = lineBuffers.length + 1;
     corruptLines.push({
-      line: lineBuffers.length + 1,
-      message: `Unterminated handoff journal JSONL record at line ${lineBuffers.length + 1}`,
+      line: lastCorruptLine,
+      message: `Unterminated handoff journal JSONL record at line ${lastCorruptLine}`,
     });
   }
-  if (strict && corruptLines.length > 0) {
-    throw new Error(corruptLines[0].message);
+  if (
+    strict &&
+    (hasUnterminatedTail || (corruptLines.length > 0 && (events.length === 0 || lastCorruptLine > lastValidLine)))
+  ) {
+    throw new Error(corruptLines[corruptLines.length - 1].message);
   }
   return { events, corruptLines };
 }
@@ -522,6 +533,11 @@ function formatResumePrompt({ handoff_path, journal, git, agents_summary }) {
   if (journal.note) {
     lines.push('');
     lines.push(`메모: ${journal.note}`);
+  }
+
+  if (journal.corrupt_lines?.length > 0) {
+    lines.push('');
+    lines.push(`경고: 손상/미완료 저널 레코드 ${journal.corrupt_lines.length}건 건너뜀`);
   }
 
   lines.push('');

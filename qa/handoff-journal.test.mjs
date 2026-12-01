@@ -205,6 +205,15 @@ test('aa-resume emits structured JSON on corrupted/invalid invocations and allow
   assert.equal(utf8Res.status, 1);
   assert.equal(JSON.parse(utf8Res.stdout).ok, false);
 
+  const { repo: trailingUtf8Repo } = createTempGitRepo(t);
+  saveHandoffJournal(trailingUtf8Repo, { goal: 'Valid baseline goal' });
+  appendFileSync(resolveHandoffPath(trailingUtf8Repo), Buffer.concat([
+    Buffer.from('{"type":"patch","ts":"2026-01-01T00:00:00Z","note":"', 'utf8'),
+    Buffer.from([0xff, 0xfe]),
+    Buffer.from('"}\n', 'utf8'),
+  ]));
+  assert.throws(() => buildResumeBundle(trailingUtf8Repo), /Invalid UTF-8 in handoff journal/);
+
   const emptyBin = join(root, 'empty-bin');
   mkdirSync(emptyBin, { recursive: true });
   assert.throws(
@@ -281,6 +290,13 @@ test('handoff journal resists inherited GIT_* overrides, reports status errors, 
 
   // Retry write must quarantine the unterminated tail rather than committing it
   saveHandoffJournal(repoB, { note: 'Recovered after short write' });
+
+  const recoveredBundle = buildResumeBundle(repoB);
+  assert.equal(recoveredBundle.ok, true);
+  assert.equal(recoveredBundle.journal.goal, 'Interleaved goal');
+  assert.equal(recoveredBundle.journal.note, 'Recovered after short write');
+  assert.equal(recoveredBundle.journal.corrupt_lines?.length, 1);
+  assert.match(recoveredBundle.resume_prompt, /경고: 손상\/미완료 저널 레코드 1건 건너뜀/);
 
   const folded = readHandoffJournal(repoB);
   assert.equal(existsSync(`${resolveHandoffPath(repoB)}.lock`), false);
