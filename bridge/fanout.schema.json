@@ -13,7 +13,7 @@
     },
     "skill_root": {
       "type": "string",
-      "description": "스킬 실체가 있는 절대경로(정션 대상). 예: C:/Users/허동호/src/bookforge"
+      "description": "스킬 실체가 있는 절대경로(정션 대상). 예: C:/Users/you/src/bookforge"
     },
     "cwd_repo": {
       "type": ["string", "null"],
