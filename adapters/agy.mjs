@@ -19,18 +19,19 @@ import { resolveModels } from '../bridge/tools/resolve-models.mjs';
 import {
   QUOTA_RE,
   DEAD_RE,
+  TOS_RECERT_RE,
   TRANSIENT_RE,
   RATE_LIMITED_RE,
   RESET_RE,
   stripAnsi,
   buildErrorRegion,
-} from './error-classifier.mjs?v=p1-scope-20260922';
+} from './error-classifier.mjs?v=p0-tos-20261201';
 import { extractQuotaScope } from './quota-scope.mjs';
 
 // Re-exported for backward compatibility: other modules (tests, agy.mjs
 // consumers) import these regexes and helpers directly from this file. The
 // canonical definitions live in error-classifier.mjs.
-export { QUOTA_RE, DEAD_RE, TRANSIENT_RE, RATE_LIMITED_RE, RESET_RE, stripAnsi, buildErrorRegion };
+export { QUOTA_RE, DEAD_RE, TOS_RECERT_RE, TRANSIENT_RE, RATE_LIMITED_RE, RESET_RE, stripAnsi, buildErrorRegion };
 
 const HOME = process.env.USERPROFILE || process.env.HOME || homedir();
 const AGY_BIN_DIR = process.env.AA_AGY_DIR
@@ -275,6 +276,7 @@ export function classifyAgy(result, diffInfo, options = {}) {
   const errorRegion = buildErrorRegion(result.stdout, result.stderr);
 
   // 4. DEAD / TRANSIENT / QUOTA — applied only to bounded errorRegion.
+  if (TOS_RECERT_RE.test(errorRegion)) return { verdict: 'TOS_RECERT_REQUIRED', reason: 'agy account protection brake: ToS recertification or 403 permission_denied', reset_hint: null, quota_scope: 'account' };
   if (DEAD_RE.test(errorRegion) || /login|sign.?in|auth|oauth|permission_denied|forbidden|\b403\b/i.test(errorRegion)) {
     return { verdict: 'DEAD', reason: 'agy auth failed or login required', reset_hint: null };
   }
@@ -564,6 +566,15 @@ export function normalizeWslResult(result, useWsl, wallMs) {
 // tier = { id, cliModel, effort, ... }
 // computeDiff = async fn(worktree) => { diff, files }
 export async function dispatchAgy(tier, task, cwd, sessionId, computeDiff, options = {}) {
+  const apiKey = tier.api_key_env ? process.env[tier.api_key_env]?.trim() : undefined;
+  if (tier.api_key_env && !apiKey) {
+    const reason = 'agy configured API key is not set; refusing OAuth fallback';
+    return {
+      result: { code: -1, stdout: '', stderr: reason, timedOut: false, idleTimedOut: false, ms: 0 },
+      worktree: null, branch: null, verdict: { verdict: 'DEAD', reason, reset_hint: null },
+      diffInfo: { diff: '', files: [] }, rawTail: reason, process_started: false,
+    };
+  }
   const useWsl = isWslTier(tier);
   const wslDistro = tier.wsl_distro || process.env.AA_WSL_DISTRO || 'Ubuntu-24.04';
   const wslBin = tier.wsl_agy_bin || process.env.AA_WSL_AGY_BIN || '/home/ubuntu/.local/bin/agy';
@@ -679,7 +690,6 @@ export async function dispatchAgy(tier, task, cwd, sessionId, computeDiff, optio
   const spawnBin = useWsl ? 'wsl.exe' : AGY_BIN;
   const spawnArgs = useWsl ? buildWslSpawnArgs({ wslDistro, worktree, wslBin, agyArgs: args, wallMs: options.wallMs }) : args;
   const spawnEnv = useWsl ? { ...process.env } : agyEnv();
-  const apiKey = tier.api_key_env ? process.env[tier.api_key_env] : undefined;
   if (apiKey) {
     spawnEnv.GEMINI_API_KEY = apiKey;
     if (useWsl) {

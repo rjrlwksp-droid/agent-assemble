@@ -11,6 +11,7 @@
   "version": 2,
   "entry": "pm",
   "strict": false,
+  "policy": { "no_consumer_account_rotation": true },
 
   "timeouts": {
     "idle_ms": 300000,
@@ -19,6 +20,12 @@
   },
 
   "agents": {
+    "reviewer-gemini-api": {
+      "enabled": false,
+      "role": "worker",
+      "review_only": true,
+      "chain": [{ "vendor": "gemini-api", "api_key_env": "GEMINI_API_KEY", "model": "gemini-2.5-flash" }]
+    },
     "pm": {
       "role": "orchestrator",
       "chain": [

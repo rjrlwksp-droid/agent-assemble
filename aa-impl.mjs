@@ -42,7 +42,7 @@ import { runDeterministicDiffCheck } from './bridge/hooks/lib/deterministic-diff
 import { readJsonFile, writeJsonFileAtomic } from './core/state-store.mjs';
 import { createTeamcodexQuotaProvider } from './pm-relay/quota-adapter.mjs?p1=20260922';
 import { planWorkers, contractPrompt } from './core/operating-model.mjs?p1=20260922';
-import { migrateLegacyHealth, applicableHealth, recordHealth, modelFamily, sharedSuccessAt } from './core/account-health.mjs';
+import { migrateLegacyHealth, applicableHealth, recordHealth, modelFamily, sharedSuccessAt } from './core/account-health.mjs?v=p0-tos-20261201';
 import { buildCandidateSchedule, nextRetryAt, resolvePmPrimaryAccount } from './core/candidate-scheduler.mjs';
 import { DEFAULT_STATE_DIR as PM_STATE_DIR, resolveSession as resolvePmSession } from './pm-relay/state.mjs';
 
@@ -93,6 +93,11 @@ async function dispatchAgy(...args) {
   return fn(...args);
 }
 
+async function dispatchGeminiApi(...args) {
+  const { dispatchGeminiApi: fn } = await importAdapter('./adapters/gemini-api.mjs');
+  return fn(...args);
+}
+
 async function dispatchClaude(...args) {
   const { dispatchClaude: fn } = await importAdapter('./adapters/claude.mjs');
   return fn(...args);
@@ -131,7 +136,7 @@ let CONFIG_ERROR = null;
 
 // ─── Vendor normalization ─────────────────────────────────────────────────────
 // 'chatgpt' (any case) is an alias for 'codex'.
-const SUPPORTED_VENDORS = new Set(['claude', 'codex', 'chatgpt', 'antigravity']);
+const SUPPORTED_VENDORS = new Set(['claude', 'codex', 'chatgpt', 'antigravity', 'gemini-api']);
 
 function normalizeVendor(v) {
   if (!v) return v;
@@ -217,6 +222,17 @@ function validateChainEntry(agentId, entry, tierIndex, agentDef = null) {
   if (!SUPPORTED_VENDORS.has(vendor)) {
     throw new Error(`Agent '${agentId}' tier ${tierIndex} has unsupported vendor '${entry?.vendor}'`);
   }
+  if (entry.api_key_env !== undefined && (typeof entry.api_key_env !== 'string' || !/^[A-Z_][A-Z0-9_]*$/.test(entry.api_key_env))) {
+    throw new Error(`Agent '${agentId}' tier ${tierIndex} api_key_env must be an environment variable name`);
+  }
+  if (entry.api_base_url !== undefined) {
+    let url;
+    try { if (typeof entry.api_base_url === 'string') url = new URL(entry.api_base_url); } catch {}
+    if (!url || url.username || url.password || (url.protocol !== 'https:'
+      && !(url.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)))) {
+      throw new Error(`Agent '${agentId}' tier ${tierIndex} api_base_url must use HTTPS or loopback HTTP without credentials`);
+    }
+  }
   if ((templateDisabled || isOrchestratorNode) && (entry?.model === null || entry?.model === undefined)) {
     if (entry.effort === undefined && entry.min_effort === undefined && entry.max_effort === undefined) {
       return;
@@ -250,8 +266,8 @@ function validateChainEntry(agentId, entry, tierIndex, agentDef = null) {
   if (hasCodexHome && vendor !== 'codex') {
     throw new Error(`Agent '${agentId}' tier ${tierIndex} codex_home is only valid for vendor 'codex'`);
   }
-  if (hasAccountId && vendor !== 'codex' && vendor !== 'antigravity') {
-    throw new Error(`Agent '${agentId}' tier ${tierIndex} account_id is only valid for vendor 'codex' or 'antigravity'`);
+  if (hasAccountId && !['codex', 'antigravity', 'gemini-api'].includes(vendor)) {
+    throw new Error(`Agent '${agentId}' tier ${tierIndex} account_id is only valid for vendor 'codex', 'antigravity', or 'gemini-api'`);
   }
   if (entry.transport !== undefined) {
     const t = String(entry.transport).toLowerCase();
@@ -523,6 +539,24 @@ function ensureConfiguredAgentStates(state) {
   return state;
 }
 
+export const MAX_PERSISTED_TASKS = Number(process.env.AA_MAX_PERSISTED_TASKS || 200);
+export const MAX_STATE_TEXT_CHARS = 65_536;
+
+export function compactPersistedState(state) {
+  const finished = Object.entries(state.tasks || {}).filter(([, task]) => task.status !== 'RUNNING' && task.phase !== 'KILLING');
+  finished.sort(([, left], [, right]) => String(left.created_ts || '').localeCompare(String(right.created_ts || '')));
+  const excess = Math.max(0, finished.length - MAX_PERSISTED_TASKS);
+  for (const [id] of finished.slice(0, excess)) delete state.tasks[id];
+  for (const [, task] of finished.slice(excess)) {
+    for (const field of ['file_diff', 'raw_tail']) {
+      const text = task.result?.[field];
+      if (typeof text === 'string' && text.length > MAX_STATE_TEXT_CHARS) {
+        task.result[field] = text.slice(0, MAX_STATE_TEXT_CHARS) + '\n...[truncated in state store]';
+      }
+    }
+  }
+}
+
 export function updateState(mutator) {
   return withStateLock(() => {
     // If the on-disk file is corrupt/unreadable, loadStateUnlocked throws here
@@ -537,6 +571,7 @@ export function updateState(mutator) {
     ensureConfiguredAgentStates(fresh);
     const result = mutator(fresh);
     mkdirSync(dirname(STATE_PATH), { recursive: true });
+    compactPersistedState(fresh);
     writeJsonFileAtomic(STATE_PATH, fresh);
     STATE = fresh;
     return result;
@@ -843,12 +878,19 @@ async function continuationSourceMatches(source) {
   return JSON.stringify(current) === JSON.stringify(source.snapshot);
 }
 
+function quarantineAvailability(shared) {
+  return { state: 'QUARANTINED', quarantined_until: shared.expires_at, quarantine_reason: shared.reason,
+    last_verdict: shared.verdict, cooldown_until: null, dead_until: null, reset_eta: null, shared_health: shared };
+}
+
 function routeAvailability(state, agent, entry, now = Date.now()) {
   let personal = state.agents?.[accountStateKey(agent, entry)];
   const legacyKey = entry.account_pool ? `${agent}::${entry.account_pool}::${entry.account_id || 'pool'}` : `${agent}::${entry.account_id}`;
   const legacy = state.agents?.[legacyKey];
   if (!personal && legacy && (legacy.model === entry.model || legacy.legacy_route_model === entry.model)) personal = legacy;
   const shared = applicableHealth(state, entry, { now });
+  if (shared?.verdict === 'TOS_RECERT_REQUIRED') return { ...personal, ...quarantineAvailability(shared) };
+  if (personal?.state === 'QUARANTINED' && shouldSkipKnownState(personal, new Date(now))) return personal;
   if (shared) return { ...personal, state: shared.verdict === 'DEAD' ? 'DEAD' : 'COOLDOWN',
     last_verdict: shared.verdict, cooldown_until: shared.expires_at, dead_until: shared.expires_at,
     reset_eta: shared.reset_at, shared_health: shared };
@@ -913,11 +955,18 @@ async function dispatchChainEntry(entry, agentId, task, cwd, sessionId, timerOpt
       cliModel: cliModel || model || '',
       effort: effort || null,
       account_id: entry.account_id || null,
+      api_key_env: entry.api_key_env || null,
       transport: entry.transport || null,
       wsl_distro: entry.wsl_distro || null,
       wsl_agy_bin: entry.wsl_agy_bin || null,
     };
     return finalize(await dispatchAgy(tierObj, coderTask, cwd, sessionId, diffFromTaskBase, timerOpts));
+  }
+
+  if (vendor === 'gemini-api') {
+    const tierObj = { id: tierId, vendor, model, api_key_env: entry.api_key_env,
+      api_base_url: entry.api_base_url, account_id: entry.account_id };
+    return finalize(await dispatchGeminiApi(tierObj, coderTask, cwd, sessionId, diffFromTaskBase, timerOpts));
   }
 
   if (vendor === 'codex') {
@@ -972,18 +1021,39 @@ export function accountLockSnapshot() {
 
 function isDeadStillSkipped(s, now) { const d = Date.parse(s.dead_until || ''); const n = now instanceof Date ? now.getTime() : Date.parse(now); return Number.isFinite(d) && Number.isFinite(n) && d > n; }
 export function shouldSkipKnownState(state, now = new Date()) {
-  if (typeof state === 'string') return state === 'COOLDOWN' || state === 'DEAD' || state === 'SUNSET';
+  if (typeof state === 'string') return ['COOLDOWN', 'DEAD', 'SUNSET', 'QUARANTINED'].includes(state);
   if (!state) return false;
   if (state.state === 'SUNSET') return true;
   if (state.state === 'DEAD') return isDeadStillSkipped(state, now);
+  const nowMs = now instanceof Date ? now.getTime() : Date.parse(now);
+  if (state.state === 'QUARANTINED') return Date.parse(state.quarantined_until) > nowMs;
   if (state.state !== 'COOLDOWN' || !state.cooldown_until) return false;
   const cooldownUntil = Date.parse(state.cooldown_until);
-  const nowMs = now instanceof Date ? now.getTime() : Date.parse(now);
   return Number.isFinite(cooldownUntil) && Number.isFinite(nowMs) && cooldownUntil > nowMs;
+}
+
+const isConsumerOAuth = entry => normalizeVendor(entry?.vendor) === 'antigravity' && !entry?.api_key_env;
+const isConsumerOAuthFailure = (entry, verdict) => isConsumerOAuth(entry)
+  && ['QUOTA_EXHAUSTED', 'RATE_LIMITED', 'DEAD', 'TOS_RECERT_REQUIRED'].includes(verdict);
+
+export function isConsumerRotationBlocked(prevEntry, nextEntry, verdict, config = CONFIG) {
+  if (!isConsumerOAuth(nextEntry)) return false;
+  if (verdict === 'TOS_RECERT_REQUIRED') return true;
+  return config?.policy?.no_consumer_account_rotation !== false
+    && isConsumerOAuthFailure(prevEntry, verdict)
+    && (prevEntry?.account_id || 'default') !== (nextEntry?.account_id || 'default');
+}
+
+function consumerFallbackBlock(entry, tosBrakeActive, lastConsumerOAuthFailure) {
+  if (tosBrakeActive && isConsumerOAuth(entry)) return 'BLOCKED_TOS_BRAKE';
+  if (lastConsumerOAuthFailure && isConsumerRotationBlocked(lastConsumerOAuthFailure.entry, entry,
+    lastConsumerOAuthFailure.verdict, CONFIG)) return 'BLOCKED_CONSUMER_ROTATION';
+  return null;
 }
 
 function verdictToStatus(verdict) {
   if (verdict === 'OK') return 'SUCCESS';
+  if (verdict === 'TOS_RECERT_REQUIRED') return 'ACCOUNT_QUARANTINED';
   if (verdict === 'QUOTA_EXHAUSTED') return 'QUOTA_EXHAUSTED';
   if (verdict === 'TIMEOUT') return 'TIMEOUT';
   if (verdict === 'DEAD') return 'BACKEND_AUTH_FAILED';
@@ -1017,8 +1087,11 @@ export function quotaCooldownUntil(resetHint, now = new Date()) {
 function updateAgentState(agentId, entry, verdict, resetHint, state = STATE, reason = null) {
   const key = accountStateKey(agentId, entry);
   const be = state.agents[key] || (state.agents[key] = newAvailabilityState(agentId, entry));
-  be.last_verdict = verdict;
-  if (verdict === 'OK') {
+  const quarantineActive = be.state === 'QUARANTINED' && shouldSkipKnownState(be) && verdict !== 'TOS_RECERT_REQUIRED';
+  if (!quarantineActive) be.last_verdict = verdict;
+  if (quarantineActive) {
+    if (verdict !== 'OK') be.consecutive_fails += 1;
+  } else if (verdict === 'OK') {
     be.state = 'AVAILABLE'; be.last_ok_ts = new Date().toISOString(); be.consecutive_fails = 0; be.reset_eta = null; be.cooldown_until = null; be.dead_until = null;
   } else if (verdict === 'SUNSET') {
     be.state = 'SUNSET';
@@ -1030,6 +1103,11 @@ function updateAgentState(agentId, entry, verdict, resetHint, state = STATE, rea
   } else if (verdict === 'DEAD') {
     be.state = 'DEAD'; be.consecutive_fails += 1;
     be.dead_until = new Date(Date.now() + DEAD_TTL_MS).toISOString(); be.last_checked_at = new Date().toISOString(); be.dead_reason = reason || null;
+  } else if (verdict === 'TOS_RECERT_REQUIRED') {
+    be.state = 'QUARANTINED';
+    be.quarantined_until = new Date(Date.now() + 7 * 24 * 60 * 60_000).toISOString();
+    be.quarantine_reason = reason || 'ToS recertification required';
+    be.consecutive_fails += 1;
   } else {
     be.consecutive_fails += 1;
   }
@@ -1229,7 +1307,9 @@ function getQuotaStatus(args) {
     // Merge shared account_health: an alias on the same physical route inherits
     // the route's health even when the alias itself has no personal history.
     const sharedHealth = applicableHealth(STATE, first, { routeId: `${agentId}:0`, now });
-    if (sharedHealth) {
+    if (sharedHealth?.verdict === 'TOS_RECERT_REQUIRED') {
+      current = { ...current, ...quarantineAvailability(sharedHealth) };
+    } else if (sharedHealth && current.state !== 'QUARANTINED') {
       current = {
         ...current,
         state: sharedHealth.verdict === 'DEAD' ? 'DEAD' : 'COOLDOWN',
@@ -1577,6 +1657,8 @@ export async function delegateTask(args) {
   const chainAttempts = [];
   let last = null;
   let lastActualEntryOut = null;
+  let tosBrakeActive = false;
+  let lastConsumerOAuthFailure = null;
   let continuation = null;
 
   for (let i = 0; i < effectiveChain.length; i++) {
@@ -1585,6 +1667,19 @@ export async function delegateTask(args) {
     const globalTierIdx = entry.candidate_tier ?? (Number(args.tier ?? 0) + i);
     const routeId = `${candidateAgent}:${globalTierIdx}`;
     log(`chain[${globalTierIdx}] ${candidateAgent} vendor=${entry.vendor} model=${entry.model || '(default)'}`);
+    const policyBlock = consumerFallbackBlock(entry, tosBrakeActive, lastConsumerOAuthFailure);
+    if (policyBlock) {
+      chainAttempts.push({
+        tier_index: globalTierIdx, source_agent: candidateAgent, source_tier: globalTierIdx,
+        successor_order: entry.successor_order ?? i, candidate_origin: entry.candidate_origin || 'requested_chain',
+        vendor: entry.vendor, account_id: entry.account_id || null, account_pool: entry.account_pool || null,
+        model: entry.model || null, effort: entry.effort || null,
+        skipped: true, process_started: false, status: 'BLOCKED_POLICY',
+        verdict: policyBlock,
+        exit_reason: policyBlock === 'BLOCKED_TOS_BRAKE' ? 'ToS brake blocks Antigravity OAuth retries' : 'Policy blocks rotation between Antigravity OAuth accounts',
+      });
+      continue;
+    }
     const now = args.now ? new Date(args.now) : (process.env.AA_NOW ? new Date(process.env.AA_NOW) : new Date());
     if (isSunset(entry, now)) {
       const verdict = 'SUNSET';
@@ -1628,7 +1723,10 @@ export async function delegateTask(args) {
 
     const knownState = freshRouteAvailability(candidateAgent, entry, now.getTime());
     if (shouldSkipKnownState(knownState, now)) {
-      const verdict = knownState.state === 'DEAD' ? 'DEAD' : knownState.state === 'SUNSET' ? 'SUNSET' : 'QUOTA_EXHAUSTED';
+      const verdict = knownState.state === 'QUARANTINED' ? 'TOS_RECERT_REQUIRED'
+        : knownState.state === 'DEAD' ? 'DEAD' : knownState.state === 'SUNSET' ? 'SUNSET' : 'QUOTA_EXHAUSTED';
+      if (verdict === 'TOS_RECERT_REQUIRED') tosBrakeActive = true;
+      if (isConsumerOAuthFailure(entry, verdict)) lastConsumerOAuthFailure = { entry, verdict };
       const status = verdictToStatus(verdict);
       const skippedContinuation = continuation
         && entry.vendor === 'codex'
@@ -1809,6 +1907,8 @@ export async function delegateTask(args) {
       }
     }
     const verdict = out.verdict.verdict;
+    if (verdict === 'TOS_RECERT_REQUIRED') tosBrakeActive = true;
+    if (isConsumerOAuthFailure(entry, verdict)) lastConsumerOAuthFailure = { entry, verdict };
     const status = verdictToStatus(verdict);
 
     const chainAttempt = {
@@ -1843,7 +1943,9 @@ export async function delegateTask(args) {
     chainAttempt.process_started = out.process_started === true;
     chainAttempts.push(chainAttempt);
 
-    const willFailover = status !== 'SUCCESS' && shouldFailover(verdict) && i < effectiveChain.length - 1;
+    const canFailover = managedRoute ? ['QUOTA_EXHAUSTED', 'RATE_LIMITED'].includes(verdict)
+      : shouldFailover(verdict) || verdict === 'TOS_RECERT_REQUIRED';
+    const willFailover = canFailover && i < effectiveChain.length - 1;
     updateState(state => {
       const current = state.tasks[taskId] || {};
       const terminal = isKillProtected(current);
@@ -1907,8 +2009,7 @@ export async function delegateTask(args) {
       };
     }
 
-    if (status === 'SUCCESS') break;
-    if (managedRoute ? !['QUOTA_EXHAUSTED', 'RATE_LIMITED'].includes(verdict) : !shouldFailover(verdict)) break;
+    if (!canFailover) break;
     if (i < effectiveChain.length - 1) {
       log(`failover: ${verdict} on chain[${globalTierIdx}], trying chain[${globalTierIdx + 1}]`);
     }
@@ -1960,7 +2061,7 @@ export async function delegateTask(args) {
     executed: executedFinal,
     executed_model: finalModelFields.model_used,
     executed_account: identityEntry?.account_id || null,
-    final_attempt_status: lastAttempt?.skipped ? 'SKIPPED_KNOWN_STATE' : status,
+    final_attempt_status: lastAttempt?.status === 'BLOCKED_POLICY' ? status : lastAttempt?.skipped ? 'SKIPPED_KNOWN_STATE' : status,
     skipped_all: chainAttempts.length > 0 && chainAttempts.every(a => a.skipped === true || a.verdict === 'SUNSET' || a.verdict === 'ACCOUNT_LOCKED'),
     effort_used: identityEntry?.effort || null,
     override_applied: overrideApplied,
@@ -2725,7 +2826,7 @@ export function reviewIdentity(value) {
   if (typeof value === 'object' && value) {
     const backend = reviewProvider(value.backend || value.vendor);
     const model = String(value.model || '');
-    const inferred = /gemini/i.test(model) ? 'gemini'
+    const inferred = backend === 'gemini-api' || /gemini/i.test(model) ? 'gemini'
       : /claude|sonnet|opus|haiku/i.test(model) ? 'claude'
         : /codex|gpt|o1|o3/i.test(model) ? 'codex' : null;
     const explicitFamily = value.family || null;
@@ -2737,7 +2838,7 @@ export function reviewIdentity(value) {
     return { backend, family, model: value.model || null };
   }
   const backend = reviewProvider(value);
-  return { backend, family: backend, model: null };
+  return { backend, family: backend === 'gemini-api' ? 'gemini' : backend, model: null };
 }
 
 export function selectReviewRoute({
@@ -2993,6 +3094,29 @@ export function selectReviewRoute({
 
 const FINDING_SEVERITIES = new Set(['LOW', 'MEDIUM', 'HIGH', 'CRITICAL']);
 const FINDING_STATUSES = new Set(['confirmed', 'rejected', 'needs_manual_review']);
+
+function buildReviewJsonSchema({ requireStatuses = false } = {}) {
+  const requiredText = ['category', 'file', 'title', 'failure_scenario', 'evidence'];
+  return {
+    type: 'object', required: ['findings', 'verdict'],
+    properties: {
+      findings: {
+        type: 'array', items: {
+          type: 'object', required: ['severity', 'line', ...requiredText, ...(requireStatuses ? ['status'] : [])],
+          properties: {
+            ...Object.fromEntries(requiredText.map(field => [field, { type: 'string' }])),
+            severity: { type: 'string', enum: [...FINDING_SEVERITIES] },
+            id: { type: 'string' },
+            line: { type: 'integer', minimum: 1 },
+            line_end: { type: 'integer', minimum: 1 },
+            status: { type: 'string', enum: [...FINDING_STATUSES] },
+          },
+        },
+      },
+      verdict: { type: 'string', enum: ['PASS', 'WARNING', 'FAIL'] },
+    },
+  };
+}
 const SEVERITY_RANK = { LOW: 1, MEDIUM: 2, HIGH: 3, CRITICAL: 4 };
 
 export function computeStructuredVerdict(findings, minSeverity = 'LOW') {
@@ -3009,15 +3133,18 @@ function normalizedText(value) {
   return String(value || '').toLowerCase().replace(/[^a-z0-9가-힣]+/g, ' ').trim();
 }
 
-export function parseReviewFindings(stdout, { requireStatuses = false } = {}) {
+export function parseReviewFindings(stdout, { requireStatuses = false, allowBareJson = false } = {}) {
   const text = stripAnsi(String(stdout || ''));
   const marker = /REVIEW_FINDINGS_JSON\s*[:=]\s*([\s\S]*?)(?:\n(?:PASS|WARNING|FAIL)\b|$)/i.exec(text);
   const fenced = /```json\s*([\s\S]*?)```/i.exec(text);
-  const payload = marker?.[1]?.trim() || fenced?.[1]?.trim();
+  const bare = allowBareJson && text.trimStart().startsWith('{') ? text.trim() : null;
+  const payload = marker?.[1]?.trim() || fenced?.[1]?.trim() || bare;
   if (!payload) return { present: false, findings: [], error: null };
   let parsed;
   try { parsed = JSON.parse(payload); } catch { return { present: true, findings: [], error: 'MALFORMED_FINDINGS_JSON' }; }
-  if (!parsed || !Array.isArray(parsed.findings)) return { present: true, findings: [], error: 'MALFORMED_FINDINGS_SCHEMA' };
+  if (!parsed || !Array.isArray(parsed.findings) || (payload === bare && !['PASS', 'WARNING', 'FAIL'].includes(parsed.verdict))) {
+    return { present: true, findings: [], error: 'MALFORMED_FINDINGS_SCHEMA' };
+  }
   const findings = [];
   for (let index = 0; index < parsed.findings.length; index += 1) {
     const raw = parsed.findings[index];
@@ -3091,11 +3218,21 @@ function selectReviewAgentId(authorVendor, authorFamily = null) {
 }
 
 function reviewExecutionStatus(out) {
+  if (out?.verdict?.verdict === 'TOS_RECERT_REQUIRED') return 'ACCOUNT_QUARANTINED';
+  if (out?.known_state_skipped && out?.verdict?.verdict !== 'TOS_RECERT_REQUIRED') return 'SKIPPED_KNOWN_STATE';
   const result = out?.result || {};
   if (result.timedOut || result.idleTimedOut) return 'TIMEOUT';
   if (result.code === 0) return 'OK';
   if (out?.verdict?.verdict === 'DEAD') return 'AUTH_ERROR';
   return 'FAILED';
+}
+
+function recordReviewHealth(state, agentId, entry, verdict, resetHint, out) {
+  if (out.known_state_skipped || (verdict === 'TOS_RECERT_REQUIRED' && out.process_started === false)) return;
+  updateAgentState(agentId, entry, verdict, resetHint, state, out?.verdict?.reason || null);
+  if (verdict === 'TOS_RECERT_REQUIRED') {
+    recordHealth(state, { entry, verdict, reason: out.verdict.reason, processStarted: out.process_started === true });
+  }
 }
 
 function reviewStatus(reviewVerdict) {
@@ -3448,12 +3585,22 @@ async function fastReviewTask(args, internalCtx = null) {
   let readOnlyViolation = null;
   let reviewRoot = null;
   try {
+    const known = freshRouteAvailability(agentId, entry, Date.now());
     if (taskBindingMismatch) {
       out = {
         result: { code: -1, stdout: '', stderr: 'TASK_BINDING_HEAD_MISMATCH', timedOut: false, idleTimedOut: false, ms: 0 },
         worktree: null, branch: null,
         verdict: { verdict: 'FAILED', reason: 'TASK_BINDING_HEAD_MISMATCH', reset_hint: null },
         diffInfo: { diff: '', files: [] }, rawTail: 'TASK_BINDING_HEAD_MISMATCH',
+      };
+    } else if (known && shouldSkipKnownState(known)) {
+      const skipVerdict = known.state === 'QUARANTINED' ? 'TOS_RECERT_REQUIRED'
+        : known.state === 'DEAD' ? 'DEAD' : known.state === 'SUNSET' ? 'SUNSET' : 'QUOTA_EXHAUSTED';
+      const reason = known.quarantine_reason || `known ${known.state} state; tier not launched`;
+      out = {
+        result: { code: -1, stdout: '', stderr: reason, timedOut: false, idleTimedOut: false, ms: 0 },
+        worktree: null, branch: null, verdict: { verdict: skipVerdict, reason, reset_hint: known.reset_eta || null },
+        diffInfo: { diff: '', files: [] }, rawTail: reason, process_started: false, known_state_skipped: true,
       };
     } else {
     // All providers receive a disposable candidate clone.  Snapshot both trees:
@@ -3471,10 +3618,15 @@ async function fastReviewTask(args, internalCtx = null) {
       const tierObj = {
         id: `${agentId}-review`, vendor: 'antigravity', model: entry.model || '',
         cliModel: entry.cliModel || entry.model || '', effort: entry.effort || null,
-        account_id: entry.account_id || null, transport: entry.transport || null,
+        account_id: entry.account_id || null, transport: entry.transport || null, api_key_env: entry.api_key_env || null,
         wsl_distro: entry.wsl_distro || null, wsl_agy_bin: entry.wsl_agy_bin || null,
       };
-      out = await dispatchAgy(tierObj, task, reviewClone, sessionId, computeDiff, { ...timerOpts, inPlace: true, reviewMode: true });
+      const jsonSchema = buildReviewJsonSchema({ requireStatuses: args.phase === 'verify' });
+      out = await dispatchAgy(tierObj, task, reviewClone, sessionId, computeDiff, { ...timerOpts, inPlace: true, reviewMode: true, jsonSchema });
+    } else if (entry.vendor === 'gemini-api') {
+      const tierObj = { id: `${agentId}-review`, vendor: entry.vendor, model: entry.model,
+        api_key_env: entry.api_key_env, api_base_url: entry.api_base_url, account_id: entry.account_id };
+      out = await dispatchGeminiApi(tierObj, task, reviewClone, sessionId, computeDiff, { ...timerOpts, inPlace: true, reviewMode: true });
     } else if (entry.vendor === 'codex') {
       const tierObj = {
         id: `${agentId}-review`,
@@ -3523,7 +3675,9 @@ async function fastReviewTask(args, internalCtx = null) {
   let executionStatus = taskBindingMismatch
     ? 'TASK_BINDING_HEAD_MISMATCH'
     : (readOnlyViolation || reviewExecutionStatus(out));
-  const parsedFindings = parseReviewFindings(out.result?.stdout, { requireStatuses: args.phase === 'verify' });
+  const parsedFindings = parseReviewFindings(out.result?.stdout, {
+    requireStatuses: args.phase === 'verify', allowBareJson: out.review_adapter === 'agy-plan-sandbox',
+  });
   const parseFailure = parsedFindings.error;
   const isContractReview = out.review_adapter !== 'native';
   let reviewVerdict;
@@ -3569,18 +3723,25 @@ async function fastReviewTask(args, internalCtx = null) {
       execution_status: executionStatus,
       review_verdict: reviewVerdict,
       exit_reason: safeExitReason,
-      skipped: false,
+      skipped: Boolean(out?.known_state_skipped || (executionStatus === 'ACCOUNT_QUARANTINED' && out.process_started === false)),
     },
   ];
   const safetyViolation = taskBindingMismatch || readOnlyViolation === 'READ_ONLY_VIOLATION';
+  const verdict = out?.verdict?.verdict;
+  const tosBrakeActive = Boolean(internalCtx?.tosBrakeActive) || verdict === 'TOS_RECERT_REQUIRED';
+  const lastConsumerOAuthFailure = isConsumerOAuthFailure(entry, verdict)
+    ? { entry, verdict } : internalCtx?.lastConsumerOAuthFailure || null;
+  const nextIndex = effectiveChain.slice(1).findIndex(candidate =>
+    !isEntryDisabled(candidate) && !isSunset(candidate) && !consumerFallbackBlock(candidate, tosBrakeActive, lastConsumerOAuthFailure));
+  const eligibleOffset = nextIndex === -1 ? -1 : nextIndex + 1;
   const shouldTryNextTier = !safetyViolation
     && (executionStatus !== 'OK' || reviewVerdict === 'INDETERMINATE')
-    && effectiveChain.length > 1;
+    && eligibleOffset !== -1;
   if (shouldTryNextTier) {
     updateState(state => {
       const providerStateVerdict = executionStatus === 'OK' ? 'OK' : (out?.verdict?.verdict || 'FAILED');
       const providerResetHint = executionStatus === 'OK' ? null : (out?.verdict?.reset_hint || null);
-      updateAgentState(agentId, entry, providerStateVerdict, providerResetHint, state, out?.verdict?.reason || null);
+      recordReviewHealth(state, agentId, entry, providerStateVerdict, providerResetHint, out);
       state.tasks[taskId] = {
         ...(state.tasks[taskId] || {}), status: 'RUNNING', attempts: chainAttempts.length,
         chain_attempts: chainAttempts, updated_ts: new Date().toISOString(),
@@ -3589,7 +3750,8 @@ async function fastReviewTask(args, internalCtx = null) {
     return fastReviewTask(
       {
         ...args,
-        tier: route.tier + 1,
+        agent: agentId,
+        tier: route.tier + eligibleOffset,
       },
       {
         isRecursion: true,
@@ -3597,6 +3759,8 @@ async function fastReviewTask(args, internalCtx = null) {
         started,
         chainAttempts,
         initialOverrideApplied: effectiveOverrideApplied,
+        tosBrakeActive,
+        lastConsumerOAuthFailure,
       }
     );
   }
@@ -3662,7 +3826,7 @@ async function fastReviewTask(args, internalCtx = null) {
   updateState(state => {
     const providerStateVerdict = executionStatus === 'OK' ? 'OK' : (out?.verdict?.verdict || 'FAILED');
     const providerResetHint = executionStatus === 'OK' ? null : (out?.verdict?.reset_hint || null);
-    updateAgentState(agentId, entry, providerStateVerdict, providerResetHint, state, out?.verdict?.reason || null);
+    recordReviewHealth(state, agentId, entry, providerStateVerdict, providerResetHint, out);
     state.tasks[taskId] = {
       ...(state.tasks[taskId] || {}),
       status, worktree: target, branch: out.branch,
@@ -3820,7 +3984,8 @@ async function deepReviewTask(args) {
   const discovery = settled.map((entry, index) => entry.status === 'fulfilled'
     ? { lens: lenses[index], ...entry.value }
     : { lens: lenses[index], execution_status: 'FAILED', review_verdict: 'INDETERMINATE', finding_parse_error: 'PASS_EXCEPTION', review_stdout: String(entry.reason || '') });
-  const discoveryFailed = discovery.some(pass => pass.execution_status !== 'OK' || pass.finding_parse_error || !parseReviewFindings(pass.review_stdout).present);
+  const discoveryFailed = discovery.some(pass => pass.execution_status !== 'OK' || pass.finding_parse_error
+    || !parseReviewFindings(pass.review_stdout, { allowBareJson: pass.review_adapter === 'agy-plan-sandbox' }).present);
   const candidates = dedupeReviewFindings(discovery.flatMap(pass => (pass.findings || []).map(finding => ({ ...finding, origins: [...new Set([...(finding.origins || []), pass.review_agent])]}))));
   let verifier = null;
   if (!discoveryFailed) verifier = await fastReviewTask({
@@ -3828,7 +3993,9 @@ async function deepReviewTask(args) {
     agent: verifierAgent, candidates, internal_pass: true, lenses, min_severity: minSeverity,
   });
   const verifierFailed = !verifier || verifier.execution_status !== 'OK' || verifier.review_verdict === 'INDETERMINATE'
-    || verifier.finding_parse_error || !parseReviewFindings(verifier?.review_stdout).present;
+    || verifier.finding_parse_error || !parseReviewFindings(verifier?.review_stdout, {
+      requireStatuses: true, allowBareJson: verifier?.review_adapter === 'agy-plan-sandbox',
+    }).present;
   const verifierIdentity = verifier ? verifier.reviewer_identity : (verifierAgent ? reviewIdentity(CONFIG.agents[verifierAgent].chain?.[0] || CONFIG.agents[verifierAgent]) : null);
   const verifierDiversityOk = authorIdentity ? reviewDiversityOk(authorIdentity, verifierIdentity) : null;
 
