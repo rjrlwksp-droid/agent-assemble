@@ -349,6 +349,36 @@ function readSingleAgyFile(snapshotPath, defaults, now) {
   };
 }
 
+export function readTosQuarantineAlerts(
+  aaStatePath = process.env.AA_STATE || join(__dirname, '..', '.aa-state.json'),
+  now = Date.now()
+) {
+  let health;
+  try {
+    health = JSON.parse(readFileSync(aaStatePath, 'utf8'))?.account_health;
+  } catch {
+    return [];
+  }
+  if (!health || typeof health !== 'object' || Array.isArray(health)) return [];
+
+  const alerts = [];
+  for (const entry of Object.values(health)) {
+    if (entry?.verdict !== 'TOS_RECERT_REQUIRED' && entry?.kind !== 'tos_quarantine') continue;
+    if (typeof entry.expires_at !== 'string') continue;
+    const expiresAtMs = Date.parse(entry.expires_at);
+    if (Number.isFinite(expiresAtMs) && expiresAtMs > now) {
+      alerts.push({
+        provider: typeof entry.provider === 'string' ? entry.provider : null,
+        account: typeof entry.account === 'string' ? entry.account : null,
+        reason: typeof entry.reason === 'string' ? entry.reason : null,
+        observed_at: entry.observed_at ?? null,
+        expires_at: entry.expires_at,
+      });
+    }
+  }
+  return alerts;
+}
+
 export function readAntigravitySnapshot(
   snapshotPath = process.env.AGY_QUOTA_SNAPSHOT_PATH || join(homedir(), '.config', 'agy-quota-snapshot.json'),
   now = Date.now(),
@@ -369,10 +399,21 @@ export function readAntigravitySnapshot(
     .filter(Boolean)
     .sort((a, b) => Date.parse(b) - Date.parse(a))[0] || null;
 
+  const alerts = readTosQuarantineAlerts(undefined, now);
+  const pools = [[agy1, 'agy-1'], [agy2, 'agy-2']].flatMap(([snapshot, account]) => {
+    const alert = alerts.find(alert =>
+      String(alert.provider || '').toLowerCase() === 'antigravity' && alert.account === account
+    );
+    return alert
+      ? snapshot.pools.map(pool => ({ ...pool, quarantined: true, quarantineReason: alert.reason }))
+      : snapshot.pools;
+  });
+
   return {
     checkedAt: latestChecked,
     source: agy2.source || agy1.source || null,
-    pools: [...agy1.pools, ...agy2.pools],
+    pools,
+    tosQuarantine: alerts,
   };
 }
 
