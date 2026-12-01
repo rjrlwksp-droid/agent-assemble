@@ -51,6 +51,28 @@ function normalizeStringArray(value) {
   return Array.isArray(value) ? [...value] : [];
 }
 
+function isValidTaskId(value) {
+  return (typeof value === 'string' && value.trim().length > 0) || (typeof value === 'number' && Number.isFinite(value));
+}
+
+function isValidDiffSha(value) {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+function isValidPatchShape(event) {
+  for (const key of SCALAR_PATCH_KEYS) {
+    if (event[key] !== undefined && event[key] !== null && typeof event[key] !== 'string') {
+      return false;
+    }
+  }
+  for (const key of LIST_PATCH_KEYS) {
+    if (event[key] !== undefined && !Array.isArray(event[key])) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function buildPatchPayload(patch) {
   const payload = {};
   if (patch && typeof patch === 'object') {
@@ -143,18 +165,22 @@ function readJournalEvents(handoffPath, { strict = false } = {}) {
     }
     if (parsed.type === 'task') {
       const summary = parsed.task === undefined ? parsed : (parsed.task && typeof parsed.task === 'object' && !Array.isArray(parsed.task) ? parsed.task : null);
-      if (!summary || !(summary.task_id ?? summary.id)) {
+      if (!summary || !isValidTaskId(summary.task_id ?? summary.id)) {
         lastCorruptLine = i + 1;
         corruptLines.push({ line: lastCorruptLine, message: `Invalid handoff task event at line ${lastCorruptLine}: missing task_id` });
         continue;
       }
     } else if (parsed.type === 'review') {
       const summary = parsed.review === undefined ? parsed : (parsed.review && typeof parsed.review === 'object' && !Array.isArray(parsed.review) ? parsed.review : null);
-      if (!summary || !summary.diff_sha256) {
+      if (!summary || !isValidDiffSha(summary.diff_sha256)) {
         lastCorruptLine = i + 1;
         corruptLines.push({ line: lastCorruptLine, message: `Invalid handoff review event at line ${lastCorruptLine}: missing diff_sha256` });
         continue;
       }
+    } else if (!isValidPatchShape(parsed)) {
+      lastCorruptLine = i + 1;
+      corruptLines.push({ line: lastCorruptLine, message: `Invalid handoff patch event at line ${lastCorruptLine}` });
+      continue;
     }
     lastValidLine = i + 1;
     events.push(parsed);
@@ -356,8 +382,11 @@ export function recordTaskHandoff(cwd = process.cwd(), taskSummary) {
       return { ok: false, error: 'INVALID_TASK_SUMMARY' };
     }
     const taskId = taskSummary.task_id ?? taskSummary.id;
-    if (!taskId) {
+    if (taskId === undefined || taskId === null || taskId === '') {
       return { ok: false, error: 'MISSING_TASK_ID' };
+    }
+    if (!isValidTaskId(taskId)) {
+      return { ok: false, error: 'INVALID_TASK_ID' };
     }
 
     const targetCwd = resolve(cwd || process.cwd());
@@ -384,8 +413,11 @@ export function recordReviewHandoff(cwd = process.cwd(), reviewSummary) {
       return { ok: false, error: 'INVALID_REVIEW_SUMMARY' };
     }
     const diffSha = reviewSummary.diff_sha256;
-    if (!diffSha) {
+    if (diffSha === undefined || diffSha === null || diffSha === '') {
       return { ok: false, error: 'MISSING_DIFF_SHA256' };
+    }
+    if (!isValidDiffSha(diffSha)) {
+      return { ok: false, error: 'INVALID_DIFF_SHA256' };
     }
 
     const targetCwd = resolve(cwd || process.cwd());

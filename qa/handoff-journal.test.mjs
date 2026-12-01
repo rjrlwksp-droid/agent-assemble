@@ -225,6 +225,18 @@ test('aa-resume emits structured JSON on corrupted/invalid invocations and allow
   appendFileSync(resolveHandoffPath(trailingUtf8Repo), '{"type":"task","task":{}}\n', 'utf8');
   assert.throws(() => buildResumeBundle(trailingUtf8Repo), /missing task_id/);
 
+  appendFileSync(resolveHandoffPath(trailingUtf8Repo), '{"type":"task","task":{"task_id":{}}}\n', 'utf8');
+  assert.throws(() => buildResumeBundle(trailingUtf8Repo), /task_id/);
+
+  appendFileSync(resolveHandoffPath(trailingUtf8Repo), '{"type":"review","review":{}}\n', 'utf8');
+  assert.throws(() => buildResumeBundle(trailingUtf8Repo), /missing diff_sha256/);
+
+  appendFileSync(resolveHandoffPath(trailingUtf8Repo), '{"type":"review","review":{"diff_sha256":{}}}\n', 'utf8');
+  assert.throws(() => buildResumeBundle(trailingUtf8Repo), /diff_sha256/);
+
+  assert.equal(recordTaskHandoff(trailingUtf8Repo, { task_id: {} }).ok, false);
+  assert.equal(recordReviewHandoff(trailingUtf8Repo, { diff_sha256: {} }).ok, false);
+
   const emptyBin = join(root, 'empty-bin');
   mkdirSync(emptyBin, { recursive: true });
   assert.throws(
