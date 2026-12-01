@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, rmSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { readJsonFile, writeJsonFileAtomic } from './state-store.mjs';
 
@@ -7,11 +7,46 @@ const JOURNAL_VERSION = 1;
 const MAX_RECENT_ITEMS = 15;
 const SCALAR_PATCH_KEYS = ['goal', 'note', 'last_pm_host'];
 const LIST_PATCH_KEYS = ['confirmed_requirements', 'decisions', 'next_queue'];
+const SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
+
+function sleepMs(ms) {
+  Atomics.wait(SLEEP_BUF, 0, 0, ms);
+}
+
+function withHandoffLock(handoffPath, fn, timeoutMs = 5000) {
+  const lockDir = `${handoffPath}.lock`;
+  mkdirSync(dirname(handoffPath), { recursive: true });
+  const deadline = Date.now() + timeoutMs;
+  while (true) {
+    try {
+      mkdirSync(lockDir);
+      break;
+    } catch (error) {
+      if (error?.code !== 'EEXIST') throw error;
+      try {
+        if (Date.now() - statSync(lockDir).mtimeMs > 30_000) {
+          rmSync(lockDir, { recursive: true, force: true });
+          continue;
+        }
+      } catch { /* race with unlock */ }
+      if (Date.now() >= deadline) {
+        throw new Error(`Timed out acquiring handoff lock: ${lockDir}`);
+      }
+      sleepMs(15);
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    rmSync(lockDir, { recursive: true, force: true });
+  }
+}
 
 function runGitCommand(cwd, args) {
   try {
-    return execFileSync('git', ['-C', cwd, ...args], {
+    return execFileSync('git', ['--no-optional-locks', '-C', cwd, ...args], {
       encoding: 'utf8',
+      env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' },
       stdio: ['ignore', 'pipe', 'pipe'],
       timeout: 10_000,
     }).trim();
@@ -63,15 +98,32 @@ function normalizeJournal(raw, cwd) {
 export function resolveHandoffPath(cwd = process.cwd()) {
   const targetCwd = resolve(cwd || process.cwd());
   const commonDir = runGitCommand(targetCwd, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
-  if (commonDir) {
+  if (commonDir && existsSync(commonDir)) {
     return join(commonDir, 'aa-handoff.json');
   }
-  return join(targetCwd, '.git', 'aa-handoff.json');
+  let current = targetCwd;
+  while (true) {
+    const candidate = join(current, '.git');
+    try {
+      if (existsSync(candidate) && statSync(candidate).isDirectory()) {
+        return join(candidate, 'aa-handoff.json');
+      }
+    } catch { /* ignore stat errors */ }
+    const parent = dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  throw new Error(`Not inside a git repository: ${targetCwd}`);
 }
 
 export function readHandoffJournal(cwd = process.cwd()) {
   const targetCwd = resolve(cwd || process.cwd());
-  const handoffPath = resolveHandoffPath(targetCwd);
+  let handoffPath;
+  try {
+    handoffPath = resolveHandoffPath(targetCwd);
+  } catch {
+    return createDefaultJournal(targetCwd);
+  }
   const raw = readJsonFile(handoffPath, () => createDefaultJournal(targetCwd));
   return normalizeJournal(raw, targetCwd);
 }
@@ -79,25 +131,27 @@ export function readHandoffJournal(cwd = process.cwd()) {
 export function saveHandoffJournal(cwd = process.cwd(), patch = {}) {
   const targetCwd = resolve(cwd || process.cwd());
   const handoffPath = resolveHandoffPath(targetCwd);
-  const journal = readHandoffJournal(targetCwd);
+  return withHandoffLock(handoffPath, () => {
+    const raw = readJsonFile(handoffPath, () => createDefaultJournal(targetCwd));
+    const journal = normalizeJournal(raw, targetCwd);
 
-  if (patch && typeof patch === 'object') {
-    for (const key of SCALAR_PATCH_KEYS) {
-      if (patch[key] !== undefined) {
-        journal[key] = patch[key] === null ? null : String(patch[key]);
+    if (patch && typeof patch === 'object') {
+      for (const key of SCALAR_PATCH_KEYS) {
+        if (patch[key] !== undefined) {
+          journal[key] = patch[key] === null ? null : String(patch[key]);
+        }
+      }
+      for (const key of LIST_PATCH_KEYS) {
+        if (patch[key] !== undefined) {
+          journal[key] = Array.isArray(patch[key]) ? [...patch[key]] : [];
+        }
       }
     }
-    for (const key of LIST_PATCH_KEYS) {
-      if (patch[key] !== undefined) {
-        journal[key] = Array.isArray(patch[key]) ? [...patch[key]] : [];
-      }
-    }
-  }
 
-  journal.updated_at = new Date().toISOString();
-  mkdirSync(dirname(handoffPath), { recursive: true });
-  writeJsonFileAtomic(handoffPath, journal);
-  return { ok: true, handoff_path: handoffPath, journal };
+    journal.updated_at = new Date().toISOString();
+    writeJsonFileAtomic(handoffPath, journal);
+    return { ok: true, handoff_path: handoffPath, journal };
+  });
 }
 
 function upsertBounded(list, keyField, keyValue, entry, limit = MAX_RECENT_ITEMS) {
@@ -183,22 +237,23 @@ export function recordTaskHandoff(cwd = process.cwd(), taskSummary) {
 
     const targetCwd = resolve(cwd || process.cwd());
     const handoffPath = resolveHandoffPath(targetCwd);
-    const journal = readHandoffJournal(targetCwd);
-    const now = new Date().toISOString();
+    return withHandoffLock(handoffPath, () => {
+      const journal = normalizeJournal(readJsonFile(handoffPath, () => createDefaultJournal(targetCwd)), targetCwd);
+      const now = new Date().toISOString();
 
-    const entry = {
-      ...taskSummary,
-      task_id: taskId,
-      recorded_at: taskSummary.recorded_at || now,
-    };
+      const entry = {
+        ...taskSummary,
+        task_id: taskId,
+        recorded_at: taskSummary.recorded_at || now,
+      };
 
-    journal.recent_tasks = upsertBounded(journal.recent_tasks, 'task_id', taskId, entry);
-    journal.open_worktrees = updateOpenWorktrees(journal.open_worktrees, taskSummary, taskId, now);
-    journal.updated_at = now;
+      journal.recent_tasks = upsertBounded(journal.recent_tasks, 'task_id', taskId, entry);
+      journal.open_worktrees = updateOpenWorktrees(journal.open_worktrees, taskSummary, taskId, now);
+      journal.updated_at = now;
 
-    mkdirSync(dirname(handoffPath), { recursive: true });
-    writeJsonFileAtomic(handoffPath, journal);
-    return { ok: true, handoff_path: handoffPath, journal };
+      writeJsonFileAtomic(handoffPath, journal);
+      return { ok: true, handoff_path: handoffPath, journal };
+    });
   } catch (error) {
     return { ok: false, error: error?.message || String(error) };
   }
@@ -216,21 +271,22 @@ export function recordReviewHandoff(cwd = process.cwd(), reviewSummary) {
 
     const targetCwd = resolve(cwd || process.cwd());
     const handoffPath = resolveHandoffPath(targetCwd);
-    const journal = readHandoffJournal(targetCwd);
-    const now = new Date().toISOString();
+    return withHandoffLock(handoffPath, () => {
+      const journal = normalizeJournal(readJsonFile(handoffPath, () => createDefaultJournal(targetCwd)), targetCwd);
+      const now = new Date().toISOString();
 
-    const entry = {
-      ...reviewSummary,
-      diff_sha256: diffSha,
-      recorded_at: reviewSummary.recorded_at || now,
-    };
+      const entry = {
+        ...reviewSummary,
+        diff_sha256: diffSha,
+        recorded_at: reviewSummary.recorded_at || now,
+      };
 
-    journal.recent_reviews = upsertBounded(journal.recent_reviews, 'diff_sha256', diffSha, entry);
-    journal.updated_at = now;
+      journal.recent_reviews = upsertBounded(journal.recent_reviews, 'diff_sha256', diffSha, entry);
+      journal.updated_at = now;
 
-    mkdirSync(dirname(handoffPath), { recursive: true });
-    writeJsonFileAtomic(handoffPath, journal);
-    return { ok: true, handoff_path: handoffPath, journal };
+      writeJsonFileAtomic(handoffPath, journal);
+      return { ok: true, handoff_path: handoffPath, journal };
+    });
   } catch (error) {
     return { ok: false, error: error?.message || String(error) };
   }
@@ -241,8 +297,9 @@ function readGitState(cwd) {
   const branch = runGitCommand(cwd, ['rev-parse', '--abbrev-ref', 'HEAD']);
   let dirtyFiles = 0;
   try {
-    const statusRaw = execFileSync('git', ['-C', cwd, 'status', '--porcelain'], {
+    const statusRaw = execFileSync('git', ['--no-optional-locks', '-C', cwd, 'status', '--porcelain'], {
       encoding: 'utf8',
+      env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' },
       stdio: ['ignore', 'pipe', 'pipe'],
       timeout: 10_000,
     });

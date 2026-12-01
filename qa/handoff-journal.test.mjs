@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
@@ -13,6 +13,7 @@ import {
   resolveHandoffPath,
   saveHandoffJournal,
 } from '../core/handoff-journal.mjs';
+import { resolveLaunchCommand } from '../bridge/tools/aa-resume.mjs';
 
 const RESUME_CLI_PATH = resolve(import.meta.dirname, '..', 'bridge', 'tools', 'aa-resume.mjs');
 
@@ -126,18 +127,17 @@ test('recordTaskHandoff upserts by task_id, caps at 15, tracks open_worktrees, a
   assert.equal(journal.open_worktrees.some((wt) => wt.task_id === 'task-10'), false);
   assert.equal(journal.open_worktrees.some((wt) => wt.task_id === 'task-18'), true);
 
-  // Best-effort on IO failure: read-only .git dir must not throw
-  const roDir = join(root, 'ro-non-git');
-  mkdirSync(join(roDir, '.git'), { recursive: true });
-  chmodSync(join(roDir, '.git'), 0o555);
-  try {
-    assert.doesNotThrow(() => {
-      const failed = recordTaskHandoff(roDir, { task_id: 'task-err', status: 'failed' });
-      assert.equal(failed.ok, false);
-    });
-  } finally {
-    chmodSync(join(roDir, '.git'), 0o755);
-  }
+  // Best-effort on IO failure: directory collision at aa-handoff.json & non-git dir must not throw
+  const blockedDir = join(root, 'blocked-task-repo');
+  mkdirSync(join(blockedDir, '.git', 'aa-handoff.json'), { recursive: true });
+  assert.doesNotThrow(() => {
+    const failed = recordTaskHandoff(blockedDir, { task_id: 'task-err', status: 'failed' });
+    assert.equal(failed.ok, false);
+  });
+  const nonGitDir = join(root, 'non-git-dir');
+  mkdirSync(nonGitDir, { recursive: true });
+  assert.throws(() => resolveHandoffPath(nonGitDir), /Not inside a git repository/);
+  assert.equal(existsSync(join(nonGitDir, '.git')), false);
 });
 
 test('recordReviewHandoff upserts by diff_sha256, caps at 15, and is best-effort on IO error', (t) => {
@@ -164,17 +164,32 @@ test('recordReviewHandoff upserts by diff_sha256, caps at 15, and is best-effort
   assert.equal(journal.recent_reviews[0].verdict, 'REVISE');
   assert.equal(journal.recent_reviews.some((r) => r.diff_sha256 === 'sha-1'), false);
 
-  const roDir = join(root, 'ro-review');
-  mkdirSync(join(roDir, '.git'), { recursive: true });
-  chmodSync(join(roDir, '.git'), 0o555);
-  try {
-    assert.doesNotThrow(() => {
-      const failed = recordReviewHandoff(roDir, { diff_sha256: 'sha-err', verdict: 'FAIL' });
-      assert.equal(failed.ok, false);
-    });
-  } finally {
-    chmodSync(join(roDir, '.git'), 0o755);
-  }
+  const blockedDir = join(root, 'blocked-review-repo');
+  mkdirSync(join(blockedDir, '.git', 'aa-handoff.json'), { recursive: true });
+  assert.doesNotThrow(() => {
+    const failed = recordReviewHandoff(blockedDir, { diff_sha256: 'sha-err', verdict: 'FAIL' });
+    assert.equal(failed.ok, false);
+  });
+});
+
+test('aa-resume emits structured JSON on corrupted journal and resolves Windows .cmd launchers', (t) => {
+  const { root, repo } = createTempGitRepo(t);
+  writeFileSync(resolveHandoffPath(repo), '{corrupted', 'utf8');
+  const res = spawnSync(process.execPath, [RESUME_CLI_PATH, '--cwd', repo, '--json'], { encoding: 'utf8', timeout: 10_000 });
+  assert.equal(res.status, 1);
+  const payload = JSON.parse(res.stdout);
+  assert.equal(payload.ok, false);
+  assert.ok(payload.error);
+
+  const fakeBin = join(root, 'bin');
+  mkdirSync(fakeBin, { recursive: true });
+  writeFileSync(join(fakeBin, 'codex.cmd'), '@echo off\r\n', 'utf8');
+  const resolved = resolveLaunchCommand('codex', ['hello'], 'win32', fakeBin);
+  assert.match(resolved.command, /cmd\.exe$/i);
+  assert.equal(resolved.args[0], '/d');
+  assert.equal(resolved.args[1], '/c');
+  assert.ok(resolved.args[2].endsWith('codex.cmd'));
+  assert.equal(resolved.args[3], 'hello');
 });
 
 test('buildResumeBundle and aa-resume CLI (--json and --launch codex|claude|agy --dry-run)', (t) => {

@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { delimiter, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildResumeBundle } from '../../core/handoff-journal.mjs';
 
@@ -55,6 +55,20 @@ export function parseArgs(argv) {
   return parsed;
 }
 
+export function resolveLaunchCommand(bin, args, platform = process.platform, envPath = process.env.PATH || '') {
+  if (platform !== 'win32') return { command: bin, args };
+  const dirs = envPath.split(delimiter).filter(Boolean);
+  for (const ext of ['.exe', '.cmd', '.bat']) {
+    for (const dir of dirs) {
+      const candidate = join(dir, `${bin}${ext}`);
+      if (!existsSync(candidate)) continue;
+      if (ext === '.exe') return { command: candidate, args };
+      return { command: process.env.ComSpec || 'cmd.exe', args: ['/d', '/c', candidate, ...args] };
+    }
+  }
+  return { command: bin, args };
+}
+
 export function buildLaunchSpec(cli, prompt) {
   const builder = CLI_BUILDERS[cli];
   if (!builder) {
@@ -82,7 +96,16 @@ export function main(argv = process.argv.slice(2)) {
     return errPayload;
   }
 
-  const bundle = buildResumeBundle(opts.cwd);
+  let bundle;
+  try {
+    bundle = buildResumeBundle(opts.cwd);
+  } catch (error) {
+    const errPayload = { ok: false, error: error?.message || String(error) };
+    if (opts.json || opts.dryRun) console.log(JSON.stringify(errPayload));
+    else console.error(errPayload.error);
+    process.exitCode = 1;
+    return errPayload;
+  }
 
   if (!opts.launch) {
     if (opts.json) {
@@ -117,7 +140,8 @@ export function main(argv = process.argv.slice(2)) {
     return dryPayload;
   }
 
-  const child = spawnSync(spec.bin, spec.args, {
+  const resolved = resolveLaunchCommand(spec.bin, spec.args);
+  const child = spawnSync(resolved.command, resolved.args, {
     cwd: opts.cwd,
     stdio: 'inherit',
   });
@@ -130,15 +154,17 @@ export function main(argv = process.argv.slice(2)) {
     return errPayload;
   }
 
-  process.exitCode = child.status ?? 0;
+  const exitCode = child.status !== null ? child.status : (child.signal ? 1 : 0);
+  process.exitCode = exitCode;
   return {
-    ok: (child.status ?? 0) === 0,
+    ok: exitCode === 0,
     cli: opts.launch,
     bin: spec.bin,
     args: spec.args,
     cwd: opts.cwd,
     handoff_path: bundle.handoff_path,
-    status: child.status ?? 0,
+    status: exitCode,
+    ...(child.signal ? { signal: child.signal } : {}),
   };
 }
 
