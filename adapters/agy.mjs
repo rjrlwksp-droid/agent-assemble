@@ -377,7 +377,12 @@ export function parseAgyStreamJson(rawStdout) {
       ? result.response : deltas.join('');
   }
   const rawErr = typeof result?.error === 'string' ? result.error : (result?.error?.message || (result?.error ? JSON.stringify(result.error) : terminalStatus));
-  const errorText = terminalStatus && terminalStatus !== 'SUCCESS' ? `ERROR: ${rawErr}` : null;
+  const hasFinalResponse = Boolean(structuredOutput && typeof structuredOutput === 'object')
+    || (typeof result?.response === 'string' && result.response.trim().length > 0);
+  let errorText = terminalStatus && terminalStatus !== 'SUCCESS' ? `ERROR: ${rawErr}` : null;
+  if (!errorText && !hasFinalResponse && Array.isArray(result?.denied_actions) && result.denied_actions.length > 0) {
+    errorText = `ERROR: agy headless permission denied (${result.denied_actions.map(denial => denial?.action || denial?.display_name || 'tool').join(', ')})`;
+  }
   return { recognized, conversationId, stepCount, terminalStatus, structuredOutput, responseText, errorText, usage };
 }
 
@@ -469,19 +474,46 @@ export function buildAgyArgv(tier, prompt, worktree, options = {}) {
   }
   const targetDir = isWslTier(tier) ? toWslPath(worktree) : worktree;
   const args = [];
-  if (options.reviewMode || options.mode === 'plan') {
+  const isPlan = options.mode === 'plan';
+  const headlessReview = options.reviewMode === true && !isPlan;
+  if (isPlan) {
     args.push('--mode', 'plan', '--sandbox');
   } else {
-    args.push(options.sandbox === true ? '--sandbox' : '--dangerously-skip-permissions');
+    if (headlessReview) args.push('--dangerously-skip-permissions', '--sandbox');
+    else args.push(options.sandbox === true ? '--sandbox' : '--dangerously-skip-permissions');
     if (options.mode) args.push('--mode', options.mode);
   }
-  if (options.disableSlashCommands === true) args.push('--disable-slash-commands');
+  if ((options.disableSlashCommands ?? headlessReview) === true) args.push('--disable-slash-commands');
   if (options.outputFormat) args.push('--output-format', String(options.outputFormat));
   if (options.jsonSchema != null) {
     args.push('--json-schema', typeof options.jsonSchema === 'string' ? options.jsonSchema : JSON.stringify(options.jsonSchema));
   }
-  if (options.settings != null) {
-    args.push('--settings', typeof options.settings === 'string' ? options.settings : JSON.stringify(options.settings));
+  let settings = options.settings;
+  if (headlessReview) {
+    let inlineSettings = settings ?? {};
+    if (typeof settings === 'string') {
+      try {
+        inlineSettings = JSON.parse(settings);
+      } catch {
+        inlineSettings = null;
+      }
+    }
+    if (inlineSettings && typeof inlineSettings === 'object' && !Array.isArray(inlineSettings)) {
+      const permissions = inlineSettings.permissions;
+      settings = {
+        ...inlineSettings,
+        permissions: {
+          ...permissions,
+          deny: [...new Set([
+            ...(Array.isArray(permissions?.deny) ? permissions.deny : []),
+            'write_file', 'edit_file', 'write_to_file', 'replace_file_content', 'multi_replace_file_content', 'notebook_edit',
+          ])],
+        },
+      };
+    }
+  }
+  if (settings != null) {
+    args.push('--settings', typeof settings === 'string' ? settings : JSON.stringify(settings));
   }
   args.push(
     '--add-dir', targetDir,
@@ -536,14 +568,16 @@ export async function dispatchAgy(tier, task, cwd, sessionId, computeDiff, optio
   const wslDistro = tier.wsl_distro || process.env.AA_WSL_DISTRO || 'Ubuntu-24.04';
   const wslBin = tier.wsl_agy_bin || process.env.AA_WSL_AGY_BIN || '/home/ubuntu/.local/bin/agy';
   const reviewMode = options.reviewMode === true;
-  const mode = options.mode;
+  const mode = options.mode ?? null;
   const outputFormat = options.outputFormat ?? 'stream-json';
   const allowUncapped = (options.allowUncappedEffort ?? tier.allow_uncapped_effort) === true;
   const argvOptions = {
     ...options,
+    mode,
     reviewMode,
     outputFormat,
-    disableSlashCommands: options.disableSlashCommands ?? !(reviewMode || mode === 'plan'),
+    disableSlashCommands: options.disableSlashCommands ?? !(mode === 'plan'),
+    sandbox: options.sandbox ?? (reviewMode || mode === 'plan'),
     settings: options.settings ?? ((tier.api_key_env || tier.model_provider === 'gemini') ? { modelProvider: 'gemini' } : null),
     allowUncappedEffort: allowUncapped,
   };
@@ -674,7 +708,7 @@ export async function dispatchAgy(tier, task, cwd, sessionId, computeDiff, optio
       ...normResult,
       stdout: parsed.responseText,
       stderr: parsed.errorText ? [normResult.stderr, parsed.errorText].filter(Boolean).join('\n') : normResult.stderr,
-      code: parsed.terminalStatus && parsed.terminalStatus !== 'SUCCESS' && normResult.code === 0 ? 1 : normResult.code,
+      code: parsed.errorText && normResult.code === 0 ? 1 : normResult.code,
     };
   }
   const verdict = classifyAgy(normResult, diffInfo, { reviewMode });

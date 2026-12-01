@@ -17,17 +17,31 @@ test('agy argv preserves legacy permissions, flag order and effort cap', () => {
 
 test('agy review and explicit plan use sandbox permissions and preserve schema/settings', () => {
   const schema = { type: 'object' };
-  const settings = { modelProvider: 'gemini' };
+  const settings = { modelProvider: 'gemini', permissions: { allow: ['run_command'], deny: ['custom_tool'] } };
+  const reviewSettings = {
+    ...settings,
+    permissions: {
+      ...settings.permissions,
+      deny: ['custom_tool', 'write_file', 'edit_file', 'write_to_file', 'replace_file_content', 'multi_replace_file_content', 'notebook_edit'],
+    },
+  };
   assert.deepEqual(buildAgyArgv(tier, prompt, worktree, {
     reviewMode: true, outputFormat: 'stream-json', jsonSchema: schema, settings, allowUncappedEffort: true,
   }), [
-    '--mode', 'plan', '--sandbox', '--output-format', 'stream-json',
-    '--json-schema', JSON.stringify(schema), '--settings', JSON.stringify(settings),
+    '--dangerously-skip-permissions', '--sandbox', '--disable-slash-commands', '--output-format', 'stream-json',
+    '--json-schema', JSON.stringify(schema), '--settings', JSON.stringify(reviewSettings),
     ...commonArgs, '--effort', 'high',
   ]);
-  assert.deepEqual(buildAgyArgv(tier, prompt, worktree, { mode: 'plan' }), [
+  assert.deepEqual(buildAgyArgv(tier, prompt, worktree, { reviewMode: true, mode: 'plan' }), [
     '--mode', 'plan', '--sandbox', ...commonArgs, '--effort', 'medium',
   ]);
+  for (const [input, expected] of [
+    [JSON.stringify(settings), JSON.stringify(reviewSettings)],
+    ['/tmp/custom-settings.json', '/tmp/custom-settings.json'],
+  ]) {
+    const args = buildAgyArgv(tier, prompt, worktree, { reviewMode: true, settings: input });
+    assert.equal(args[args.indexOf('--settings') + 1], expected);
+  }
   assert.deepEqual(buildAgyArgv(tier, prompt, worktree, {
     sandbox: true, disableSlashCommands: true, outputFormat: 'text', jsonSchema: 'schema', settings: 'settings',
   }), [
@@ -104,6 +118,17 @@ test('agy projects non-success terminal statuses as errors', () => {
     assert.equal(parseAgyStreamJson(ndjson({ event: 'result', result })).errorText, expected);
   }
   assert.equal(parseAgyStreamJson(ndjson({ event: 'result', result: { status: 'ERROR' } })).errorText, 'ERROR: ERROR');
+});
+
+test('agy reports headless denials without a final response, even after streaming text', () => {
+  const result = { status: 'SUCCESS', response: '', denied_actions: [{ action: 'command', display_name: 'Bash' }] };
+  const update = { event: 'step_update', text_delta: 'Checking...' };
+  const parsed = parseAgyStreamJson(ndjson(update, { event: 'result', result }));
+  assert.equal(parsed.responseText, 'Checking...');
+  assert.equal(parsed.errorText, 'ERROR: agy headless permission denied (command)');
+  assert.equal(parseAgyStreamJson(ndjson({ event: 'result', result })).errorText, parsed.errorText);
+  assert.equal(parseAgyStreamJson(ndjson(update, { event: 'result', result: { ...result, response: '  ' } })).errorText, parsed.errorText);
+  assert.equal(parseAgyStreamJson(ndjson(update, { event: 'result', result: { ...result, response: 'Done' } })).errorText, null);
 });
 
 test('agy review exit 0 with output succeeds without diff or sentinel, but timeout wins', () => {
