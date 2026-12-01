@@ -282,20 +282,28 @@ export function resolveHandoffPath(cwd = process.cwd()) {
   throw new Error(`Not inside a git repository: ${targetCwd}`);
 }
 
-export function readHandoffJournal(cwd = process.cwd(), { strict = false } = {}) {
-  const targetCwd = resolve(cwd || process.cwd());
-  let handoffPath;
-  try {
-    handoffPath = resolveHandoffPath(targetCwd);
-  } catch {
-    return createDefaultJournal(targetCwd);
-  }
+function readHandoffJournalAtPath(handoffPath, targetCwd, { strict = false } = {}) {
   const { events, corruptLines } = readJournalEvents(handoffPath, { strict });
   const journal = foldEventsToJournal(events, targetCwd);
   if (corruptLines.length > 0) {
     journal.corrupt_lines = corruptLines;
   }
   return journal;
+}
+
+export function readHandoffJournal(cwd = process.cwd(), { strict = false } = {}) {
+  const targetCwd = resolve(cwd || process.cwd());
+  let handoffPath;
+  if (strict) {
+    handoffPath = resolveHandoffPath(targetCwd);
+  } else {
+    try {
+      handoffPath = resolveHandoffPath(targetCwd);
+    } catch {
+      return createDefaultJournal(targetCwd);
+    }
+  }
+  return readHandoffJournalAtPath(handoffPath, targetCwd, { strict });
 }
 
 function appendAndVerifyEvent(handoffPath, targetCwd, event) {
@@ -618,7 +626,7 @@ function formatResumePrompt({ handoff_path, journal, git, agents_summary }) {
 export function buildResumeBundle(cwd = process.cwd(), { agentsRoster = null } = {}) {
   const targetCwd = resolve(cwd || process.cwd());
   const handoff_path = resolveHandoffPath(targetCwd);
-  const journal = readHandoffJournal(targetCwd, { strict: true });
+  const journal = readHandoffJournalAtPath(handoff_path, targetCwd, { strict: true });
   const git = readGitState(targetCwd);
   const agents_summary = summarizeAgentsRoster(agentsRoster);
   const resume_prompt = formatResumePrompt({ handoff_path, journal, git, agents_summary });

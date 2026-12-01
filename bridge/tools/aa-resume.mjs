@@ -119,7 +119,7 @@ export function main(argv = process.argv.slice(2), { buildBundle = buildResumeBu
 
   if (!opts.launch) {
     try {
-      if (opts.json) {
+      if (opts.json || opts.dryRun) {
         console.log(JSON.stringify(bundle, null, 2));
       } else {
         console.log(bundle.resume_prompt);

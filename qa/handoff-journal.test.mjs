@@ -139,6 +139,7 @@ test('recordTaskHandoff upserts by task_id, caps at 15, tracks open_worktrees, a
   const nonGitDir = join(root, 'non-git-dir');
   mkdirSync(join(nonGitDir, '.git'), { recursive: true });
   assert.throws(() => resolveHandoffPath(nonGitDir), /Not inside a git repository/);
+  assert.throws(() => readHandoffJournal(nonGitDir, { strict: true }), /Not inside a git repository/);
 });
 
 test('recordReviewHandoff upserts by diff_sha256, caps at 15, and is best-effort on IO error', (t) => {
@@ -495,7 +496,7 @@ test('buildResumeBundle and aa-resume CLI (--json and --launch codex|claude|agy 
   assert.match(textOut, /\[AA PM 인수인계 \/ Resume Handoff\]/);
   assert.match(textOut, /Resume PM session seamlessly/);
 
-  // CLI: --json prints full bundle
+  // CLI: --json prints full bundle, and standalone --dry-run also emits structured JSON
   const jsonOut = execFileSync(process.execPath, [RESUME_CLI_PATH, '--cwd', repo, '--json'], {
     encoding: 'utf8',
     timeout: 10_000,
@@ -508,6 +509,12 @@ test('buildResumeBundle and aa-resume CLI (--json and --launch codex|claude|agy 
   assert.equal(parsedJson.git.dirty_files, 0);
   assert.equal(parsedJson.journal.goal, 'Resume PM session seamlessly');
   assert.ok(parsedJson.resume_prompt.includes('Resume PM session seamlessly'));
+
+  const dryStandaloneOut = execFileSync(process.execPath, [RESUME_CLI_PATH, '--cwd', repo, '--dry-run'], {
+    encoding: 'utf8',
+    timeout: 10_000,
+  });
+  assert.equal(JSON.parse(dryStandaloneOut).ok, true);
 
   // CLI: --launch codex|claude|agy --dry-run
   for (const [cli, expectedArgs] of [
