@@ -245,7 +245,7 @@ export async function runPty(bin, args, { cwd, env, wallMs, idleMs, watchDir }) 
 // DEAD/QUOTA regex. This prevents the agent's own task content (which may
 // legitimately discuss "auth", "403", "rate limit", etc.) from triggering
 // spurious failover — an actual past production bug.
-export function classifyAgy(result, diffInfo) {
+export function classifyAgy(result, diffInfo, options = {}) {
   // 1. TIMEOUT wins unconditionally.
   if (result.timedOut || result.idleTimedOut) {
     return {
@@ -257,6 +257,9 @@ export function classifyAgy(result, diffInfo) {
 
   // 2. Positive success signal — checked BEFORE broad substring scans.
   const exitOk = result.code === 0;
+  if (options.reviewMode === true && exitOk && stripAnsi(result.stdout).trim().length > 0) {
+    return { verdict: 'OK', reason: 'agy review exit 0 with output', reset_hint: null };
+  }
   const hasResultOk = /RESULT_OK::/.test(stripAnsi(result.stdout));
   const hasDiff = (diffInfo?.files?.length ?? 0) > 0;
   if (exitOk && (hasResultOk || hasDiff)) {
@@ -331,7 +334,59 @@ export async function createWorktree(cwd, sessionId, tierId) {
   });
 }
 
-export function normalizeAgyEffort(effort) {
+export function parseAgyStreamJson(rawStdout) {
+  let recognized = false;
+  let conversationId = null;
+  let stepCount = 0;
+  let result = null;
+  const deltas = [];
+  for (const line of stripAnsi(rawStdout).split('\n')) {
+    if (!line.trim()) continue;
+    let entry;
+    try { entry = JSON.parse(line); } catch { continue; }
+    switch (entry?.event) {
+      case 'init':
+        conversationId = entry.conversation_id ?? conversationId;
+        break;
+      case 'step_update': {
+        stepCount++;
+        const delta = entry.text_delta ?? entry.step?.text_delta ?? entry.step_update?.text_delta;
+        if (typeof delta === 'string') deltas.push(delta);
+        break;
+      }
+      case 'result':
+        result = entry.result;
+        break;
+      default:
+        continue;
+    }
+    recognized = true;
+  }
+
+  const terminalStatus = result?.status || null;
+  const structuredOutput = result?.structured_output || null;
+  const usage = result?.usage || null;
+  let responseText;
+  if (structuredOutput && typeof structuredOutput === 'object') {
+    const { findings, summary, verdict } = structuredOutput;
+    responseText = Array.isArray(findings)
+      ? `${summary ? summary + '\n' : ''}REVIEW_FINDINGS_JSON: ${JSON.stringify({ findings })}\n${verdict || ''}`.trim()
+      : JSON.stringify(structuredOutput);
+  } else {
+    responseText = typeof result?.response === 'string' && result.response.length > 0
+      ? result.response : deltas.join('');
+  }
+  const rawErr = typeof result?.error === 'string' ? result.error : (result?.error?.message || (result?.error ? JSON.stringify(result.error) : terminalStatus));
+  const errorText = terminalStatus && terminalStatus !== 'SUCCESS' ? `ERROR: ${rawErr}` : null;
+  return { recognized, conversationId, stepCount, terminalStatus, structuredOutput, responseText, errorText, usage };
+}
+
+export function normalizeAgyEffort(effort, { allowUncapped = false } = {}) {
+  if (allowUncapped === true) {
+    const normalized = String(effort).toLowerCase();
+    if (normalized === 'med') return 'medium';
+    return ['low', 'medium', 'high', 'xhigh', 'max'].includes(normalized) ? normalized : undefined;
+  }
   try {
     const capped = capEffort(effort, 'medium');
     return ['low', 'medium'].includes(capped) ? capped : undefined;
@@ -405,24 +460,43 @@ export function isWslTier(tier) {
   return String(tier?.transport || '').trim().toLowerCase() === 'wsl';
 }
 
-export function buildAgyArgv(tier, prompt, worktree) {
+export function buildAgyArgv(tier, prompt, worktree, options = {}) {
+  const allowUncapped = options.allowUncappedEffort === true;
   const hasEffort = tier.effort != null && tier.effort !== '';
-  const normEffort = hasEffort ? normalizeAgyEffort(tier.effort) : null;
+  const normEffort = hasEffort ? normalizeAgyEffort(tier.effort, { allowUncapped }) : null;
   if (hasEffort && normEffort === undefined) {
-    throw new Error(`Invalid AGY effort '${tier.effort}'. Must be low, medium, or high.`);
+    throw new Error(invalidAgyEffortMessage(tier.effort, allowUncapped));
   }
   const targetDir = isWslTier(tier) ? toWslPath(worktree) : worktree;
-  const args = [
-    '--dangerously-skip-permissions',
+  const args = [];
+  if (options.reviewMode || options.mode === 'plan') {
+    args.push('--mode', 'plan', '--sandbox');
+  } else {
+    args.push(options.sandbox === true ? '--sandbox' : '--dangerously-skip-permissions');
+    if (options.mode) args.push('--mode', options.mode);
+  }
+  if (options.disableSlashCommands === true) args.push('--disable-slash-commands');
+  if (options.outputFormat) args.push('--output-format', String(options.outputFormat));
+  if (options.jsonSchema != null) {
+    args.push('--json-schema', typeof options.jsonSchema === 'string' ? options.jsonSchema : JSON.stringify(options.jsonSchema));
+  }
+  if (options.settings != null) {
+    args.push('--settings', typeof options.settings === 'string' ? options.settings : JSON.stringify(options.settings));
+  }
+  args.push(
     '--add-dir', targetDir,
     '--model', tier.cliModel,
     '--print-timeout', AGY_PRINT_TIMEOUT,
     '-p', prompt,
-  ];
+  );
   if (normEffort && supportsAgyEffort(tier.cliModel)) {
     args.push('--effort', normEffort);
   }
   return args;
+}
+
+function invalidAgyEffortMessage(effort, allowUncapped) {
+  return `Invalid AGY effort '${effort}'. Must be ${allowUncapped ? 'low, medium, med, high, xhigh, or max' : 'low, medium, or high'}.`;
 }
 
 // ─── dispatchAgy ────────────────────────────────────────────────────────────
@@ -461,6 +535,18 @@ export async function dispatchAgy(tier, task, cwd, sessionId, computeDiff, optio
   const useWsl = isWslTier(tier);
   const wslDistro = tier.wsl_distro || process.env.AA_WSL_DISTRO || 'Ubuntu-24.04';
   const wslBin = tier.wsl_agy_bin || process.env.AA_WSL_AGY_BIN || '/home/ubuntu/.local/bin/agy';
+  const reviewMode = options.reviewMode === true;
+  const mode = options.mode;
+  const outputFormat = options.outputFormat ?? 'stream-json';
+  const allowUncapped = (options.allowUncappedEffort ?? tier.allow_uncapped_effort) === true;
+  const argvOptions = {
+    ...options,
+    reviewMode,
+    outputFormat,
+    disableSlashCommands: options.disableSlashCommands ?? !(reviewMode || mode === 'plan'),
+    settings: options.settings ?? ((tier.api_key_env || tier.model_provider === 'gemini') ? { modelProvider: 'gemini' } : null),
+    allowUncappedEffort: allowUncapped,
+  };
 
   if (useWsl) {
     const probe = await runProc('wsl.exe', ['-d', wslDistro, '-u', 'ubuntu', '-e', 'test', '-x', wslBin], {
@@ -497,9 +583,9 @@ export async function dispatchAgy(tier, task, cwd, sessionId, computeDiff, optio
   }
 
   if (tier.effort != null && tier.effort !== '') {
-    const normEffort = normalizeAgyEffort(tier.effort);
+    const normEffort = normalizeAgyEffort(tier.effort, { allowUncapped });
     if (normEffort === undefined) {
-      const errMsg = `Invalid AGY effort '${tier.effort}'. Must be low, medium, or high.`;
+      const errMsg = invalidAgyEffortMessage(tier.effort, allowUncapped);
       return {
         result: { code: -1, stdout: '', stderr: errMsg, timedOut: false, idleTimedOut: false, ms: 0 },
         worktree: null,
@@ -548,20 +634,29 @@ export async function dispatchAgy(tier, task, cwd, sessionId, computeDiff, optio
     task,
     '',
     `Work only inside this workspace: ${workspaceForPrompt}`,
-    `When finished, include RESULT_OK::${sessionId} in your final response.`,
+    ...(reviewMode ? [] : [`When finished, include RESULT_OK::${sessionId} in your final response.`]),
   ].join('\n');
 
-  const args = buildAgyArgv(resolvedTier, prompt, worktree);
-  const normEffort = (tier.effort != null && tier.effort !== '') ? normalizeAgyEffort(tier.effort) : null;
-  const effectiveEffort = args.includes('--effort') ? normEffort : null;
+  const args = buildAgyArgv(resolvedTier, prompt, worktree, argvOptions);
+  const effectiveEffort = args.at(-2) === '--effort' ? args.at(-1) : null;
 
   log(`dispatch ${tier.id} via ${useWsl ? `wsl(${wslDistro}:${wslBin})` : 'agy'} --model ${resolvedTier.cliModel}${modelResolution.source !== 'literal' ? ` (alias ${tier.cliModel} -> ${modelResolution.source}${modelResolution.stale ? '/stale' : ''})` : ''}${effectiveEffort ? ` --effort ${effectiveEffort}` : ''}`);
 
   const spawnBin = useWsl ? 'wsl.exe' : AGY_BIN;
   const spawnArgs = useWsl ? buildWslSpawnArgs({ wslDistro, worktree, wslBin, agyArgs: args, wallMs: options.wallMs }) : args;
-  const spawnEnv = useWsl ? process.env : agyEnv();
+  const spawnEnv = useWsl ? { ...process.env } : agyEnv();
+  const apiKey = tier.api_key_env ? process.env[tier.api_key_env] : undefined;
+  if (apiKey) {
+    spawnEnv.GEMINI_API_KEY = apiKey;
+    if (useWsl) {
+      const entries = (spawnEnv.WSLENV || '').split(':')
+        .filter(entry => entry && !/^GEMINI_API_KEY(?:\/|$)/i.test(entry));
+      spawnEnv.WSLENV = [...entries, 'GEMINI_API_KEY/u'].join(':');
+    }
+  }
 
-  const result = await runPty(spawnBin, spawnArgs, {
+  const run = outputFormat === 'text' ? runPty : runProc;
+  const result = await run(spawnBin, spawnArgs, {
     cwd: worktree,
     env: spawnEnv,
     wallMs: useWsl ? computeWslHostWallMs(options.wallMs) : (options.wallMs ?? 900_000),
@@ -572,8 +667,17 @@ export async function dispatchAgy(tier, task, cwd, sessionId, computeDiff, optio
   let diffInfo = { diff: '', files: [] };
   try { diffInfo = await computeDiff(worktree); } catch (err) { log(`diff failed: ${err.message}`); }
 
-  const normResult = normalizeWslResult(result, useWsl, options.wallMs);
-  const verdict = classifyAgy(normResult, diffInfo);
+  let normResult = normalizeWslResult(result, useWsl, options.wallMs);
+  const parsed = outputFormat === 'stream-json' ? parseAgyStreamJson(normResult.stdout) : null;
+  if (parsed?.recognized) {
+    normResult = {
+      ...normResult,
+      stdout: parsed.responseText,
+      stderr: parsed.errorText ? [normResult.stderr, parsed.errorText].filter(Boolean).join('\n') : normResult.stderr,
+      code: parsed.terminalStatus && parsed.terminalStatus !== 'SUCCESS' && normResult.code === 0 ? 1 : normResult.code,
+    };
+  }
+  const verdict = classifyAgy(normResult, diffInfo, { reviewMode });
   const clean = stripAnsi(`${result.stdout}\n${result.stderr}`);
 
   return {
@@ -587,5 +691,12 @@ export async function dispatchAgy(tier, task, cwd, sessionId, computeDiff, optio
     requested_effort: tier.effort ?? null,
     effective_effort: effectiveEffort,
     model_resolution: modelResolution,
+    stream_meta: parsed?.recognized ? {
+      conversation_id: parsed.conversationId,
+      step_count: parsed.stepCount,
+      terminal_status: parsed.terminalStatus,
+      usage: parsed.usage,
+    } : null,
+    review_adapter: reviewMode ? 'agy-plan-sandbox' : undefined,
   };
 }
