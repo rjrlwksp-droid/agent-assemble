@@ -35,7 +35,7 @@ export function parseArgs(argv) {
       continue;
     }
     if (arg === '--cwd') {
-      if (i + 1 >= argv.length || argv[i + 1].startsWith('--')) throw new Error('Missing value for --cwd');
+      if (i + 1 >= argv.length || !argv[i + 1] || argv[i + 1].startsWith('--')) throw new Error('Missing value for --cwd');
       parsed.cwd = argv[i + 1];
       i += 1;
       continue;
@@ -47,7 +47,7 @@ export function parseArgs(argv) {
       continue;
     }
     if (arg === '--launch') {
-      if (i + 1 >= argv.length || argv[i + 1].startsWith('--')) throw new Error('Missing value for --launch');
+      if (i + 1 >= argv.length || !argv[i + 1] || argv[i + 1].startsWith('--')) throw new Error('Missing value for --launch');
       parsed.launch = argv[i + 1];
       i += 1;
       continue;
@@ -74,7 +74,7 @@ export function resolveLaunchCommand(bin, args, platform = process.platform, env
   if (sawBatch) {
     throw new Error(`Refusing unsafe cmd.exe invocation for batch launcher: ${sawBatch}. Install ${bin}.exe on PATH.`);
   }
-  return { command: bin, args };
+  throw new Error(`Executable '${bin}.exe' not found on PATH.`);
 }
 
 export function buildLaunchSpec(cli, prompt) {

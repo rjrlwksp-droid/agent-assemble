@@ -46,7 +46,7 @@ test('resolveHandoffPath & saveHandoffJournal keep git status clean and resolve 
   const { root, repo } = createTempGitRepo(t);
   const head = git(repo, 'rev-parse', 'HEAD');
 
-  const expectedPath = join(realpathSync(join(repo, '.git')), 'aa-handoff.json');
+  const expectedPath = join(realpathSync(join(repo, '.git')), 'aa-handoff.jsonl');
   assert.equal(resolveHandoffPath(repo), expectedPath);
 
   const empty = readHandoffJournal(repo);
@@ -56,8 +56,8 @@ test('resolveHandoffPath & saveHandoffJournal keep git status clean and resolve 
 
   const saved = saveHandoffJournal(repo, {
     goal: 'Build cross-CLI handoff journal',
-    confirmed_requirements: ['Store under .git/aa-handoff.json', 'Support codex/claude/agy'],
-    decisions: ['Reuse core/state-store.mjs atomic writes'],
+    confirmed_requirements: ['Store under .git/aa-handoff.jsonl', 'Support codex/claude/agy'],
+    decisions: ['Append-only JSONL journal with O_APPEND writes'],
     next_queue: ['Implement aa-resume CLI'],
     note: 'Phase 1 ready',
     last_pm_host: 'codex-pm',
@@ -65,6 +65,7 @@ test('resolveHandoffPath & saveHandoffJournal keep git status clean and resolve 
   assert.equal(saved.ok, true);
   assert.equal(saved.handoff_path, expectedPath);
   assert.equal(existsSync(saved.handoff_path), true);
+  assert.equal(existsSync(`${saved.handoff_path}.lock`), false);
   assert.equal(saved.journal.goal, 'Build cross-CLI handoff journal');
   assert.equal(saved.journal.last_pm_host, 'codex-pm');
   assert.ok(saved.journal.updated_at);
@@ -73,12 +74,12 @@ test('resolveHandoffPath & saveHandoffJournal keep git status clean and resolve 
   const patched = saveHandoffJournal(repo, { note: 'Phase 2 ready' });
   assert.equal(patched.journal.goal, 'Build cross-CLI handoff journal');
   assert.deepEqual(patched.journal.confirmed_requirements, [
-    'Store under .git/aa-handoff.json',
+    'Store under .git/aa-handoff.jsonl',
     'Support codex/claude/agy',
   ]);
   assert.equal(patched.journal.note, 'Phase 2 ready');
 
-  // Linked worktree resolves to the same common .git/aa-handoff.json
+  // Linked worktree resolves to the same common .git/aa-handoff.jsonl
   const wt = join(root, 'wt-1');
   git(repo, 'worktree', 'add', '--detach', wt, head);
   assert.equal(resolveHandoffPath(wt), expectedPath);
@@ -127,9 +128,9 @@ test('recordTaskHandoff upserts by task_id, caps at 15, tracks open_worktrees, a
   assert.equal(journal.open_worktrees.some((wt) => wt.task_id === 'task-10'), false);
   assert.equal(journal.open_worktrees.some((wt) => wt.task_id === 'task-18'), true);
 
-  // Best-effort on IO failure: real git repo with directory collision at aa-handoff.json & non-git dir
+  // Best-effort on IO failure: real git repo with directory collision at aa-handoff.jsonl & non-git dir
   const { repo: blockedRepo } = createTempGitRepo(t);
-  mkdirSync(join(resolve(blockedRepo, '.git'), 'aa-handoff.json'), { recursive: true });
+  mkdirSync(join(resolve(blockedRepo, '.git'), 'aa-handoff.jsonl'), { recursive: true });
   assert.doesNotThrow(() => {
     const failed = recordTaskHandoff(blockedRepo, { task_id: 'task-err', status: 'failed' });
     assert.equal(failed.ok, false);
@@ -165,7 +166,7 @@ test('recordReviewHandoff upserts by diff_sha256, caps at 15, and is best-effort
   assert.equal(journal.recent_reviews.some((r) => r.diff_sha256 === 'sha-1'), false);
 
   const { repo: blockedReviewRepo } = createTempGitRepo(t);
-  mkdirSync(join(resolve(blockedReviewRepo, '.git'), 'aa-handoff.json'), { recursive: true });
+  mkdirSync(join(resolve(blockedReviewRepo, '.git'), 'aa-handoff.jsonl'), { recursive: true });
   assert.doesNotThrow(() => {
     const failed = recordReviewHandoff(blockedReviewRepo, { diff_sha256: 'sha-err', verdict: 'FAIL' });
     assert.equal(failed.ok, false);
@@ -177,6 +178,8 @@ test('aa-resume emits structured JSON on corrupted/invalid invocations and allow
   const { root, repo } = createTempGitRepo(t);
   for (const args of [
     ['--cwd', repo, '--json', '--unknown-flag'],
+    ['--cwd', '', '--json'],
+    ['--cwd', repo, '--launch', '', '--json'],
     ['--cwd', '--json'],
     ['--cwd', repo, '--launch', 'constructor', '--dry-run'],
   ]) {
@@ -192,6 +195,13 @@ test('aa-resume emits structured JSON on corrupted/invalid invocations and allow
   assert.equal(payload.ok, false);
   assert.ok(payload.error);
 
+  const emptyBin = join(root, 'empty-bin');
+  mkdirSync(emptyBin, { recursive: true });
+  assert.throws(
+    () => resolveLaunchCommand('codex', ['hello'], 'win32', emptyBin),
+    /Executable 'codex\.exe' not found on PATH/,
+  );
+
   const exeBin = join(root, 'exe-bin');
   mkdirSync(exeBin, { recursive: true });
   writeFileSync(join(exeBin, 'codex.exe'), '', 'utf8');
@@ -205,19 +215,30 @@ test('aa-resume emits structured JSON on corrupted/invalid invocations and allow
   assert.throws(() => resolveLaunchCommand('codex', ['hello'], 'win32', unsafeBin), /Refusing unsafe cmd\.exe/);
 });
 
-test('handoff journal resists inherited GIT_DIR overrides, reports status errors, and recovers dead-PID locks safely', (t) => {
-  const { repo: repoA } = createTempGitRepo(t);
+test('handoff journal resists inherited GIT_* overrides, reports status errors, and folds lock-free JSONL appends', (t) => {
+  const { root, repo: repoA } = createTempGitRepo(t);
   const { repo: repoB } = createTempGitRepo(t);
-  const prevGitDir = process.env.GIT_DIR;
+  const badGlobalCfg = join(root, 'bad-gitconfig');
+  writeFileSync(badGlobalCfg, '[broken\n', 'utf8');
+
+  const envSnapshot = {
+    GIT_DIR: process.env.GIT_DIR,
+    GIT_CEILING_DIRECTORIES: process.env.GIT_CEILING_DIRECTORIES,
+    GIT_CONFIG_GLOBAL: process.env.GIT_CONFIG_GLOBAL,
+  };
   process.env.GIT_DIR = join(repoA, '.git');
+  process.env.GIT_CEILING_DIRECTORIES = root;
+  process.env.GIT_CONFIG_GLOBAL = badGlobalCfg;
   t.after(() => {
-    if (prevGitDir === undefined) delete process.env.GIT_DIR;
-    else process.env.GIT_DIR = prevGitDir;
+    for (const [k, v] of Object.entries(envSnapshot)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
   });
-  assert.equal(resolveHandoffPath(repoB), join(realpathSync(join(repoB, '.git')), 'aa-handoff.json'));
+  assert.equal(resolveHandoffPath(repoB), join(realpathSync(join(repoB, '.git')), 'aa-handoff.jsonl'));
   saveHandoffJournal(repoB, { goal: 'Repo B isolation' });
   assert.equal(readHandoffJournal(repoA).goal, null);
-  delete process.env.GIT_DIR;
+  for (const k of Object.keys(envSnapshot)) delete process.env[k];
 
   const dotGitBundle = buildResumeBundle(join(repoB, '.git'));
   assert.equal(dotGitBundle.git.status_ok, false);
@@ -225,17 +246,18 @@ test('handoff journal resists inherited GIT_DIR overrides, reports status errors
   assert.ok(dotGitBundle.git.status_error);
   assert.match(dotGitBundle.resume_prompt, /dirty_files=unknown/);
 
-  const lockDir = `${resolveHandoffPath(repoB)}.lock`;
-  mkdirSync(lockDir, { recursive: true });
-  writeFileSync(join(lockDir, 'owner.json'), JSON.stringify({ pid: 999_999_999, token: 'dead-token' }), 'utf8');
-  const recovered = saveHandoffJournal(repoB, { note: 'Recovered stale lock' }, { lockTimeoutMs: 500 });
-  assert.equal(recovered.ok, true);
-  assert.equal(existsSync(lockDir), false);
+  saveHandoffJournal(repoB, { goal: 'Interleaved goal', next_queue: ['Step 1'] });
+  recordTaskHandoff(repoB, { task_id: 't-interleave-1', status: 'completed', summary: 'First task' });
+  saveHandoffJournal(repoB, { note: 'Updated note' });
+  recordReviewHandoff(repoB, { diff_sha256: 'deadbeef01', verdict: 'PASS', summary: 'Reviewed cleanly' });
 
-  mkdirSync(lockDir, { recursive: true });
-  writeFileSync(join(lockDir, 'owner.json'), JSON.stringify({ pid: process.pid, token: 'live-token' }), 'utf8');
-  t.after(() => rmSync(lockDir, { recursive: true, force: true }));
-  assert.throws(() => saveHandoffJournal(repoB, { note: 'Should timeout' }, { lockTimeoutMs: 120 }), /Timed out acquiring handoff lock/);
+  const folded = readHandoffJournal(repoB);
+  assert.equal(existsSync(`${resolveHandoffPath(repoB)}.lock`), false);
+  assert.equal(folded.goal, 'Interleaved goal');
+  assert.deepEqual(folded.next_queue, ['Step 1']);
+  assert.equal(folded.note, 'Updated note');
+  assert.equal(folded.recent_tasks[0].task_id, 't-interleave-1');
+  assert.equal(folded.recent_reviews[0].diff_sha256, 'deadbeef01');
 });
 
 test('buildResumeBundle and aa-resume CLI (--json and --launch codex|claude|agy --dry-run)', (t) => {

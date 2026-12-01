@@ -1,103 +1,19 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { readJsonFile, writeJsonFileAtomic } from './state-store.mjs';
 
 const JOURNAL_VERSION = 1;
 const MAX_RECENT_ITEMS = 15;
 const SCALAR_PATCH_KEYS = ['goal', 'note', 'last_pm_host'];
 const LIST_PATCH_KEYS = ['confirmed_requirements', 'decisions', 'next_queue'];
-const SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
-const GIT_OVERRIDE_VARS = [
-  'GIT_DIR', 'GIT_COMMON_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE',
-  'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_CONFIG_PARAMETERS', 'GIT_CONFIG_COUNT',
-];
 
 function cleanGitEnv() {
-  const env = { ...process.env, GIT_OPTIONAL_LOCKS: '0' };
-  for (const key of GIT_OVERRIDE_VARS) delete env[key];
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (key.toUpperCase().startsWith('GIT_')) delete env[key];
+  }
+  env.GIT_OPTIONAL_LOCKS = '0';
   return env;
-}
-
-function sleepMs(ms) {
-  Atomics.wait(SLEEP_BUF, 0, 0, ms);
-}
-
-function isProcessAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return error?.code === 'EPERM';
-  }
-}
-
-function tryReclaimStaleLock(lockDir, ownerPath, staleMissingOwnerMs) {
-  try {
-    const dirStat = statSync(lockDir, { bigint: true });
-    let rawOwner;
-    try {
-      rawOwner = readFileSync(ownerPath, 'utf8');
-    } catch (readError) {
-      if (readError?.code === 'ENOENT') {
-        const ageMs = Date.now() - Number(dirStat.mtimeMs);
-        if (ageMs > staleMissingOwnerMs) {
-          try { rmdirSync(lockDir); } catch { /* another writer populated owner.json or removed dir */ }
-        }
-      }
-      return;
-    }
-    const owner = JSON.parse(rawOwner);
-    if (!Number.isInteger(owner?.pid) || isProcessAlive(owner.pid)) return;
-    if (statSync(lockDir, { bigint: true }).ino !== dirStat.ino) return;
-    if (readFileSync(ownerPath, 'utf8') !== rawOwner) return;
-    try { unlinkSync(ownerPath); } catch { /* already gone */ }
-    try { rmdirSync(lockDir); } catch { /* replaced by a live writer */ }
-  } catch { /* lock cleared or corrupted during transition */ }
-}
-
-function acquireHandoffLock(handoffPath, timeoutMs = 5000, staleMissingOwnerMs = 5000) {
-  const lockDir = `${handoffPath}.lock`;
-  const ownerPath = join(lockDir, 'owner.json');
-  const token = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-  mkdirSync(dirname(handoffPath), { recursive: true });
-  const deadline = Date.now() + timeoutMs;
-  while (true) {
-    try {
-      mkdirSync(lockDir);
-      try {
-        writeFileSync(ownerPath, JSON.stringify({ pid: process.pid, token }), 'utf8');
-      } catch (error) {
-        try { unlinkSync(ownerPath); } catch { /* ignore */ }
-        try { rmdirSync(lockDir); } catch { /* ignore */ }
-        throw error;
-      }
-      return { lockDir, ownerPath, token };
-    } catch (error) {
-      if (error?.code !== 'EEXIST') throw error;
-      if (Date.now() >= deadline) {
-        throw new Error(`Timed out acquiring handoff lock: ${lockDir}`);
-      }
-      tryReclaimStaleLock(lockDir, ownerPath, staleMissingOwnerMs);
-      sleepMs(20);
-    }
-  }
-}
-
-function withHandoffLock(handoffPath, fn, timeoutMs = 5000) {
-  const lease = acquireHandoffLock(handoffPath, timeoutMs);
-  try {
-    return fn();
-  } finally {
-    try {
-      const current = JSON.parse(readFileSync(lease.ownerPath, 'utf8'));
-      if (current?.token === lease.token) {
-        try { unlinkSync(lease.ownerPath); } catch { /* ignore */ }
-        try { rmdirSync(lease.lockDir); } catch { /* ignore */ }
-      }
-    } catch { /* owner file missing or replaced */ }
-  }
 }
 
 function runGitCommand(cwd, args) {
@@ -134,23 +50,105 @@ function normalizeStringArray(value) {
   return Array.isArray(value) ? [...value] : [];
 }
 
-function normalizeJournal(raw, cwd) {
-  const base = createDefaultJournal(cwd);
-  if (!raw || typeof raw !== 'object') return base;
-  return {
-    version: Number.isInteger(raw.version) ? raw.version : JOURNAL_VERSION,
-    updated_at: typeof raw.updated_at === 'string' ? raw.updated_at : null,
-    repo: typeof raw.repo === 'string' && raw.repo ? raw.repo : cwd,
-    goal: typeof raw.goal === 'string' ? raw.goal : null,
-    confirmed_requirements: normalizeStringArray(raw.confirmed_requirements),
-    decisions: normalizeStringArray(raw.decisions),
-    next_queue: normalizeStringArray(raw.next_queue),
-    note: typeof raw.note === 'string' ? raw.note : null,
-    last_pm_host: typeof raw.last_pm_host === 'string' ? raw.last_pm_host : null,
-    recent_tasks: normalizeStringArray(raw.recent_tasks),
-    recent_reviews: normalizeStringArray(raw.recent_reviews),
-    open_worktrees: normalizeStringArray(raw.open_worktrees),
-  };
+function buildPatchPayload(patch) {
+  const payload = {};
+  if (patch && typeof patch === 'object') {
+    for (const key of SCALAR_PATCH_KEYS) {
+      if (patch[key] !== undefined) {
+        payload[key] = patch[key] === null ? null : String(patch[key]);
+      }
+    }
+    for (const key of LIST_PATCH_KEYS) {
+      if (patch[key] !== undefined) {
+        payload[key] = Array.isArray(patch[key]) ? [...patch[key]] : [];
+      }
+    }
+  }
+  return payload;
+}
+
+function appendJournalEvent(handoffPath, event) {
+  mkdirSync(dirname(handoffPath), { recursive: true });
+  appendFileSync(handoffPath, `${JSON.stringify(event)}\n`, 'utf8');
+}
+
+function readJournalEvents(handoffPath) {
+  let raw;
+  try {
+    raw = readFileSync(handoffPath, 'utf8');
+  } catch (error) {
+    if (error?.code === 'ENOENT') return [];
+    throw error;
+  }
+  const events = [];
+  const lines = raw.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    let parsed;
+    try {
+      parsed = JSON.parse(line);
+    } catch (error) {
+      throw new Error(`Invalid handoff journal JSONL at line ${i + 1}: ${error?.message || error}`);
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error(`Invalid handoff journal event at line ${i + 1}: expected JSON object`);
+    }
+    events.push(parsed);
+  }
+  return events;
+}
+
+function foldEventsToJournal(events, cwd) {
+  const journal = createDefaultJournal(cwd);
+  for (const event of events) {
+    const ts = typeof event.ts === 'string' && event.ts ? event.ts : null;
+    if (event.type === 'patch') {
+      for (const key of SCALAR_PATCH_KEYS) {
+        if (event[key] !== undefined) {
+          journal[key] = event[key] === null ? null : String(event[key]);
+        }
+      }
+      for (const key of LIST_PATCH_KEYS) {
+        if (event[key] !== undefined) {
+          journal[key] = normalizeStringArray(event[key]);
+        }
+      }
+      if (ts) journal.updated_at = ts;
+      continue;
+    }
+    if (event.type === 'task') {
+      const summary = event.task && typeof event.task === 'object' ? event.task : event;
+      const taskId = summary.task_id ?? summary.id;
+      if (!taskId) continue;
+      const now = ts || summary.recorded_at || new Date().toISOString();
+      const entry = {
+        ...summary,
+        task_id: taskId,
+        recorded_at: summary.recorded_at || now,
+      };
+      journal.recent_tasks = upsertBounded(journal.recent_tasks, 'task_id', taskId, entry);
+      journal.open_worktrees = updateOpenWorktrees(journal.open_worktrees, summary, taskId, now);
+      if (ts) journal.updated_at = ts;
+      continue;
+    }
+    if (event.type === 'review') {
+      const summary = event.review && typeof event.review === 'object' ? event.review : event;
+      const diffSha = summary.diff_sha256;
+      if (!diffSha) continue;
+      const now = ts || summary.recorded_at || new Date().toISOString();
+      const entry = {
+        ...summary,
+        diff_sha256: diffSha,
+        recorded_at: summary.recorded_at || now,
+      };
+      journal.recent_reviews = upsertBounded(journal.recent_reviews, 'diff_sha256', diffSha, entry);
+      if (ts) journal.updated_at = ts;
+      continue;
+    }
+    throw new Error(`Unsupported handoff journal event type: ${String(event.type)}`);
+  }
+  return journal;
 }
 
 export function resolveHandoffPath(cwd = process.cwd()) {
@@ -160,7 +158,7 @@ export function resolveHandoffPath(cwd = process.cwd()) {
   }
   const commonDir = runGitCommand(targetCwd, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
   if (commonDir && existsSync(commonDir) && statSync(commonDir).isDirectory()) {
-    return join(commonDir, 'aa-handoff.json');
+    return join(commonDir, 'aa-handoff.jsonl');
   }
   throw new Error(`Not inside a git repository: ${targetCwd}`);
 }
@@ -173,34 +171,22 @@ export function readHandoffJournal(cwd = process.cwd()) {
   } catch {
     return createDefaultJournal(targetCwd);
   }
-  const raw = readJsonFile(handoffPath, () => createDefaultJournal(targetCwd));
-  return normalizeJournal(raw, targetCwd);
+  const events = readJournalEvents(handoffPath);
+  return foldEventsToJournal(events, targetCwd);
 }
 
-export function saveHandoffJournal(cwd = process.cwd(), patch = {}, { lockTimeoutMs = 5000 } = {}) {
+export function saveHandoffJournal(cwd = process.cwd(), patch = {}) {
   const targetCwd = resolve(cwd || process.cwd());
   const handoffPath = resolveHandoffPath(targetCwd);
-  return withHandoffLock(handoffPath, () => {
-    const raw = readJsonFile(handoffPath, () => createDefaultJournal(targetCwd));
-    const journal = normalizeJournal(raw, targetCwd);
-
-    if (patch && typeof patch === 'object') {
-      for (const key of SCALAR_PATCH_KEYS) {
-        if (patch[key] !== undefined) {
-          journal[key] = patch[key] === null ? null : String(patch[key]);
-        }
-      }
-      for (const key of LIST_PATCH_KEYS) {
-        if (patch[key] !== undefined) {
-          journal[key] = Array.isArray(patch[key]) ? [...patch[key]] : [];
-        }
-      }
-    }
-
-    journal.updated_at = new Date().toISOString();
-    writeJsonFileAtomic(handoffPath, journal);
-    return { ok: true, handoff_path: handoffPath, journal };
+  const now = new Date().toISOString();
+  const payload = buildPatchPayload(patch);
+  appendJournalEvent(handoffPath, {
+    type: 'patch',
+    ts: now,
+    ...payload,
   });
+  const journal = readHandoffJournal(targetCwd);
+  return { ok: true, handoff_path: handoffPath, journal };
 }
 
 function upsertBounded(list, keyField, keyValue, entry, limit = MAX_RECENT_ITEMS) {
@@ -286,23 +272,18 @@ export function recordTaskHandoff(cwd = process.cwd(), taskSummary) {
 
     const targetCwd = resolve(cwd || process.cwd());
     const handoffPath = resolveHandoffPath(targetCwd);
-    return withHandoffLock(handoffPath, () => {
-      const journal = normalizeJournal(readJsonFile(handoffPath, () => createDefaultJournal(targetCwd)), targetCwd);
-      const now = new Date().toISOString();
-
-      const entry = {
+    const now = new Date().toISOString();
+    appendJournalEvent(handoffPath, {
+      type: 'task',
+      ts: now,
+      task: {
         ...taskSummary,
         task_id: taskId,
         recorded_at: taskSummary.recorded_at || now,
-      };
-
-      journal.recent_tasks = upsertBounded(journal.recent_tasks, 'task_id', taskId, entry);
-      journal.open_worktrees = updateOpenWorktrees(journal.open_worktrees, taskSummary, taskId, now);
-      journal.updated_at = now;
-
-      writeJsonFileAtomic(handoffPath, journal);
-      return { ok: true, handoff_path: handoffPath, journal };
+      },
     });
+    const journal = readHandoffJournal(targetCwd);
+    return { ok: true, handoff_path: handoffPath, journal };
   } catch (error) {
     return { ok: false, error: error?.message || String(error) };
   }
@@ -320,22 +301,18 @@ export function recordReviewHandoff(cwd = process.cwd(), reviewSummary) {
 
     const targetCwd = resolve(cwd || process.cwd());
     const handoffPath = resolveHandoffPath(targetCwd);
-    return withHandoffLock(handoffPath, () => {
-      const journal = normalizeJournal(readJsonFile(handoffPath, () => createDefaultJournal(targetCwd)), targetCwd);
-      const now = new Date().toISOString();
-
-      const entry = {
+    const now = new Date().toISOString();
+    appendJournalEvent(handoffPath, {
+      type: 'review',
+      ts: now,
+      review: {
         ...reviewSummary,
         diff_sha256: diffSha,
         recorded_at: reviewSummary.recorded_at || now,
-      };
-
-      journal.recent_reviews = upsertBounded(journal.recent_reviews, 'diff_sha256', diffSha, entry);
-      journal.updated_at = now;
-
-      writeJsonFileAtomic(handoffPath, journal);
-      return { ok: true, handoff_path: handoffPath, journal };
+      },
     });
+    const journal = readHandoffJournal(targetCwd);
+    return { ok: true, handoff_path: handoffPath, journal };
   } catch (error) {
     return { ok: false, error: error?.message || String(error) };
   }
