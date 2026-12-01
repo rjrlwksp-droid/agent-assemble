@@ -1,0 +1,264 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import test from 'node:test';
+
+import {
+  buildResumeBundle,
+  readHandoffJournal,
+  recordReviewHandoff,
+  recordTaskHandoff,
+  resolveHandoffPath,
+  saveHandoffJournal,
+} from '../core/handoff-journal.mjs';
+
+const RESUME_CLI_PATH = resolve(import.meta.dirname, '..', 'bridge', 'tools', 'aa-resume.mjs');
+
+function git(repo, ...args) {
+  return execFileSync('git', ['-C', repo, ...args], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+    timeout: 15_000,
+  }).trim();
+}
+
+function createTempGitRepo(t) {
+  const root = mkdtempSync(join(tmpdir(), 'aa-handoff-test-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const repo = join(root, 'repo');
+  mkdirSync(repo, { recursive: true });
+  git(repo, 'init', '--initial-branch=main');
+  git(repo, 'config', 'user.name', 'AA Test');
+  git(repo, 'config', 'user.email', 'aa-test@example.invalid');
+  git(repo, 'config', 'commit.gpgsign', 'false');
+  writeFileSync(join(repo, 'README.md'), 'init\n', 'utf8');
+  git(repo, 'add', 'README.md');
+  git(repo, 'commit', '-m', 'Initial commit');
+
+  return { root, repo };
+}
+
+test('resolveHandoffPath & saveHandoffJournal keep git status clean and resolve common dir in linked worktrees', (t) => {
+  const { root, repo } = createTempGitRepo(t);
+  const head = git(repo, 'rev-parse', 'HEAD');
+
+  const expectedPath = join(realpathSync(join(repo, '.git')), 'aa-handoff.json');
+  assert.equal(resolveHandoffPath(repo), expectedPath);
+
+  const empty = readHandoffJournal(repo);
+  assert.equal(empty.version, 1);
+  assert.equal(empty.goal, null);
+  assert.deepEqual(empty.recent_tasks, []);
+
+  const saved = saveHandoffJournal(repo, {
+    goal: 'Build cross-CLI handoff journal',
+    confirmed_requirements: ['Store under .git/aa-handoff.json', 'Support codex/claude/agy'],
+    decisions: ['Reuse core/state-store.mjs atomic writes'],
+    next_queue: ['Implement aa-resume CLI'],
+    note: 'Phase 1 ready',
+    last_pm_host: 'codex-pm',
+  });
+  assert.equal(saved.ok, true);
+  assert.equal(saved.handoff_path, expectedPath);
+  assert.equal(existsSync(saved.handoff_path), true);
+  assert.equal(saved.journal.goal, 'Build cross-CLI handoff journal');
+  assert.equal(saved.journal.last_pm_host, 'codex-pm');
+  assert.ok(saved.journal.updated_at);
+
+  // Partial patch preserves unspecified fields
+  const patched = saveHandoffJournal(repo, { note: 'Phase 2 ready' });
+  assert.equal(patched.journal.goal, 'Build cross-CLI handoff journal');
+  assert.deepEqual(patched.journal.confirmed_requirements, [
+    'Store under .git/aa-handoff.json',
+    'Support codex/claude/agy',
+  ]);
+  assert.equal(patched.journal.note, 'Phase 2 ready');
+
+  // Linked worktree resolves to the same common .git/aa-handoff.json
+  const wt = join(root, 'wt-1');
+  git(repo, 'worktree', 'add', '--detach', wt, head);
+  assert.equal(resolveHandoffPath(wt), expectedPath);
+  assert.equal(readHandoffJournal(wt).goal, 'Build cross-CLI handoff journal');
+
+  // git status --short must remain clean
+  assert.equal(git(repo, 'status', '--short'), '');
+  assert.equal(git(wt, 'status', '--short'), '');
+});
+
+test('recordTaskHandoff upserts by task_id, caps at 15, tracks open_worktrees, and is best-effort on IO error', (t) => {
+  const { root, repo } = createTempGitRepo(t);
+
+  for (let i = 1; i <= 18; i += 1) {
+    const res = recordTaskHandoff(repo, {
+      task_id: `task-${i}`,
+      status: 'completed',
+      summary: `Summary ${i}`,
+      worktree: `/tmp/wt-${i}`,
+      branch: `aa/task-${i}`,
+      merged: false,
+    });
+    assert.equal(res.ok, true);
+  }
+
+  // Upsert existing task-10 without exceeding 15
+  const updated = recordTaskHandoff(repo, {
+    task_id: 'task-10',
+    status: 'merged',
+    summary: 'Updated Summary 10',
+    worktree: '/tmp/wt-10',
+    merged: true,
+  });
+  assert.equal(updated.ok, true);
+
+  const journal = readHandoffJournal(repo);
+  assert.equal(journal.recent_tasks.length, 15);
+  assert.equal(journal.recent_tasks[0].task_id, 'task-10');
+  assert.equal(journal.recent_tasks[0].summary, 'Updated Summary 10');
+  assert.equal(journal.recent_tasks.filter((item) => item.task_id === 'task-10').length, 1);
+  assert.equal(journal.recent_tasks.some((item) => item.task_id === 'task-1'), false);
+  assert.equal(journal.recent_tasks.some((item) => item.task_id === 'task-18'), true);
+
+  // open_worktrees capped <= 15 and task-10 removed when merged: true
+  assert.ok(journal.open_worktrees.length <= 15);
+  assert.equal(journal.open_worktrees.some((wt) => wt.task_id === 'task-10'), false);
+  assert.equal(journal.open_worktrees.some((wt) => wt.task_id === 'task-18'), true);
+
+  // Best-effort on IO failure: read-only .git dir must not throw
+  const roDir = join(root, 'ro-non-git');
+  mkdirSync(join(roDir, '.git'), { recursive: true });
+  chmodSync(join(roDir, '.git'), 0o555);
+  try {
+    assert.doesNotThrow(() => {
+      const failed = recordTaskHandoff(roDir, { task_id: 'task-err', status: 'failed' });
+      assert.equal(failed.ok, false);
+    });
+  } finally {
+    chmodSync(join(roDir, '.git'), 0o755);
+  }
+});
+
+test('recordReviewHandoff upserts by diff_sha256, caps at 15, and is best-effort on IO error', (t) => {
+  const { root, repo } = createTempGitRepo(t);
+
+  for (let i = 1; i <= 17; i += 1) {
+    const res = recordReviewHandoff(repo, {
+      diff_sha256: `sha-${i}`,
+      verdict: 'PASS',
+      summary: `Review ${i}`,
+    });
+    assert.equal(res.ok, true);
+  }
+
+  recordReviewHandoff(repo, {
+    diff_sha256: 'sha-5',
+    verdict: 'REVISE',
+    summary: 'Review 5 revised',
+  });
+
+  const journal = readHandoffJournal(repo);
+  assert.equal(journal.recent_reviews.length, 15);
+  assert.equal(journal.recent_reviews[0].diff_sha256, 'sha-5');
+  assert.equal(journal.recent_reviews[0].verdict, 'REVISE');
+  assert.equal(journal.recent_reviews.some((r) => r.diff_sha256 === 'sha-1'), false);
+
+  const roDir = join(root, 'ro-review');
+  mkdirSync(join(roDir, '.git'), { recursive: true });
+  chmodSync(join(roDir, '.git'), 0o555);
+  try {
+    assert.doesNotThrow(() => {
+      const failed = recordReviewHandoff(roDir, { diff_sha256: 'sha-err', verdict: 'FAIL' });
+      assert.equal(failed.ok, false);
+    });
+  } finally {
+    chmodSync(join(roDir, '.git'), 0o755);
+  }
+});
+
+test('buildResumeBundle and aa-resume CLI (--json and --launch codex|claude|agy --dry-run)', (t) => {
+  const { repo } = createTempGitRepo(t);
+  const head = git(repo, 'rev-parse', 'HEAD');
+
+  saveHandoffJournal(repo, {
+    goal: 'Resume PM session seamlessly',
+    confirmed_requirements: ['Zero-token journal updates'],
+    decisions: ['Use common git dir'],
+    next_queue: ['Verify dry-run outputs'],
+    note: 'All checks ready',
+    last_pm_host: 'claude-pm',
+  });
+  recordTaskHandoff(repo, { task_id: 't-100', status: 'done', summary: 'Created journal' });
+  recordReviewHandoff(repo, { diff_sha256: 'abcdef1234567890', verdict: 'PASS', summary: 'Clean diff' });
+
+  const bundle = buildResumeBundle(repo, {
+    agentsRoster: {
+      agents: [
+        { name: 'pm-codex', role: 'pm', cli: 'codex', model: 'gpt-5', enabled: true },
+        { name: 'worker-agy', role: 'coder', cli: 'agy', model: 'gemini', enabled: true },
+        { name: 'disabled-agent', role: 'coder', enabled: false },
+      ],
+    },
+  });
+
+  assert.equal(bundle.ok, true);
+  assert.equal(bundle.git.head, head);
+  assert.equal(bundle.git.branch, 'main');
+  assert.equal(bundle.git.dirty_files, 0);
+  assert.equal(bundle.agents_summary.count, 2);
+  assert.match(bundle.resume_prompt, /Resume PM session seamlessly/);
+  assert.match(bundle.resume_prompt, /t-100/);
+  assert.match(bundle.resume_prompt, /abcdef123456/);
+  assert.match(bundle.resume_prompt, /pm-codex/);
+
+  // git status --short remains empty
+  assert.equal(git(repo, 'status', '--short'), '');
+
+  // CLI: default output prints resume_prompt
+  const textOut = execFileSync(process.execPath, [RESUME_CLI_PATH, '--cwd', repo], {
+    encoding: 'utf8',
+    timeout: 10_000,
+  });
+  assert.match(textOut, /\[AA PM 인수인계 \/ Resume Handoff\]/);
+  assert.match(textOut, /Resume PM session seamlessly/);
+
+  // CLI: --json prints full bundle
+  const jsonOut = execFileSync(process.execPath, [RESUME_CLI_PATH, '--cwd', repo, '--json'], {
+    encoding: 'utf8',
+    timeout: 10_000,
+  });
+  const parsedJson = JSON.parse(jsonOut);
+  assert.equal(parsedJson.ok, true);
+  assert.equal(parsedJson.handoff_path, bundle.handoff_path);
+  assert.equal(parsedJson.git.head, head);
+  assert.equal(parsedJson.git.branch, 'main');
+  assert.equal(parsedJson.git.dirty_files, 0);
+  assert.equal(parsedJson.journal.goal, 'Resume PM session seamlessly');
+  assert.ok(parsedJson.resume_prompt.includes('Resume PM session seamlessly'));
+
+  // CLI: --launch codex|claude|agy --dry-run
+  for (const [cli, expectedArgs] of [
+    ['codex', [parsedJson.resume_prompt]],
+    ['claude', [parsedJson.resume_prompt]],
+    ['agy', ['-i', parsedJson.resume_prompt]],
+  ]) {
+    const dryOut = execFileSync(
+      process.execPath,
+      [RESUME_CLI_PATH, '--cwd', repo, '--launch', cli, '--dry-run'],
+      { encoding: 'utf8', timeout: 10_000 },
+    );
+    const dry = JSON.parse(dryOut);
+    assert.deepEqual(dry, {
+      ok: true,
+      cli,
+      bin: cli,
+      args: expectedArgs,
+      cwd: repo,
+      handoff_path: bundle.handoff_path,
+    });
+  }
+
+  // Final clean check
+  assert.equal(git(repo, 'status', '--short'), '');
+});
