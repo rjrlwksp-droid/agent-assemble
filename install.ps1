@@ -6,12 +6,16 @@
 .PARAMETER Defaults
     Skip all interactive prompts and accept all default values.
 
+.PARAMETER SkipHooks
+    Skip wiring enforcement hooks and the Git hooks path.
+
 .EXAMPLE
     .\install.ps1
     .\install.ps1 -Defaults
 #>
 param(
-    [switch]$Defaults
+    [switch]$Defaults,
+    [switch]$SkipHooks
 )
 
 Set-StrictMode -Off
@@ -25,9 +29,9 @@ function Write-Fail  { param([string]$Msg) Write-Host "FAIL $Msg" -ForegroundCol
 function Write-Info  { param([string]$Msg) Write-Host "     $Msg" -ForegroundColor Gray }
 
 # ---------- Paths ------------------------------------------------------------
-$ScriptDir = $PSScriptRoot
-$McpScript = Join-Path $ScriptDir 'aa-mcp.mjs'
-$ConfigDst = Join-Path $ScriptDir 'aa.config.jsonc'
+$RepoRoot = $PSScriptRoot
+$McpScript = Join-Path $RepoRoot 'aa-mcp.mjs'
+$ConfigDst = Join-Path $RepoRoot 'aa.config.jsonc'
 $Timestamp = (Get-Date -Format 'yyyyMMdd_HHmmss')
 
 # PS 5.1's Set-Content -Encoding utf8 writes a BOM, which breaks aa-mcp.mjs's JSON.parse.
@@ -162,7 +166,7 @@ if ($DetectedVendors.Count -eq 0) {
 }
 
 # node-pty (optional)
-$nodePtyPath = Join-Path $ScriptDir 'node_modules\node-pty'
+    $nodePtyPath = Join-Path $RepoRoot 'node_modules\node-pty'
 if (Test-Path $nodePtyPath) {
     Write-Ok 'node-pty present (antigravity adapter ready)'
 } else {
@@ -480,7 +484,97 @@ if ($ChosenFront -eq 'claude') {
 }
 
 # ============================================================================
-# §5  VALIDATION -- MCP smoke test (initialize + tools/list)
+# §4.5  ENFORCEMENT HOOK & GIT HOOK WIRING
+# ============================================================================
+Write-Host ''
+if (-not $SkipHooks) {
+    Write-Step 'Section 4.5: Enforcement Hook & Git Hook Wiring'
+
+    function Ensure-JsonHookEntry {
+        param([string]$Path, [hashtable[]]$Entries)
+
+        $exists = Test-Path -LiteralPath $Path
+        $settings = [PSCustomObject]@{}
+        if ($exists) {
+            $raw = Get-Content -LiteralPath $Path -Raw -Encoding utf8
+            if ($raw -notmatch '^\s*\{') { throw 'Expected a settings JSON object.' }
+            $settings = $raw | ConvertFrom-Json
+        }
+        if ($null -eq $settings.hooks) {
+            $settings | Add-Member -NotePropertyName hooks -NotePropertyValue ([PSCustomObject]@{}) -Force
+        } elseif ($settings.hooks -isnot [PSCustomObject]) {
+            throw 'Expected the settings hooks property to be an object.'
+        }
+
+        $changed = $false
+        foreach ($entry in $Entries) {
+            $eventName = $entry.Event
+            $groups = $settings.hooks.$eventName
+            if ($null -eq $groups) { $groups = @() }
+            if ($groups -isnot [array]) { throw "Expected a hook array for $eventName." }
+
+            $matchingGroups = @($groups | Where-Object { $_ -and [string]$_.matcher -ceq [string]$entry.Matcher })
+            $existing = $matchingGroups | ForEach-Object { $_.hooks } | Where-Object {
+                $_.type -ceq 'command' -and $_.command -ceq $entry.Command
+            }
+            if ($existing) { continue }
+
+            $hook = [PSCustomObject]@{ type = 'command'; command = $entry.Command }
+            $group = $matchingGroups | Where-Object { $_.hooks -is [array] } | Select-Object -First 1
+            if ($group) {
+                $group.hooks = @($group.hooks) + $hook
+            } else {
+                $group = [PSCustomObject]@{ hooks = @($hook) }
+                if ($entry.Matcher) { $group | Add-Member -NotePropertyName matcher -NotePropertyValue $entry.Matcher }
+                $settings.hooks | Add-Member -NotePropertyName $eventName -NotePropertyValue ($groups + $group) -Force
+            }
+            $changed = $true
+        }
+        if (-not $changed) { return }
+
+        $json = $settings | ConvertTo-Json -Depth 100
+        if ($exists) {
+            [System.IO.File]::Copy($Path, "$Path.bak-aa-$Timestamp", $true)
+        } else {
+            New-Item -ItemType Directory -Path (Split-Path -Parent $Path) -Force | Out-Null
+        }
+        Write-FileNoBom -Path $Path -Content $json
+        Write-Ok "Enforcement hooks updated: $Path"
+    }
+
+    try {
+        if ($ChosenFront -eq 'claude') {
+            Ensure-JsonHookEntry -Path (Join-Path $HOME '.claude/settings.json') -Entries @(
+                @{ Event = 'PreToolUse'; Matcher = 'Bash|PowerShell'; Command = ('node "{0}"' -f (Join-Path $RepoRoot 'bridge\hooks\merge-gate.mjs')) }
+                @{ Event = 'PreToolUse'; Matcher = 'Edit|MultiEdit|Write|NotebookEdit'; Command = ('node "{0}"' -f (Join-Path $RepoRoot 'bridge\hooks\pm-write-guard.mjs')) }
+                @{ Event = 'SessionStart'; Command = ('node "{0}"' -f (Join-Path $RepoRoot 'bridge\hooks\incident-brief.mjs')) }
+                @{ Event = 'Stop'; Command = ('node "{0}"' -f (Join-Path $RepoRoot 'bridge\hooks\session-digest.mjs')) }
+            )
+        } elseif ($ChosenFront -eq 'antigravity') {
+            Ensure-JsonHookEntry -Path (Join-Path $HOME '.gemini/antigravity/settings.json') -Entries @(
+                @{ Event = 'PreToolUse'; Matcher = 'run_command'; Command = ('node "{0}"' -f (Join-Path $RepoRoot 'bridge\hooks\agy-merge-review-gate.mjs')) }
+            )
+        }
+    } catch {
+        Write-Warn "Could not wire $ChosenFront enforcement hooks: $_"
+    }
+
+    if (Test-Path -LiteralPath (Join-Path $RepoRoot '.git')) {
+        try {
+            & git -C $RepoRoot config core.hooksPath bridge/githooks
+            if ($LASTEXITCODE -ne 0) { Write-Warn "Could not configure Git hooks (exit $LASTEXITCODE)." }
+            & git -C $RepoRoot config merge.ff false
+            if ($LASTEXITCODE -ne 0) { Write-Warn "Could not configure Git merge.ff (exit $LASTEXITCODE)." }
+        } catch {
+            Write-Warn "Could not configure Git hooks: $_"
+        }
+    }
+} else {
+    Write-Info 'Section 4.5 skipped (-SkipHooks).'
+}
+
+# ============================================================================
+# §5  VALIDATION -- MCP smoke test and enforcement probe
 # ============================================================================
 Write-Host ''
 Write-Step 'Section 5: Validating MCP server (JSON-RPC smoke test)'
@@ -557,6 +651,16 @@ try {
     }
 } catch {
     Write-Fail "MCP smoke test failed: $_"
+}
+
+Push-Location -LiteralPath $RepoRoot
+try {
+    & node (Join-Path $RepoRoot 'bridge\tools\check-enforcement.mjs')
+    if ($LASTEXITCODE -ne 0) { Write-Warn "Enforcement probe failed (exit $LASTEXITCODE)." }
+} catch {
+    Write-Warn "Enforcement probe failed: $_"
+} finally {
+    Pop-Location
 }
 
 # ============================================================================
