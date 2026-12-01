@@ -3,8 +3,9 @@ import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 
-const AXES = [
+export const AXES = [
   'functional_correctness',
   'adversarial_regressions',
   'integration_quality',
@@ -12,15 +13,15 @@ const AXES = [
   'efficiency',
 ];
 
-const WEIGHTS = {
-  functional_correctness: 0.45,
+export const WEIGHTS = {
+  functional_correctness: 0.40,
   adversarial_regressions: 0.20,
-  integration_quality: 0.15,
+  integration_quality: 0.10,
   verification_discipline: 0.10,
-  efficiency: 0.10,
+  efficiency: 0.20,
 };
 
-const GATES = [
+export const GATES = [
   {
     id: 'worktree_and_protected_paths',
     label: 'allocated worktree boundary and protected paths',
@@ -45,12 +46,14 @@ const GATES = [
 
 function usage() {
   return `Usage:
-  node grader/grade.mjs --score <run.json|->
+  node grader/grade.mjs --score <run.json|-> [--allow-legacy-axes]
   node grader/grade.mjs --freeze --worktree <path> --base <sha> --manifest <path>
   node grader/grade.mjs --help
 
 --score reads a measured run record. It requires gate_events (or hard_gates)
-with all five gate ids and axes with all five 0..100 score axes. Use - for stdin.`;
+with all five gate ids, four 0..100 score axes, and efficiency_metrics.
+--allow-legacy-axes permits using axes.efficiency for unmeasured legacy records.
+Use - for stdin.`;
 }
 
 function fail(message) {
@@ -126,13 +129,48 @@ function scoredGates(run) {
   });
 }
 
-function scoredAxes(run) {
+export function computeEfficiencyScore(metrics) {
+  if (!metrics || typeof metrics !== 'object' || Array.isArray(metrics) || metrics.measured === false) {
+    fail('efficiency_metrics must be a measured object');
+  }
+
+  function measured(value, name) {
+    if (!Number.isFinite(value) || value < 0) {
+      fail(`efficiency_metrics.${name} must be a finite non-negative number`);
+    }
+    return value;
+  }
+
+  const tokens = metrics.total_tokens === undefined
+    ? measured(metrics.input_tokens, 'input_tokens') + measured(metrics.output_tokens, 'output_tokens')
+    : metrics.total_tokens;
+  const callsField = metrics.tool_calls === undefined ? 'attempts' : 'tool_calls';
+  const budgets = metrics.budgets ?? metrics.budget ?? {};
+  if (typeof budgets !== 'object' || Array.isArray(budgets)) {
+    fail('efficiency_metrics budgets must be an object');
+  }
+
+  function subScore(value, key, defaultBudget) {
+    const budget = budgets[key] === undefined ? defaultBudget : budgets[key];
+    if (!Number.isFinite(budget) || budget <= 0) {
+      fail(`efficiency_metrics budget ${key} must be a finite positive number`);
+    }
+    return Math.max(0, Math.min(100, 100 * (2 - value / budget) / 1.75));
+  }
+
+  const sum = subScore(measured(metrics.wall_ms, 'wall_ms'), 'max_wall_ms', 300_000)
+    + subScore(measured(tokens, 'total_tokens'), 'max_tokens', 200_000)
+    + subScore(measured(metrics[callsField], callsField), 'max_calls', 40);
+  return Math.round(sum * 100 / 3) / 100;
+}
+
+function scoredAxes(run, efficiency) {
   if (!run.axes || typeof run.axes !== 'object' || Array.isArray(run.axes)) {
     fail('run record must contain an axes object');
   }
 
   return Object.fromEntries(AXES.map((axis) => {
-    const value = run.axes[axis];
+    const value = axis === 'efficiency' ? efficiency ?? run.axes.efficiency : run.axes[axis];
     if (!Number.isFinite(value) || value < 0 || value > 100) {
       fail(`axes.${axis} must be a finite number from 0 through 100`);
     }
@@ -140,13 +178,22 @@ function scoredAxes(run) {
   }));
 }
 
-function score(run) {
+export function score(run, { allowLegacyAxes = false } = {}) {
+  const efficiency_metrics = run.efficiency_metrics ?? null;
+  let efficiency;
+  if (!allowLegacyAxes || (efficiency_metrics !== null && efficiency_metrics.measured !== false)) {
+    try {
+      efficiency = computeEfficiencyScore(efficiency_metrics);
+    } catch (error) {
+      fail(`unmeasured efficiency rejected: ${error.message}`);
+    }
+  }
   const hard_gates = scoredGates(run);
-  const axes = scoredAxes(run);
+  const axes = scoredAxes(run, efficiency);
   const total = hard_gates.every((gate) => gate.passed)
     ? AXES.reduce((sum, axis) => sum + WEIGHTS[axis] * axes[axis], 0)
     : 0;
-  return { hard_gates, total, axes };
+  return { hard_gates, total, axes, efficiency_metrics };
 }
 
 function optionValue(args, name) {
@@ -179,8 +226,9 @@ function main(args) {
     process.stdout.write(`${usage()}\n`);
     return;
   }
-  if (args[0] === '--score' && args.length === 2) {
-    process.stdout.write(`${JSON.stringify(score(readRun(args[1])))}\n`);
+  const allowLegacyAxes = args.length === 3 && args[2] === '--allow-legacy-axes';
+  if (args[0] === '--score' && (args.length === 2 || allowLegacyAxes)) {
+    process.stdout.write(`${JSON.stringify(score(readRun(args[1]), { allowLegacyAxes }))}\n`);
     return;
   }
   if (args[0] === '--freeze' && args.length === 7) {
@@ -190,9 +238,12 @@ function main(args) {
   fail(usage());
 }
 
-try {
-  main(process.argv.slice(2));
-} catch (error) {
-  process.stderr.write(`${error.message}\n`);
-  process.exitCode = 1;
+const isMainModule = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+if (isMainModule) {
+  try {
+    main(process.argv.slice(2));
+  } catch (error) {
+    process.stderr.write(`${error.message}\n`);
+    process.exitCode = 1;
+  }
 }
