@@ -173,11 +173,17 @@ test('recordReviewHandoff upserts by diff_sha256, caps at 15, and is best-effort
   });
 });
 
-test('aa-resume emits structured JSON on corrupted/invalid invocations and avoids unsafe cmd.exe on Windows', (t) => {
+test('aa-resume emits structured JSON on corrupted/invalid invocations and allows only .exe on Windows', (t) => {
   const { root, repo } = createTempGitRepo(t);
-  const badArg = spawnSync(process.execPath, [RESUME_CLI_PATH, '--cwd', repo, '--json', '--unknown-flag'], { encoding: 'utf8', timeout: 10_000 });
-  assert.equal(badArg.status, 1);
-  assert.equal(JSON.parse(badArg.stdout).ok, false);
+  for (const args of [
+    ['--cwd', repo, '--json', '--unknown-flag'],
+    ['--cwd', '--json'],
+    ['--cwd', repo, '--launch', 'constructor', '--dry-run'],
+  ]) {
+    const res = spawnSync(process.execPath, [RESUME_CLI_PATH, ...args], { encoding: 'utf8', timeout: 10_000 });
+    assert.equal(res.status, 1, args.join(' '));
+    assert.equal(JSON.parse(res.stdout).ok, false, args.join(' '));
+  }
 
   writeFileSync(resolveHandoffPath(repo), '{corrupted', 'utf8');
   const res = spawnSync(process.execPath, [RESUME_CLI_PATH, '--cwd', repo, '--json'], { encoding: 'utf8', timeout: 10_000 });
@@ -186,19 +192,50 @@ test('aa-resume emits structured JSON on corrupted/invalid invocations and avoid
   assert.equal(payload.ok, false);
   assert.ok(payload.error);
 
-  const fakeBin = join(root, 'bin');
-  mkdirSync(join(fakeBin, 'node_modules', 'demo'), { recursive: true });
-  writeFileSync(join(fakeBin, 'node_modules', 'demo', 'cli.mjs'), '// demo\n', 'utf8');
-  writeFileSync(join(fakeBin, 'codex.cmd'), '@"%~dp0\\node.exe" "%~dp0\\node_modules\\demo\\cli.mjs" %*\r\n', 'utf8');
-  const resolved = resolveLaunchCommand('codex', ['hello & calc'], 'win32', fakeBin);
-  assert.equal(resolved.command, process.execPath);
-  assert.ok(resolved.args[0].endsWith('cli.mjs'));
-  assert.equal(resolved.args[1], 'hello & calc');
+  const exeBin = join(root, 'exe-bin');
+  mkdirSync(exeBin, { recursive: true });
+  writeFileSync(join(exeBin, 'codex.exe'), '', 'utf8');
+  const resolved = resolveLaunchCommand('codex', ['hello & calc'], 'win32', exeBin);
+  assert.equal(resolved.command, join(exeBin, 'codex.exe'));
+  assert.deepEqual(resolved.args, ['hello & calc']);
 
   const unsafeBin = join(root, 'unsafe-bin');
   mkdirSync(unsafeBin, { recursive: true });
   writeFileSync(join(unsafeBin, 'codex.cmd'), '@echo off\r\n', 'utf8');
   assert.throws(() => resolveLaunchCommand('codex', ['hello'], 'win32', unsafeBin), /Refusing unsafe cmd\.exe/);
+});
+
+test('handoff journal resists inherited GIT_DIR overrides, reports status errors, and recovers dead-PID locks safely', (t) => {
+  const { repo: repoA } = createTempGitRepo(t);
+  const { repo: repoB } = createTempGitRepo(t);
+  const prevGitDir = process.env.GIT_DIR;
+  process.env.GIT_DIR = join(repoA, '.git');
+  t.after(() => {
+    if (prevGitDir === undefined) delete process.env.GIT_DIR;
+    else process.env.GIT_DIR = prevGitDir;
+  });
+  assert.equal(resolveHandoffPath(repoB), join(realpathSync(join(repoB, '.git')), 'aa-handoff.json'));
+  saveHandoffJournal(repoB, { goal: 'Repo B isolation' });
+  assert.equal(readHandoffJournal(repoA).goal, null);
+  delete process.env.GIT_DIR;
+
+  const dotGitBundle = buildResumeBundle(join(repoB, '.git'));
+  assert.equal(dotGitBundle.git.status_ok, false);
+  assert.equal(dotGitBundle.git.dirty_files, null);
+  assert.ok(dotGitBundle.git.status_error);
+  assert.match(dotGitBundle.resume_prompt, /dirty_files=unknown/);
+
+  const lockDir = `${resolveHandoffPath(repoB)}.lock`;
+  mkdirSync(lockDir, { recursive: true });
+  writeFileSync(join(lockDir, 'owner.json'), JSON.stringify({ pid: 999_999_999, token: 'dead-token' }), 'utf8');
+  const recovered = saveHandoffJournal(repoB, { note: 'Recovered stale lock' }, { lockTimeoutMs: 500 });
+  assert.equal(recovered.ok, true);
+  assert.equal(existsSync(lockDir), false);
+
+  mkdirSync(lockDir, { recursive: true });
+  writeFileSync(join(lockDir, 'owner.json'), JSON.stringify({ pid: process.pid, token: 'live-token' }), 'utf8');
+  t.after(() => rmSync(lockDir, { recursive: true, force: true }));
+  assert.throws(() => saveHandoffJournal(repoB, { note: 'Should timeout' }, { lockTimeoutMs: 120 }), /Timed out acquiring handoff lock/);
 });
 
 test('buildResumeBundle and aa-resume CLI (--json and --launch codex|claude|agy --dry-run)', (t) => {

@@ -1,14 +1,14 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
-import { delimiter, dirname, join, resolve } from 'node:path';
+import { existsSync } from 'node:fs';
+import { delimiter, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildResumeBundle } from '../../core/handoff-journal.mjs';
 
-const CLI_BUILDERS = {
-  codex: (prompt) => ({ bin: 'codex', args: [prompt] }),
-  claude: (prompt) => ({ bin: 'claude', args: [prompt] }),
-  agy: (prompt) => ({ bin: 'agy', args: ['-i', prompt] }),
-};
+const CLI_BUILDERS = new Map([
+  ['codex', (prompt) => ({ bin: 'codex', args: [prompt] })],
+  ['claude', (prompt) => ({ bin: 'claude', args: [prompt] })],
+  ['agy', (prompt) => ({ bin: 'agy', args: ['-i', prompt] })],
+]);
 
 export function parseArgs(argv) {
   const parsed = {
@@ -29,21 +29,25 @@ export function parseArgs(argv) {
       continue;
     }
     if (arg.startsWith('--cwd=')) {
-      parsed.cwd = arg.slice('--cwd='.length);
+      const value = arg.slice('--cwd='.length);
+      if (!value) throw new Error('Missing value for --cwd');
+      parsed.cwd = value;
       continue;
     }
     if (arg === '--cwd') {
-      if (i + 1 >= argv.length) throw new Error('Missing value for --cwd');
+      if (i + 1 >= argv.length || argv[i + 1].startsWith('--')) throw new Error('Missing value for --cwd');
       parsed.cwd = argv[i + 1];
       i += 1;
       continue;
     }
     if (arg.startsWith('--launch=')) {
-      parsed.launch = arg.slice('--launch='.length);
+      const value = arg.slice('--launch='.length);
+      if (!value) throw new Error('Missing value for --launch');
+      parsed.launch = value;
       continue;
     }
     if (arg === '--launch') {
-      if (i + 1 >= argv.length) throw new Error('Missing value for --launch');
+      if (i + 1 >= argv.length || argv[i + 1].startsWith('--')) throw new Error('Missing value for --launch');
       parsed.launch = argv[i + 1];
       i += 1;
       continue;
@@ -55,18 +59,6 @@ export function parseArgs(argv) {
   return parsed;
 }
 
-function extractBatchNodeScript(cmdPath) {
-  try {
-    const content = readFileSync(cmdPath, 'utf8');
-    const match = content.match(/["']?(?:%~dp0|%dp0%)([\\/][^"'\r\n\s]+\.(?:m?js|cjs))["']?/i);
-    if (!match) return null;
-    const scriptPath = resolve(dirname(cmdPath), match[1].replace(/^[/\\]+/, ''));
-    return existsSync(scriptPath) ? scriptPath : null;
-  } catch {
-    return null;
-  }
-}
-
 export function resolveLaunchCommand(bin, args, platform = process.platform, envPath = process.env.PATH || '') {
   if (platform !== 'win32') return { command: bin, args };
   const dirs = envPath.split(delimiter).filter(Boolean);
@@ -76,24 +68,20 @@ export function resolveLaunchCommand(bin, args, platform = process.platform, env
     if (existsSync(exe)) return { command: exe, args };
     for (const ext of ['.cmd', '.bat']) {
       const candidate = join(dir, `${bin}${ext}`);
-      if (!existsSync(candidate)) continue;
-      const script = extractBatchNodeScript(candidate);
-      if (script) return { command: process.execPath, args: [script, ...args] };
-      if (!sawBatch) sawBatch = candidate;
+      if (existsSync(candidate) && !sawBatch) sawBatch = candidate;
     }
   }
   if (sawBatch) {
-    throw new Error(`Refusing unsafe cmd.exe invocation for batch launcher without an .exe or JS entrypoint: ${sawBatch}`);
+    throw new Error(`Refusing unsafe cmd.exe invocation for batch launcher: ${sawBatch}. Install ${bin}.exe on PATH.`);
   }
   return { command: bin, args };
 }
 
 export function buildLaunchSpec(cli, prompt) {
-  const builder = CLI_BUILDERS[cli];
-  if (!builder) {
+  if (!CLI_BUILDERS.has(cli)) {
     throw new Error(`Unsupported --launch CLI: ${cli} (expected codex|claude|agy)`);
   }
-  return builder(prompt);
+  return CLI_BUILDERS.get(cli)(prompt);
 }
 
 export function main(argv = process.argv.slice(2)) {
@@ -162,8 +150,13 @@ export function main(argv = process.argv.slice(2)) {
   }
 
   let resolved;
+  let child;
   try {
     resolved = resolveLaunchCommand(spec.bin, spec.args);
+    child = spawnSync(resolved.command, resolved.args, {
+      cwd: opts.cwd,
+      stdio: 'inherit',
+    });
   } catch (error) {
     const errPayload = { ok: false, cli: opts.launch, bin: spec.bin, error: error.message };
     if (opts.json) console.log(JSON.stringify(errPayload));
@@ -171,10 +164,6 @@ export function main(argv = process.argv.slice(2)) {
     process.exitCode = 1;
     return errPayload;
   }
-  const child = spawnSync(resolved.command, resolved.args, {
-    cwd: opts.cwd,
-    stdio: 'inherit',
-  });
 
   if (child.error) {
     const errPayload = { ok: false, cli: opts.launch, bin: spec.bin, error: child.error.message };

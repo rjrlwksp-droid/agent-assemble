@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { readJsonFile, writeJsonFileAtomic } from './state-store.mjs';
 
@@ -8,15 +8,58 @@ const MAX_RECENT_ITEMS = 15;
 const SCALAR_PATCH_KEYS = ['goal', 'note', 'last_pm_host'];
 const LIST_PATCH_KEYS = ['confirmed_requirements', 'decisions', 'next_queue'];
 const SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
+const GIT_OVERRIDE_VARS = [
+  'GIT_DIR', 'GIT_COMMON_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE',
+  'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_CONFIG_PARAMETERS', 'GIT_CONFIG_COUNT',
+];
+
+function cleanGitEnv() {
+  const env = { ...process.env, GIT_OPTIONAL_LOCKS: '0' };
+  for (const key of GIT_OVERRIDE_VARS) delete env[key];
+  return env;
+}
 
 function sleepMs(ms) {
   Atomics.wait(SLEEP_BUF, 0, 0, ms);
 }
 
-function acquireHandoffLock(handoffPath, timeoutMs = 5000) {
+function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === 'EPERM';
+  }
+}
+
+function tryReclaimStaleLock(lockDir, ownerPath, staleMissingOwnerMs) {
+  try {
+    const dirStat = statSync(lockDir, { bigint: true });
+    let rawOwner;
+    try {
+      rawOwner = readFileSync(ownerPath, 'utf8');
+    } catch (readError) {
+      if (readError?.code === 'ENOENT') {
+        const ageMs = Date.now() - Number(dirStat.mtimeMs);
+        if (ageMs > staleMissingOwnerMs) {
+          try { rmdirSync(lockDir); } catch { /* another writer populated owner.json or removed dir */ }
+        }
+      }
+      return;
+    }
+    const owner = JSON.parse(rawOwner);
+    if (!Number.isInteger(owner?.pid) || isProcessAlive(owner.pid)) return;
+    if (statSync(lockDir, { bigint: true }).ino !== dirStat.ino) return;
+    if (readFileSync(ownerPath, 'utf8') !== rawOwner) return;
+    try { unlinkSync(ownerPath); } catch { /* already gone */ }
+    try { rmdirSync(lockDir); } catch { /* replaced by a live writer */ }
+  } catch { /* lock cleared or corrupted during transition */ }
+}
+
+function acquireHandoffLock(handoffPath, timeoutMs = 5000, staleMissingOwnerMs = 5000) {
   const lockDir = `${handoffPath}.lock`;
-  const ownerPath = join(lockDir, 'owner');
-  const gcDir = `${handoffPath}.lock.gc`;
+  const ownerPath = join(lockDir, 'owner.json');
   const token = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
   mkdirSync(dirname(handoffPath), { recursive: true });
   const deadline = Date.now() + timeoutMs;
@@ -24,33 +67,20 @@ function acquireHandoffLock(handoffPath, timeoutMs = 5000) {
     try {
       mkdirSync(lockDir);
       try {
-        writeFileSync(ownerPath, token, 'utf8');
+        writeFileSync(ownerPath, JSON.stringify({ pid: process.pid, token }), 'utf8');
       } catch (error) {
-        try { rmSync(lockDir, { recursive: true, force: true }); } catch { /* best-effort cleanup */ }
+        try { unlinkSync(ownerPath); } catch { /* ignore */ }
+        try { rmdirSync(lockDir); } catch { /* ignore */ }
         throw error;
       }
       return { lockDir, ownerPath, token };
     } catch (error) {
       if (error?.code !== 'EEXIST') throw error;
-      try {
-        if (Date.now() - statSync(lockDir).mtimeMs > 30_000) {
-          let gcAcquired = false;
-          try {
-            mkdirSync(gcDir);
-            gcAcquired = true;
-            if (existsSync(lockDir) && Date.now() - statSync(lockDir).mtimeMs > 30_000) {
-              rmSync(lockDir, { recursive: true, force: true });
-            }
-          } catch { /* another worker owns gc or lock cleared */ } finally {
-            if (gcAcquired) try { rmSync(gcDir, { recursive: true, force: true }); } catch { /* ignore */ }
-          }
-          continue;
-        }
-      } catch { /* race with unlock */ }
       if (Date.now() >= deadline) {
         throw new Error(`Timed out acquiring handoff lock: ${lockDir}`);
       }
-      sleepMs(15);
+      tryReclaimStaleLock(lockDir, ownerPath, staleMissingOwnerMs);
+      sleepMs(20);
     }
   }
 }
@@ -61,10 +91,12 @@ function withHandoffLock(handoffPath, fn, timeoutMs = 5000) {
     return fn();
   } finally {
     try {
-      if (existsSync(lease.ownerPath) && readFileSync(lease.ownerPath, 'utf8') === lease.token) {
-        rmSync(lease.lockDir, { recursive: true, force: true });
+      const current = JSON.parse(readFileSync(lease.ownerPath, 'utf8'));
+      if (current?.token === lease.token) {
+        try { unlinkSync(lease.ownerPath); } catch { /* ignore */ }
+        try { rmdirSync(lease.lockDir); } catch { /* ignore */ }
       }
-    } catch { /* owner already changed or lock removed */ }
+    } catch { /* owner file missing or replaced */ }
   }
 }
 
@@ -72,7 +104,7 @@ function runGitCommand(cwd, args) {
   try {
     return execFileSync('git', ['--no-optional-locks', '-C', cwd, ...args], {
       encoding: 'utf8',
-      env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' },
+      env: cleanGitEnv(),
       stdio: ['ignore', 'pipe', 'pipe'],
       timeout: 10_000,
     }).trim();
@@ -145,7 +177,7 @@ export function readHandoffJournal(cwd = process.cwd()) {
   return normalizeJournal(raw, targetCwd);
 }
 
-export function saveHandoffJournal(cwd = process.cwd(), patch = {}) {
+export function saveHandoffJournal(cwd = process.cwd(), patch = {}, { lockTimeoutMs = 5000 } = {}) {
   const targetCwd = resolve(cwd || process.cwd());
   const handoffPath = resolveHandoffPath(targetCwd);
   return withHandoffLock(handoffPath, () => {
@@ -317,7 +349,7 @@ function readGitState(cwd) {
   try {
     const statusRaw = execFileSync('git', ['--no-optional-locks', '-C', cwd, 'status', '--porcelain'], {
       encoding: 'utf8',
-      env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' },
+      env: cleanGitEnv(),
       stdio: ['ignore', 'pipe', 'pipe'],
       timeout: 10_000,
     });
