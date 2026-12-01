@@ -73,6 +73,20 @@ function isValidPatchShape(event) {
   return true;
 }
 
+function safeDisplay(value) {
+  if (value === null) return 'null';
+  if (value === undefined) return '';
+  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
+    return String(value);
+  }
+  if (Array.isArray(value)) return `[array(${value.length})]`;
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return `[${typeof value}]`;
+  }
+}
+
 function buildPatchPayload(patch) {
   const payload = {};
   if (patch && typeof patch === 'object') {
@@ -160,7 +174,9 @@ function readJournalEvents(handoffPath, { strict = false } = {}) {
     }
     if (parsed.type !== 'patch' && parsed.type !== 'task' && parsed.type !== 'review') {
       lastCorruptLine = i + 1;
-      const typeLabel = typeof parsed.type === 'string' ? parsed.type : (JSON.stringify(parsed.type) ?? typeof parsed.type);
+      const typeLabel = typeof parsed.type === 'string'
+        ? parsed.type
+        : (Array.isArray(parsed.type) ? `[array(${parsed.type.length})]` : `[${typeof parsed.type}]`);
       corruptLines.push({ line: lastCorruptLine, message: `Unsupported handoff journal event type at line ${lastCorruptLine}: ${typeLabel}` });
       continue;
     }
@@ -521,7 +537,7 @@ function formatResumePrompt({ handoff_path, journal, git, agents_summary }) {
     lines.push('');
     lines.push('확정 요구사항:');
     for (const req of journal.confirmed_requirements) {
-      lines.push(`- ${typeof req === 'string' ? req : JSON.stringify(req)}`);
+      lines.push(`- ${safeDisplay(req)}`);
     }
   }
 
@@ -529,7 +545,7 @@ function formatResumePrompt({ handoff_path, journal, git, agents_summary }) {
     lines.push('');
     lines.push('주요 결정:');
     for (const dec of journal.decisions) {
-      lines.push(`- ${typeof dec === 'string' ? dec : JSON.stringify(dec)}`);
+      lines.push(`- ${safeDisplay(dec)}`);
     }
   }
 
@@ -537,7 +553,7 @@ function formatResumePrompt({ handoff_path, journal, git, agents_summary }) {
     lines.push('');
     lines.push('다음 작업 큐:');
     journal.next_queue.forEach((item, idx) => {
-      lines.push(`${idx + 1}. ${typeof item === 'string' ? item : JSON.stringify(item)}`);
+      lines.push(`${idx + 1}. ${safeDisplay(item)}`);
     });
   }
 
@@ -545,9 +561,9 @@ function formatResumePrompt({ handoff_path, journal, git, agents_summary }) {
     lines.push('');
     lines.push(`최근 태스크 (${journal.recent_tasks.length}건 중 최대 5건):`);
     for (const task of journal.recent_tasks.slice(0, 5)) {
-      const status = task.status ?? task.verdict ?? 'unknown';
-      const title = task.summary ?? task.title ?? '';
-      lines.push(`- ${task.task_id} [${status}]${title ? `: ${title}` : ''}`);
+      const status = safeDisplay(task.status ?? task.verdict ?? 'unknown');
+      const title = safeDisplay(task.summary ?? task.title ?? '');
+      lines.push(`- ${safeDisplay(task.task_id)} [${status}]${title ? `: ${title}` : ''}`);
     }
   }
 
@@ -555,9 +571,10 @@ function formatResumePrompt({ handoff_path, journal, git, agents_summary }) {
     lines.push('');
     lines.push(`최근 리뷰 (${journal.recent_reviews.length}건 중 최대 5건):`);
     for (const rev of journal.recent_reviews.slice(0, 5)) {
-      const verdict = rev.verdict ?? rev.status ?? 'unknown';
-      const shortSha = String(rev.diff_sha256).slice(0, 12);
-      lines.push(`- ${shortSha} [${verdict}]${rev.summary ? `: ${rev.summary}` : ''}`);
+      const verdict = safeDisplay(rev.verdict ?? rev.status ?? 'unknown');
+      const shortSha = safeDisplay(rev.diff_sha256).slice(0, 12);
+      const revSummary = safeDisplay(rev.summary ?? '');
+      lines.push(`- ${shortSha} [${verdict}]${revSummary ? `: ${revSummary}` : ''}`);
     }
   }
 
@@ -565,7 +582,10 @@ function formatResumePrompt({ handoff_path, journal, git, agents_summary }) {
     lines.push('');
     lines.push(`미병합 워크트리 (${journal.open_worktrees.length}건):`);
     for (const wt of journal.open_worktrees.slice(0, 5)) {
-      lines.push(`- ${wt.worktree}${wt.task_id ? ` (task=${wt.task_id})` : ''}${wt.branch ? ` [${wt.branch}]` : ''}`);
+      const wtPath = safeDisplay(wt.worktree);
+      const taskPart = isValidTaskId(wt.task_id) ? ` (task=${wt.task_id})` : '';
+      const branchPart = wt.branch ? ` [${safeDisplay(wt.branch)}]` : '';
+      lines.push(`- ${wtPath}${taskPart}${branchPart}`);
     }
   }
 
@@ -573,8 +593,8 @@ function formatResumePrompt({ handoff_path, journal, git, agents_summary }) {
     lines.push('');
     lines.push(`활성 에이전트 (${agents_summary.count}):`);
     for (const agent of agents_summary.agents.slice(0, 10)) {
-      const meta = [agent.role, agent.cli, agent.model].filter(Boolean).join('/');
-      lines.push(`- ${agent.name}${meta ? ` (${meta})` : ''}`);
+      const meta = [agent.role, agent.cli, agent.model].filter(Boolean).map(safeDisplay).join('/');
+      lines.push(`- ${safeDisplay(agent.name)}${meta ? ` (${meta})` : ''}`);
     }
   }
 
