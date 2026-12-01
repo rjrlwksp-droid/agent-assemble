@@ -172,19 +172,26 @@ test('strict enforcement separates successful live probes from missing wiring', 
     SessionStart: [group('incident-brief.mjs')], Stop: [group('session-digest.mjs')],
   } };
   writeFileSync(claudeSettings, JSON.stringify(claude));
-  writeFileSync(agySettings, JSON.stringify({ 'aa-merge-review-gate': { PreToolUse: [group('agy-merge-review-gate.mjs', 'run_command')] } }));
+  const agy = {
+    'aa-merge-review-gate': { PreToolUse: [group('agy-merge-review-gate.mjs', 'run_command')] },
+    'aa-pm-write-guard': { PreToolUse: [group('agy-pm-write-guard.mjs', '^(write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content)$')] },
+  };
+  writeFileSync(agySettings, JSON.stringify(agy));
   git('config', 'core.hooksPath', 'bridge/githooks');
   const wired = runEnforcementCheck(options);
   assert.equal(wired.exitCode, 0, JSON.stringify(wired));
-  assert.equal(Object.keys(wired.probes).length, 8);
+  assert.equal(Object.keys(wired.probes).length, 10);
   assert.deepEqual(wired.failedProbes, []);
   claude.hooks.PreToolUse[0].matcher = 'Write';
   delete claude.hooks.Stop;
   writeFileSync(claudeSettings, JSON.stringify(claude));
-  writeFileSync(agySettings, JSON.stringify({ hooks: { Stop: [group('agy-merge-review-gate.mjs')] } }));
+  agy.hooks = { Stop: agy['aa-merge-review-gate'].PreToolUse };
+  delete agy['aa-merge-review-gate'];
+  agy['aa-pm-write-guard'].PreToolUse[0].matcher = '^write_file$';
+  writeFileSync(agySettings, JSON.stringify(agy));
   git('config', '--unset', 'core.hooksPath');
   const missing = runEnforcementCheck(options);
   assert.equal(missing.exitCode, 1);
   assert.deepEqual(missing.failedProbes, []);
-  assert.deepEqual(missing.missingWiring, ['claude.mergeGate', 'claude.sessionDigest', 'antigravity.mergeGate', 'git.hooksPath']);
+  assert.deepEqual(missing.missingWiring, ['claude.mergeGate', 'claude.sessionDigest', 'antigravity.mergeGate', 'antigravity.pmWriteGuard', 'git.hooksPath']);
 });

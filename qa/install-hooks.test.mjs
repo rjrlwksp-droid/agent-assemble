@@ -21,8 +21,9 @@ test('installer declares SkipHooks and wires the requested enforcement hooks', (
   assert.match(claude, /Event = 'PreToolUse'; Matcher = 'Edit\|MultiEdit\|Write\|NotebookEdit';[^\n]+\$RepoRoot 'bridge\\hooks\\pm-write-guard\.mjs'/);
   assert.match(claude, /Event = 'SessionStart';[^\n]+\$RepoRoot 'bridge\\hooks\\incident-brief\.mjs'/);
   assert.match(claude, /Event = 'Stop';[^\n]+\$RepoRoot 'bridge\\hooks\\session-digest\.mjs'/);
-  assert.match(antigravity, /Join-Path \$HOME '\.gemini\/antigravity\/settings\.json'/);
-  assert.match(antigravity, /Event = 'PreToolUse'; Matcher = 'run_command';[^\n]+\$RepoRoot 'bridge\\hooks\\agy-merge-review-gate\.mjs'/);
+  assert.match(antigravity, /Join-Path \$HOME '\.gemini\/config\/hooks\.json'/);
+  assert.match(antigravity, /Bucket = 'aa-merge-review-gate'; Event = 'PreToolUse'; Matcher = 'run_command';[^\n]+\$RepoRoot 'bridge\\hooks\\agy-merge-review-gate\.mjs'/);
+  assert.match(antigravity, /Bucket = 'aa-pm-write-guard'; Event = 'PreToolUse'; Matcher = '\^\(write_file\|edit_file\|write_to_file\|replace_file_content\|multi_replace_file_content\)\$';[^\n]+\$RepoRoot 'bridge\\hooks\\agy-pm-write-guard\.mjs'/);
   assert.match(wiring, /if \(Test-Path -LiteralPath \(Join-Path \$RepoRoot '\.git'\)\) \{\s*try \{\s*& git -C \$RepoRoot config core\.hooksPath bridge\/githooks\s*if \(\$LASTEXITCODE -ne 0\) \{ Write-Warn [^\n]+\s*& git -C \$RepoRoot config merge\.ff false\s*if \(\$LASTEXITCODE -ne 0\) \{ Write-Warn /);
 });
 

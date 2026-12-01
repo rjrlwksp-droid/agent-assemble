@@ -104,6 +104,9 @@ function runLiveProbes() {
     const write = file => ({ tool_name: 'Write', tool_input: { file_path: join(repo, file), content: 'probe\n' } });
     probe('pmWriteGuard.newSource', 'pm-write-guard.mjs', write('new.mjs'), 'deny', /new source files are denied outside allowed_paths/);
     probe('pmWriteGuard.markdown', 'pm-write-guard.mjs', write('notes.md'), 'allow');
+    const agyWrite = file => ({ toolCall: { name: 'write_file', args: { Path: join(repo, file), Content: 'probe\n' } } });
+    probe('agyPmWriteGuard.newSource', 'agy-pm-write-guard.mjs', agyWrite('new.mjs'), 'deny', /new source files are denied outside allowed_paths/, true);
+    probe('agyPmWriteGuard.markdown', 'agy-pm-write-guard.mjs', agyWrite('notes.md'), 'allow', null, true);
   } catch {
     probes.fixtureSetup = false;
   } finally {
@@ -135,6 +138,9 @@ export function runEnforcementCheck(options = {}) {
     'claude.sessionDigest': claude.disableAllHooks !== true && wired(claude.hooks, 'Stop', 'session-digest.mjs'),
     'antigravity.mergeGate': agy.some(config => [config, config.hooks, config['aa-merge-review-gate']]
       .some(group => wired(group, 'PreToolUse', 'agy-merge-review-gate.mjs', ['run_command']))),
+    'antigravity.pmWriteGuard': ['write_file', 'edit_file', 'write_to_file', 'replace_file_content', 'multi_replace_file_content']
+      .every(tool => agy.some(config => [config, config.hooks, config['aa-pm-write-guard'], config['aa-merge-review-gate']]
+        .some(group => wired(group, 'PreToolUse', 'agy-pm-write-guard.mjs', [tool])))),
     'git.hooksPath': /(?:^|\/)bridge\/githooks(?:\/|$)/.test(hooksPath.replace(/\\/g, '/')),
   };
   const probes = runLiveProbes();

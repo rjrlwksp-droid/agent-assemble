@@ -500,16 +500,17 @@ if (-not $SkipHooks) {
             if ($raw -notmatch '^\s*\{') { throw 'Expected a settings JSON object.' }
             $settings = $raw | ConvertFrom-Json
         }
-        if ($null -eq $settings.hooks) {
-            $settings | Add-Member -NotePropertyName hooks -NotePropertyValue ([PSCustomObject]@{}) -Force
-        } elseif ($settings.hooks -isnot [PSCustomObject]) {
-            throw 'Expected the settings hooks property to be an object.'
-        }
-
         $changed = $false
         foreach ($entry in $Entries) {
+            $bucket = if ($entry.Bucket) { $entry.Bucket } else { 'hooks' }
+            if ($null -eq $settings.$bucket) {
+                $settings | Add-Member -NotePropertyName $bucket -NotePropertyValue ([PSCustomObject]@{}) -Force
+            } elseif ($settings.$bucket -isnot [PSCustomObject]) {
+                throw "Expected the settings $bucket property to be an object."
+            }
+            $container = $settings.$bucket
             $eventName = $entry.Event
-            $groups = $settings.hooks.$eventName
+            $groups = $container.$eventName
             if ($null -eq $groups) { $groups = @() }
             if ($groups -isnot [array]) { throw "Expected a hook array for $eventName." }
 
@@ -526,7 +527,7 @@ if (-not $SkipHooks) {
             } else {
                 $group = [PSCustomObject]@{ hooks = @($hook) }
                 if ($entry.Matcher) { $group | Add-Member -NotePropertyName matcher -NotePropertyValue $entry.Matcher }
-                $settings.hooks | Add-Member -NotePropertyName $eventName -NotePropertyValue ($groups + $group) -Force
+                $container | Add-Member -NotePropertyName $eventName -NotePropertyValue ($groups + $group) -Force
             }
             $changed = $true
         }
@@ -551,8 +552,9 @@ if (-not $SkipHooks) {
                 @{ Event = 'Stop'; Command = ('node "{0}"' -f (Join-Path $RepoRoot 'bridge\hooks\session-digest.mjs')) }
             )
         } elseif ($ChosenFront -eq 'antigravity') {
-            Ensure-JsonHookEntry -Path (Join-Path $HOME '.gemini/antigravity/settings.json') -Entries @(
-                @{ Event = 'PreToolUse'; Matcher = 'run_command'; Command = ('node "{0}"' -f (Join-Path $RepoRoot 'bridge\hooks\agy-merge-review-gate.mjs')) }
+            Ensure-JsonHookEntry -Path (Join-Path $HOME '.gemini/config/hooks.json') -Entries @(
+                @{ Bucket = 'aa-merge-review-gate'; Event = 'PreToolUse'; Matcher = 'run_command'; Command = ('node "{0}"' -f (Join-Path $RepoRoot 'bridge\hooks\agy-merge-review-gate.mjs')) }
+                @{ Bucket = 'aa-pm-write-guard'; Event = 'PreToolUse'; Matcher = '^(write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content)$'; Command = ('node "{0}"' -f (Join-Path $RepoRoot 'bridge\hooks\agy-pm-write-guard.mjs')) }
             )
         }
     } catch {
