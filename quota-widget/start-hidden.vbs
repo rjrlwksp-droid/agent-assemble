@@ -4,8 +4,8 @@
 Set objShell = CreateObject("WScript.Shell")
 Set objFSO = CreateObject("Scripting.FileSystemObject")
 
-' This launcher is copied into Startup; resolve the real checkout explicitly.
-strScriptDir = "C:\Users\허동호\AA\quota-widget"
+strScriptDir = objShell.Environment("Process")("AA_QUOTA_WIDGET_DIR")
+If strScriptDir = "" Then strScriptDir = objFSO.GetParentFolderName(WScript.ScriptFullName)
 
 strPSCmd = "powershell.exe -WindowStyle Hidden -NoProfile -ExecutionPolicy Bypass -Command """ & _
     "$dir = '" & Replace(strScriptDir, "'", "''") & "'; " & _

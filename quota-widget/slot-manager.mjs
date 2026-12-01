@@ -11,9 +11,8 @@ const TERMINAL_LOGIN_STATES = new Set(['success', 'failed', 'cancelled']);
 export const DEFAULT_CODEX_BIN_PATH = join(homedir(), '.codex', 'plugins', '.plugin-appserver', 'codex.exe');
 
 export function getDefaultCodexBin() {
-  if (existsSync(DEFAULT_CODEX_BIN_PATH)) return DEFAULT_CODEX_BIN_PATH;
-  const hardcoded = 'C:\\Users\\허동호\\.codex\\plugins\\.plugin-appserver\\codex.exe';
-  if (existsSync(hardcoded)) return hardcoded;
+  const override = process.env.AA_CODEX_BIN;
+  if (override && existsSync(override)) return override;
   return DEFAULT_CODEX_BIN_PATH;
 }
 

@@ -1,13 +1,14 @@
 // DIRECT-EDIT-OK: dispatcher bootstrap fixer — repairs the delegation channel itself (circular to delegate)
 // Idempotently repairs the `aa` MCP registration in ~/.claude.json.
 // Run with ALL Claude Code sessions closed (the app rewrites that file on exit):
-//   node C:\Users\허동호\AA\fix-aa-registration.mjs
+//   node fix-aa-registration.mjs
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { fileURLToPath } from 'node:url';
 
 const CFG = path.join(os.homedir(), '.claude.json');
-const GOOD = { type: 'stdio', command: 'node', args: [path.join(os.homedir(), 'AA', 'aa-mcp.mjs').replace(/\\/g, '/')], env: {} };
+const GOOD = { type: 'stdio', command: 'node', args: [fileURLToPath(new URL('./aa-mcp.mjs', import.meta.url)).replace(/\\/g, '/')], env: {} };
 
 const cfg = JSON.parse(fs.readFileSync(CFG, 'utf8'));
 cfg.mcpServers = cfg.mcpServers || {};
