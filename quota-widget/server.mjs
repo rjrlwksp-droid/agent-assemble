@@ -1,5 +1,5 @@
 import http from 'node:http';
-import { readFileSync, existsSync } from 'node:fs';
+import { readFileSync, existsSync, closeSync, fstatSync, openSync, readSync, statSync } from 'node:fs';
 import { join, dirname, extname, resolve, relative, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
@@ -349,16 +349,31 @@ function readSingleAgyFile(snapshotPath, defaults, now) {
   };
 }
 
-export function readTosQuarantineAlerts(
-  aaStatePath = process.env.AA_STATE || join(__dirname, '..', '.aa-state.json'),
-  now = Date.now()
-) {
-  let health;
+export function readAaState(aaStatePath = process.env.AA_STATE || join(__dirname, '..', '.aa-state.json')) {
+  const limit = 1024 * 1024;
+  let fd;
   try {
-    health = JSON.parse(readFileSync(aaStatePath, 'utf8'))?.account_health;
+    if (!statSync(aaStatePath).isFile()) return null;
+    fd = openSync(aaStatePath, 'r');
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size > limit) return null;
+    const buffer = Buffer.allocUnsafe(limit + 1);
+    let size = 0;
+    while (size <= limit) {
+      const read = readSync(fd, buffer, size, buffer.length - size, null);
+      if (read === 0) return JSON.parse(buffer.toString('utf8', 0, size));
+      size += read;
+    }
   } catch {
-    return [];
+    return null;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
   }
+  return null;
+}
+
+export function readTosQuarantineAlerts(aaStatePath, now = Date.now(), state = readAaState(aaStatePath)) {
+  const health = state?.account_health;
   if (!health || typeof health !== 'object' || Array.isArray(health)) return [];
 
   const alerts = [];
@@ -382,7 +397,8 @@ export function readTosQuarantineAlerts(
 export function readAntigravitySnapshot(
   snapshotPath = process.env.AGY_QUOTA_SNAPSHOT_PATH || join(homedir(), '.config', 'agy-quota-snapshot.json'),
   now = Date.now(),
-  wslSnapshotPath = process.env.AGY_WSL_QUOTA_SNAPSHOT_PATH || join(homedir(), '.config', 'agy-wsl-quota-snapshot.json')
+  wslSnapshotPath = process.env.AGY_WSL_QUOTA_SNAPSHOT_PATH || join(homedir(), '.config', 'agy-wsl-quota-snapshot.json'),
+  alerts = readTosQuarantineAlerts(undefined, now)
 ) {
   const agy1 = readSingleAgyFile(
     wslSnapshotPath,
@@ -399,7 +415,6 @@ export function readAntigravitySnapshot(
     .filter(Boolean)
     .sort((a, b) => Date.parse(b) - Date.parse(a))[0] || null;
 
-  const alerts = readTosQuarantineAlerts(undefined, now);
   const pools = [[agy1, 'agy-1'], [agy2, 'agy-2']].flatMap(([snapshot, account]) => {
     const alert = alerts.find(alert =>
       String(alert.provider || '').toLowerCase() === 'antigravity' && alert.account === account
