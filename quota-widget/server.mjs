@@ -310,7 +310,9 @@ function readSingleAgyFile(snapshotPath, defaults, now) {
 
   const normalizeWin = (win) => {
     if (!win || typeof win !== 'object') return { remaining: null, resetsAt: null };
-    const rem = normalizePercentage(win.remainingPercent);
+    const value = win.remainingPercent;
+    const rem = Number.isFinite(value) && value >= 0 && value <= 100
+      ? Math.round(value * 1000000) / 1000000 : null;
     const resetsAt = normalizeResetTimestamp(win.resetsAt);
     if (resetsAt && Date.parse(resetsAt) <= now) {
       return { remaining: null, resetsAt };
