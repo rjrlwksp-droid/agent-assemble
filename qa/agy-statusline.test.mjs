@@ -91,6 +91,19 @@ test('merges valid groups and discards corrupt group strings and arrays', () => 
   assert.equal(processStatuslineInput('[]', {}, now), null);
 });
 
+test('parses quota JSON prefixed with a UTF-8 BOM', () => {
+  const payload = { quota: { 'gemini-5h': { remaining_percent: 44 } } };
+  const result = processStatuslineInput('\uFEFF' + JSON.stringify(payload), {}, now);
+  assert.equal(result?.statusLine, 'AG2 [Gem 5h/Wk: 44%/?% | Cla 5h/Wk: ?%/?%]');
+});
+
+test('CLI runs from a lowercase Windows drive letter', { skip: process.platform !== 'win32' }, testContext => {
+  const { path } = fixture(testContext);
+  const lowercaseDriveScript = script.replace(/^[A-Z]:/i, drive => drive.toLowerCase());
+  assert.match(lowercaseDriveScript, /^[a-z]:/);
+  assert.equal(invoke(path, '{}', process.execPath, [lowercaseDriveScript]), `${unknownLine}\n`);
+});
+
 test('CLI atomically replaces snapshots and the server preserves 1% and 0.8%', testContext => {
   const { path, directory } = fixture(testContext);
   assert.equal(invoke(path, '{}'), `${unknownLine}\n`);

@@ -1,9 +1,9 @@
 // Absent buckets retain their last observation; the last valid bucket wins per window.
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { basename, dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const isRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const isPercent = value => Number.isFinite(value) && value >= 0 && value <= 100;
@@ -74,7 +74,7 @@ export function formatStatusLine(snapshot, payload) {
 
 export function processStatuslineInput(input, existing, nowIso) {
   let payload;
-  try { payload = JSON.parse(input); } catch { return null; }
+  try { payload = JSON.parse(input.replace(/^\uFEFF/, '')); } catch { return null; }
   if (!isRecord(payload)) return null;
   const snapshot = mergeStatuslinePayload(payload, existing, nowIso);
   return { snapshot, statusLine: formatStatusLine(snapshot, payload) };
@@ -109,4 +109,14 @@ function main() {
   console.log(result.statusLine);
 }
 
-if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) main();
+function isMainModule(argv1, metaUrl) {
+  if (!argv1) return false;
+  const canonicalPath = path => {
+    try { return realpathSync(path); } catch { return resolve(path); }
+  };
+  const entry = canonicalPath(argv1);
+  const modulePath = canonicalPath(fileURLToPath(metaUrl));
+  return process.platform === 'win32' ? entry.toLowerCase() === modulePath.toLowerCase() : entry === modulePath;
+}
+
+if (isMainModule(process.argv[1], import.meta.url)) main();

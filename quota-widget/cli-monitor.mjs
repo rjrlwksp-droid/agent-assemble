@@ -1,8 +1,8 @@
-import { existsSync, watch } from 'node:fs';
+import { existsSync, realpathSync, watch } from 'node:fs';
 import { get } from 'node:http';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import {
   DEFAULT_UPSTREAM, normalizeStatus, readAaState, readAntigravitySnapshot,
   readTosQuarantineAlerts, validateUpstreamUrl,
@@ -324,6 +324,16 @@ async function main() {
   } else runLive(options);
 }
 
-if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
+function isMainModule(argv1, metaUrl) {
+  if (!argv1) return false;
+  const canonicalPath = path => {
+    try { return realpathSync(path); } catch { return resolve(path); }
+  };
+  const entry = canonicalPath(argv1);
+  const modulePath = canonicalPath(fileURLToPath(metaUrl));
+  return process.platform === 'win32' ? entry.toLowerCase() === modulePath.toLowerCase() : entry === modulePath;
+}
+
+if (isMainModule(process.argv[1], import.meta.url)) {
   main().catch(error => { console.error(error.message); process.exitCode = 1; });
 }

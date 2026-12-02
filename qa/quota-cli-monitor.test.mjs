@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtempSync, readdirSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -160,6 +160,17 @@ test('malformed status, oversized chunked responses, redirects and oversized AA 
   const redirect = await serve(t, (_req, res) => { res.writeHead(302, { Location: `${target.origin}/api/status` }); res.end(); });
   await collectMonitorState({ ...options, statusUrl: `${redirect.origin}/api/status`, upstreamUrl: `${bad.origin}/teamclaude/status` });
   assert.equal(hits, 0);
+});
+
+test('CLI --help runs from a lowercase Windows drive letter', { skip: process.platform !== 'win32' }, () => {
+  const lowercaseDriveCli = cli.replace(/^[A-Z]:/i, drive => drive.toLowerCase());
+  assert.match(lowercaseDriveCli, /^[a-z]:/);
+  const result = spawnSync(process.execPath, [lowercaseDriveCli, '--help'], {
+    encoding: 'utf8', timeout: 5000, windowsHide: true,
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /^Usage: monitor\.cmd /);
 });
 
 test('CLI --once --no-color and --json run against an ephemeral server', { timeout: 12000 }, async t => {
