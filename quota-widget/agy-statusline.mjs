@@ -20,7 +20,7 @@ export function toRemainingPercent(bucket) {
 }
 
 export function classifyBucket(key) {
-  const group = /claude|anthropic|gpt|opus|sonnet/i.test(key) ? 'claude'
+  const group = /(?:^|[^a-z0-9])3p(?:$|[^a-z0-9])|third[-_ ]?party|thirdparty|claude|anthropic|gpt|opus|sonnet/i.test(key) ? 'claude'
     : /gemini|gem|flash|pro|neon|carbon|argon|hydrogen/i.test(key) ? 'gemini' : null;
   return group ? { group, window: /5h|five|hour|short/i.test(key) ? 'fiveHour' : 'weekly' } : null;
 }

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, linkSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from 'node:fs';
+import { copyFileSync, linkSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -45,6 +45,16 @@ test('classifies recognized models and window aliases, ignoring unknown buckets'
     }
   }
   assert.equal(classifyBucket('unknown-5h'), null);
+});
+
+test('classifies third-party buckets without matching 3p inside an alphanumeric token', () => {
+  for (const key of ['3p-5h', 'third_party_5h', 'quota-3P-short']) {
+    assert.deepEqual(classifyBucket(key), { group: 'claude', window: 'fiveHour' });
+  }
+  for (const key of ['3p-weekly', 'third-party-weekly', 'thirdparty']) {
+    assert.deepEqual(classifyBucket(key), { group: 'claude', window: 'weekly' });
+  }
+  for (const key of ['foo3pbar', 'v3preview']) assert.equal(classifyBucket(key), null);
 });
 
 test('handles fraction, percent, amount and used fields without coercing invalid values', () => {
@@ -95,6 +105,21 @@ test('parses quota JSON prefixed with a UTF-8 BOM', () => {
   const payload = { quota: { 'gemini-5h': { remaining_percent: 44 } } };
   const result = processStatuslineInput('\uFEFF' + JSON.stringify(payload), {}, now);
   assert.equal(result?.statusLine, 'AG2 [Gem 5h/Wk: 44%/?% | Cla 5h/Wk: ?%/?%]');
+});
+
+test('third-party statusline input populates both AG2 Cla quota windows', testContext => {
+  const { directory } = fixture(testContext);
+  const path = join(directory, 'snapshot.json');
+  const { snapshot, statusLine } = processStatuslineInput(JSON.stringify({ quota: {
+    '3p-5h': { remaining_percent: 37 }, '3p-weekly': { remaining_percent: 82 },
+  } }), {}, now);
+  assert.equal(statusLine, 'AG2 [Gem 5h/Wk: ?%/?% | Cla 5h/Wk: 37%/82%]');
+  writeFileSync(path, JSON.stringify(snapshot));
+  const { pools } = readAntigravitySnapshot(path, Date.parse(now), join(directory, 'absent.json'), []);
+  const pool = pools.find(pool => pool.accountId === 'agy2-claude');
+  assert.equal(pool?.name, 'AG2 Cla');
+  assert.equal(pool.quota.unified5h, 37);
+  assert.equal(pool.quota.unified7d, 82);
 });
 
 test('CLI runs from a lowercase Windows drive letter', { skip: process.platform !== 'win32' }, testContext => {
