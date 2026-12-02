@@ -27,7 +27,7 @@ export function classifyBucket(key) {
 
 function resetIso(value) {
   const time = typeof value === 'string' ? Date.parse(value) : value;
-  return Number.isFinite(time) && Math.abs(time) <= 8.64e15 ? new Date(time).toISOString() : null;
+  return Number.isFinite(time) && time > 0 && time <= 8.64e15 ? new Date(time).toISOString() : null;
 }
 
 export function normalizeWindow(bucket, nowIso) {

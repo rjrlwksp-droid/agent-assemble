@@ -314,7 +314,9 @@ function readSingleAgyFile(snapshotPath, defaults, now) {
     const rem = Number.isFinite(value) && value >= 0 && value <= 100
       ? Math.round(value * 1000000) / 1000000 : null;
     const resetsAt = normalizeResetTimestamp(win.resetsAt);
-    if (resetsAt && Date.parse(resetsAt) <= now) {
+    const resetTime = Date.parse(resetsAt);
+    if (resetTime <= 0) return { remaining: rem, resetsAt: null };
+    if (resetTime <= now) {
       return { remaining: null, resetsAt };
     }
     return { remaining: rem, resetsAt };

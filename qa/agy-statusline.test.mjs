@@ -122,6 +122,35 @@ test('third-party statusline input populates both AG2 Cla quota windows', testCo
   assert.equal(pool.quota.unified7d, 82);
 });
 
+test('epoch reset sentinels preserve 100% remaining in statusline input', () => {
+  for (const reset_time of ['1970-01-01T00:00:00Z', 0]) {
+    const bucket = { remaining_percent: 100, reset_time };
+    const expected = { remainingPercent: 100, usedPercent: 0, resetsAt: null, observedAt: now };
+    assert.deepEqual(normalizeWindow(bucket, now), expected);
+    const { snapshot } = processStatuslineInput(JSON.stringify({ quota: { '3p-5h': bucket } }), {}, now);
+    assert.deepEqual(snapshot.groups.claude.fiveHour, expected);
+  }
+});
+
+test('snapshot reader preserves quota for epoch resets but expires real past resets', testContext => {
+  const { directory } = fixture(testContext);
+  const path = join(directory, 'snapshot.json');
+  const past = '2026-01-01T00:00:00.000Z';
+  for (const [resetsAt, expectedRemaining, expectedReset] of [
+    ['1970-01-01T00:00:00.000Z', 100, null],
+    [past, null, past],
+  ]) {
+    writeFileSync(path, JSON.stringify({
+      updatedAt: now,
+      groups: { claude: { fiveHour: { remainingPercent: 100, resetsAt } } },
+    }));
+    const { pools } = readAntigravitySnapshot(path, Date.parse(now), join(directory, 'absent.json'), []);
+    const { quota } = pools.find(pool => pool.accountId === 'agy2-claude');
+    assert.equal(quota.unified5h, expectedRemaining);
+    assert.equal(quota.unified5hReset, expectedReset);
+  }
+});
+
 test('CLI runs from a lowercase Windows drive letter', { skip: process.platform !== 'win32' }, testContext => {
   const { path } = fixture(testContext);
   const lowercaseDriveScript = script.replace(/^[A-Z]:/i, drive => drive.toLowerCase());
