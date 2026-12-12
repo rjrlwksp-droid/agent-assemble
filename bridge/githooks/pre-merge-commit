@@ -1,8 +1,0 @@
-#!/bin/sh
-# pre-merge-commit: Git hook to block merge commits modifying protected paths
-
-HOOK_DIR="$(cd "$(dirname "$0")" && pwd)"
-if [ -f "$HOOK_DIR/lib-protected.sh" ]; then
-  . "$HOOK_DIR/lib-protected.sh"
-  check_protected_paths "pre-merge-commit" "Merge" "git merge <branch>"
-fi

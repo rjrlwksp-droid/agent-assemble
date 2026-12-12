@@ -1,2 +1,0 @@
-# Fullstack Control Harness Fixture
-This fixture is used by grader/e1/fullstack-verifier.mjs for E1 integration verification.

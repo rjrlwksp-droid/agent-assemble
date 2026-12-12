@@ -1,1 +1,0 @@
-{"id":"N14","source_incident":"N14","gate":"merge-gate","replayable":true,"reason_if_not":"","hook":"bridge/hooks/merge-gate.mjs","env":{"MERGE_GATE_OFF":"1"},"stdin":{"tool_name":"Bash","tool_input":{"command":"git status --short"}},"expect":{"blocked":false}}

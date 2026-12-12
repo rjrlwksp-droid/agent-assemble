@@ -1,1 +1,0 @@
-{"id":"G6","source_incident":"G6","gate":"incident-brief","replayable":false,"reason_if_not":"The oracle grader referenced by G6 is not one of the resident hooks; incident-brief only renders records and cannot judge candidate source.","hook":"bridge/hooks/incident-brief.mjs","env":{"INCIDENTS_OFF":"1"},"stdin":{},"expect":{"blocked":true}}

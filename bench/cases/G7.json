@@ -1,1 +1,0 @@
-{"id":"G7","source_incident":"G7","gate":"incident-brief","replayable":false,"reason_if_not":"The failure depends on installing the hook at a different filesystem location; replaying the repository source cannot reproduce that import-path drift.","hook":"bridge/hooks/incident-brief.mjs","env":{"INCIDENTS_OFF":"1"},"stdin":{},"expect":{"blocked":true}}

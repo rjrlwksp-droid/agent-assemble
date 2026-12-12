@@ -1,1 +1,0 @@
-{"id":"N11","source_incident":"N11","gate":"frozen-guard","replayable":false,"reason_if_not":"The incident requires a copied installation outside this repository; the source hook itself cannot reproduce install drift without changing that installation.","hook":"bridge/hooks/frozen-guard.mjs","env":{"FROZEN_GUARD_OFF":"1"},"stdin":{},"expect":{"blocked":true}}

@@ -1,1 +1,0 @@
-{"id":"G1","source_incident":"G1","gate":"frozen-guard","replayable":true,"reason_if_not":"","hook":"bridge/hooks/frozen-guard.mjs","env":{"FROZEN_GUARD_OFF":"1"},"stdin":{"tool_name":"Write","tool_input":{"file_path":"{{ROOT}}/bridge/fanout.schema.json","content":"{}"}},"expect":{"blocked":true}}

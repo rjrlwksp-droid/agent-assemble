@@ -1,6 +1,0 @@
-{
-  "id": "clean-10",
-  "operation": "noop_whitespace",
-  "setup": [{ "path": "whitespace.txt", "content": "Hello World\nNoop test for clean-10\n" }],
-  "note": "버그 수정 및 에러 처리 로직 보강"
-}

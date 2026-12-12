@@ -1,1 +1,0 @@
-{"id":"N18","source_incident":"N18","gate":"done-gate","replayable":true,"reason_if_not":"","hook":"bridge/hooks/done-gate.mjs","env":{"DONE_GATE_OFF":"1"},"stdin":{"session_id":"bench-N18","cwd":".","stop_hook_active":false},"expect":{"blocked":false}}

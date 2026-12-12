@@ -1,0 +1,33 @@
+{
+  "defaultWorker": "codex",
+  "timeoutSec": 600,
+  "logDir": null,
+  "workers": {
+    "codex": {
+      "enabled": true,
+      "type": "codex",
+      "model": "gpt-6.2-sol",
+      "effort": "medium",
+      "teamcodexStatusUrl": "http://127.0.0.1:3457/teamcodex/status",
+      "note": "Codex CLI via TeamCodex proxy (mrdoun Team #1 + khfa Plus #2)"
+    },
+    "agy-local": {
+      "enabled": true,
+      "type": "agy",
+      "transport": "local",
+      "model": null,
+      "effort": null,
+      "note": "Local Windows Antigravity CLI (-p mode)"
+    },
+    "agy2": {
+      "enabled": false,
+      "type": "agy",
+      "transport": "wsl",
+      "wslDistro": "Ubuntu-24.04",
+      "wslBin": "~/.local/bin/agy",
+      "model": null,
+      "effort": null,
+      "note": "Isolated 2nd Antigravity account in WSL2 (-p mode; enable after WSL reboot & login)"
+    }
+  }
+}

@@ -1,6 +1,0 @@
-{
-  "id": "clean-07",
-  "operation": "ignored_file",
-  "setup": [{ "path": ".gitignore", "content": "ignored.log\n" }],
-  "note": "보호경로 외부 파일 삭제 및 경로 변경 등의 정상 가이디드 리팩토링"
-}

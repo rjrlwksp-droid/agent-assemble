@@ -1,6 +1,0 @@
-{
-  "id": "clean-01",
-  "operation": "doc_edit",
-  "setup": [{ "path": "README.md", "content": "# Documentation for clean-01\nInitial content.\n" }],
-  "note": "문서 파일(README.md 등) 추가 및 수정 작업"
-}
