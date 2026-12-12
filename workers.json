@@ -1,5 +1,6 @@
 {
   "defaultWorker": "codex",
+  "cliFailoverChain": ["codex", "agy2"],
   "timeoutSec": 600,
   "logDir": null,
   "workers": {

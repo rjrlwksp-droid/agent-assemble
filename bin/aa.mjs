@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -12,15 +13,25 @@ import {
   getRepoRoot,
   isGitRepo,
   mergeWorktree,
+  resetWorktreeClean,
 } from '../lib/git.mjs';
 import { resolveAgyBin, resolveCodexBin, runVerify, runWorker } from '../lib/adapters.mjs';
+import {
+  getFailoverReason,
+  isCliFailoverEnabled,
+  isFailoverEligible,
+  resolveWorkerChain,
+} from '../lib/failover.mjs';
 
 const USAGE = `aa v3 — Ultra-lightweight Worker Runner CLI
 
 Usage:
   aa workers
-  aa run --worker <name> --cwd <dir> [--worktree] [--readonly] [--verify <cmd>]
-         [--model <m>] [--effort <e>] [--timeout <sec>] (--task <text> | --task-file <path>)
+  aa run --worker <name[,fallback]> --cwd <dir> [--worktree] [--readonly] [--verify <cmd>]
+         [--failover | --no-failover] [--model <m>] [--effort <e>] [--timeout <sec>]
+         (--task <text> | --task-file <path>)
+  aa batch --plan <tasks.json> [--failover | --no-failover]
+  aa cli [agy|codex] [--cwd <dir>]
   aa merge <runId-or-branch> [--cwd <dir>]
   aa clean [--cwd <dir>]
   aa help`;
@@ -33,7 +44,7 @@ export function parseArgs(argv) {
   const flags = {};
   const positional = [];
   const valueFlags = new Set([
-    'worker', 'cwd', 'task', 'task-file', 'model', 'effort', 'verify', 'timeout',
+    'worker', 'cwd', 'task', 'task-file', 'model', 'effort', 'verify', 'timeout', 'plan',
   ]);
 
   for (let i = 0; i < rest.length; i++) {
@@ -44,6 +55,10 @@ export function parseArgs(argv) {
       flags.worktree = true;
     } else if (arg === '--readonly') {
       flags.readonly = true;
+    } else if (arg === '--failover') {
+      flags.failover = true;
+    } else if (arg === '--no-failover') {
+      flags['no-failover'] = true;
     } else if (arg.startsWith('--')) {
       const key = arg.slice(2);
       if (valueFlags.has(key) && i + 1 < rest.length) {
@@ -77,6 +92,9 @@ export function formatReceipt(data) {
   const lines = [
     `STATUS: ${ok ? 'OK' : 'FAIL'} | RUN: ${data.runId} | WORKER: ${data.worker} | EXIT: ${data.exitCode}${data.timedOut ? ' (TIMEOUT)' : ''} | ELAPSED: ${data.elapsedSec}s`,
   ];
+  if (data.failoverTrace) {
+    lines.push(`FAILOVER: ${data.failoverTrace}`);
+  }
   if (data.branch) {
     lines.push(`BRANCH: ${data.branch}${data.worktreeDir ? ` (${data.worktreeDir})` : ''}`);
   }
@@ -157,14 +175,20 @@ async function cmdWorkers(config) {
     const modelTag = w.model ? `model=${w.model}` : 'model=default';
     console.log(`${name.padEnd(10)} ${state.padEnd(8)} [${w.type}] ${modelTag} | ${detail}`);
   }
+  const failoverOn = isCliFailoverEnabled({}, process.env);
+  const chainLabel = Array.isArray(config.cliFailoverChain) && config.cliFailoverChain.length
+    ? config.cliFailoverChain.join(' -> ')
+    : 'none';
+  console.log(`CLI_FAILOVER: ${failoverOn ? 'ON' : 'OFF'} | cliFailoverChain: ${chainLabel}`);
 }
 
-async function readTaskPrompt(flags) {
+async function readTaskPrompt(flags, allowStdin = true) {
   if (typeof flags.task === 'string' && flags.task.trim()) return flags.task;
-  if (typeof flags['task-file'] === 'string') {
-    return readFileSync(resolve(flags['task-file']), 'utf8');
+  const taskFile = flags['task-file'] || flags.taskFile;
+  if (typeof taskFile === 'string') {
+    return readFileSync(resolve(taskFile), 'utf8');
   }
-  if (!process.stdin.isTTY) {
+  if (allowStdin && !process.stdin.isTTY) {
     const chunks = [];
     for await (const c of process.stdin) chunks.push(c);
     const s = Buffer.concat(chunks).toString('utf8');
@@ -173,17 +197,12 @@ async function readTaskPrompt(flags) {
   throw new Error('Provide --task "<text>", --task-file <path>, or pipe prompt via stdin.');
 }
 
-async function cmdRun(config, flags) {
-  const workerName = flags.worker || config.defaultWorker || 'codex';
-  const workerCfg = config.workers?.[workerName];
-  if (!workerCfg) {
-    throw new Error(`Unknown worker "${workerName}". Run "aa workers" to see configured slots.`);
-  }
-  if (!workerCfg.enabled) {
-    throw new Error(`Worker "${workerName}" is disabled. Enable it in workers.local.json or ~/.config/aa-workers.json.`);
-  }
+async function executeRun(config, flags, { allowStdin = true } = {}) {
+  const failoverEnabled = isCliFailoverEnabled(flags, process.env);
+  const explicitNoFailover = Boolean(flags['no-failover']);
+  const chain = resolveWorkerChain(flags.worker, config, { failoverEnabled, explicitNoFailover });
 
-  const prompt = await readTaskPrompt(flags);
+  const prompt = await readTaskPrompt(flags, allowStdin);
   const cwd = resolve(flags.cwd || process.cwd());
   if (!existsSync(cwd)) throw new Error(`Working directory does not exist: ${cwd}`);
 
@@ -193,7 +212,7 @@ async function cmdRun(config, flags) {
     throw new Error(`--worktree requires a Git repository (${cwd}).`);
   }
 
-  const runId = makeRunId(workerName);
+  const runId = makeRunId(chain[0]);
   const logDir = resolveLogDir(config);
   const logPath = join(logDir, `${runId}.log`);
   const lastMsgPath = join(logDir, `${runId}.last.txt`);
@@ -207,16 +226,37 @@ async function cmdRun(config, flags) {
   }
 
   const timeoutSec = flags.timeout ? Number(flags.timeout) : (config.timeoutSec || 600);
-  const workerRes = await runWorker(workerName, workerCfg, {
-    workDir,
-    prompt,
-    readonly: Boolean(flags.readonly),
-    model: typeof flags.model === 'string' ? flags.model : undefined,
-    effort: typeof flags.effort === 'string' ? flags.effort : undefined,
-    timeoutSec,
-    logPath,
-    lastMsgPath,
-  });
+  const failoverSteps = [];
+  let activeWorker = chain[0];
+  let workerRes = null;
+  let totalElapsedSec = 0;
+
+  for (let i = 0; i < chain.length; i++) {
+    activeWorker = chain[i];
+    const workerCfg = config.workers[activeWorker];
+    workerRes = await runWorker(activeWorker, workerCfg, {
+      workDir,
+      prompt,
+      readonly: Boolean(flags.readonly),
+      model: i === 0 && typeof flags.model === 'string' ? flags.model : undefined,
+      effort: i === 0 && typeof flags.effort === 'string' ? flags.effort : undefined,
+      timeoutSec,
+      logPath,
+      lastMsgPath,
+    });
+    totalElapsedSec = Math.round((totalElapsedSec + workerRes.elapsedSec) * 10) / 10;
+
+    const ok = workerRes.code === 0 && !workerRes.timedOut;
+    if (ok || !isFailoverEligible(workerRes) || i === chain.length - 1) {
+      break;
+    }
+
+    const nextWorker = chain[i + 1];
+    failoverSteps.push(`${activeWorker}(${getFailoverReason(workerRes)}) -> ${nextWorker}`);
+    if (flags.worktree && !flags.readonly && inGit) {
+      resetWorktreeClean(workDir);
+    }
+  }
 
   const workerOk = workerRes.code === 0 && !workerRes.timedOut;
   let report = { files: [], diffStat: '', diffCheckOk: true, diffCheckOut: '' };
@@ -247,11 +287,12 @@ async function cmdRun(config, flags) {
 
   const receipt = formatReceipt({
     runId,
-    worker: workerName,
+    worker: activeWorker,
     workerOk,
     exitCode: workerRes.code,
     timedOut: workerRes.timedOut,
-    elapsedSec: workerRes.elapsedSec,
+    elapsedSec: totalElapsedSec,
+    failoverTrace: failoverSteps.length ? failoverSteps.join(' | ') : null,
     branch,
     worktreeDir: flags.worktree ? workDir : null,
     files: report.files,
@@ -265,8 +306,73 @@ async function cmdRun(config, flags) {
     logPath,
   });
 
+  return { receipt, ok: workerOk && report.diffCheckOk && verifyOk };
+}
+
+async function cmdRun(config, flags) {
+  const { receipt, ok } = await executeRun(config, flags);
   console.log(receipt);
-  process.exitCode = workerOk && report.diffCheckOk && verifyOk ? 0 : 1;
+  process.exitCode = ok ? 0 : 1;
+}
+
+async function cmdBatch(config, flags) {
+  if (typeof flags.plan !== 'string' || !flags.plan.trim()) {
+    throw new Error('Usage: aa batch --plan <tasks.json> [--failover | --no-failover]');
+  }
+  const planPath = resolve(flags.plan);
+  const raw = readFileSync(planPath, 'utf8').replace(/^\uFEFF/, '');
+  const tasks = JSON.parse(raw);
+  if (!Array.isArray(tasks) || tasks.length === 0) {
+    throw new Error('Batch plan must be a non-empty JSON array.');
+  }
+  if (tasks.length > 4) {
+    throw new Error(`Batch plan supports at most 4 parallel tasks (got ${tasks.length}).`);
+  }
+
+  const results = await Promise.all(
+    tasks.map(async (item, idx) => {
+      const mergedFlags = {
+        ...item,
+        ...(flags.failover ? { failover: true } : {}),
+        ...(flags['no-failover'] ? { 'no-failover': true } : {}),
+      };
+      try {
+        return await executeRun(config, mergedFlags, { allowStdin: false });
+      } catch (err) {
+        return { receipt: `STATUS: FAIL | TASK[${idx}]: ${err.message}`, ok: false };
+      }
+    }),
+  );
+
+  console.log(results.map(r => r.receipt).join('\n---\n'));
+  process.exitCode = results.every(r => r.ok) ? 0 : 1;
+}
+
+async function cmdCli(config, flags, positional) {
+  const target = (positional[0] || 'agy').toLowerCase();
+  if (target !== 'agy' && target !== 'codex') {
+    throw new Error(`Unsupported CLI target "${target}". Use "aa cli agy" or "aa cli codex".`);
+  }
+  const bin = target === 'codex'
+    ? resolveCodexBin(config.workers?.codex)
+    : resolveAgyBin(config.workers?.['agy-local']);
+  const cwd = resolve(flags.cwd || process.cwd());
+  const chainLabel = Array.isArray(config.cliFailoverChain) ? config.cliFailoverChain.join(' -> ') : 'none';
+  console.log(`[aa cli] Launching ${target} with CLI-only auto-failover ON (AA_CLI_FAILOVER=1)`);
+  console.log(`[aa cli] Cross-vendor failover chain: ${chainLabel}`);
+
+  await new Promise((resolveDone, rejectDone) => {
+    const child = spawn(bin, [], {
+      cwd,
+      stdio: 'inherit',
+      env: { ...process.env, AA_CLI_FAILOVER: '1' },
+    });
+    child.on('error', rejectDone);
+    child.on('close', (code, signal) => {
+      process.exitCode = signal ? 1 : (code ?? 0);
+      resolveDone();
+    });
+  });
 }
 
 function cmdMerge(flags, positional) {
@@ -297,6 +403,10 @@ export async function main(argv = process.argv.slice(2)) {
     await cmdWorkers(config);
   } else if (command === 'run') {
     await cmdRun(config, flags);
+  } else if (command === 'batch') {
+    await cmdBatch(config, flags);
+  } else if (command === 'cli') {
+    await cmdCli(config, flags, positional);
   } else if (command === 'merge') {
     cmdMerge(flags, positional);
   } else if (command === 'clean') {

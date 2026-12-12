@@ -15,6 +15,11 @@ import {
   toWslPath,
 } from '../lib/git.mjs';
 import { formatReceipt, parseArgs } from '../bin/aa.mjs';
+import {
+  isCliFailoverEnabled,
+  isFailoverEligible,
+  resolveWorkerChain,
+} from '../lib/failover.mjs';
 
 test('toWslPath converts Windows paths including Korean characters', () => {
   assert.equal(toWslPath('C:\\Users\\허동호\\AA'), '/mnt/c/Users/허동호/AA');
@@ -131,4 +136,69 @@ test('git worktree lifecycle: create -> autocommit -> diffCheck -> merge -> clea
     rmSync(repo, { recursive: true, force: true });
     rmSync(join(tmpdir(), 'aa-worktrees', runId), { recursive: true, force: true });
   }
+});
+
+test('isCliFailoverEnabled is OFF in GUI mode and ON only in CLI mode', () => {
+  assert.equal(isCliFailoverEnabled({}, {}), false);
+  assert.equal(isCliFailoverEnabled({ failover: true }, {}), true);
+  assert.equal(isCliFailoverEnabled({}, { AA_CLI_FAILOVER: '1' }), true);
+  assert.equal(isCliFailoverEnabled({ 'no-failover': true }, { AA_CLI_FAILOVER: '1' }), false);
+});
+
+test('resolveWorkerChain enforces CLI-only cross-vendor failover', () => {
+  const cfg = {
+    defaultWorker: 'codex',
+    cliFailoverChain: ['codex', 'agy2'],
+    workers: {
+      codex: { enabled: true, type: 'codex' },
+      'agy-local': { enabled: true, type: 'agy' },
+      agy2: { enabled: true, type: 'agy' },
+    },
+  };
+
+  // GUI mode: single worker only, comma chain rejected
+  assert.deepEqual(resolveWorkerChain('codex', cfg, { failoverEnabled: false }), ['codex']);
+  assert.throws(
+    () => resolveWorkerChain('codex,agy2', cfg, { failoverEnabled: false }),
+    /only enabled in CLI mode/,
+  );
+
+  // CLI mode: expands cross-vendor chain automatically
+  assert.deepEqual(resolveWorkerChain('codex', cfg, { failoverEnabled: true }), ['codex', 'agy2']);
+  assert.deepEqual(
+    resolveWorkerChain('codex', cfg, { failoverEnabled: true, explicitNoFailover: true }),
+    ['codex'],
+  );
+
+  // CLI mode with agy2 disabled keeps only enabled primary
+  const disabledCfg = structuredClone(cfg);
+  disabledCfg.workers.agy2.enabled = false;
+  assert.deepEqual(resolveWorkerChain('codex', disabledCfg, { failoverEnabled: true }), ['codex']);
+
+  // Same-vendor agy failover is always blocked
+  assert.throws(
+    () => resolveWorkerChain('agy-local,agy2', cfg, { failoverEnabled: true }),
+    /Same-vendor agy failover is blocked/,
+  );
+});
+
+test('isFailoverEligible triggers only on timeout, quota, rate-limit, or upstream errors', () => {
+  assert.equal(isFailoverEligible({ code: 0, timedOut: false, tail: '429' }), false);
+  assert.equal(isFailoverEligible({ code: 1, timedOut: true, tail: '' }), true);
+  assert.equal(isFailoverEligible({ code: 1, timedOut: false, tail: 'HTTP 429 rate limit exceeded' }), true);
+  assert.equal(isFailoverEligible({ code: 1, timedOut: false, tail: 'quota exhausted' }), true);
+  assert.equal(isFailoverEligible({ code: 1, timedOut: false, tail: 'SyntaxError: Unexpected token' }), false);
+});
+
+test('parseArgs parses failover, batch --plan, and cli commands', () => {
+  const run = parseArgs(['run', '--worker', 'codex', '--failover', '--task', 'hi']);
+  assert.equal(run.flags.failover, true);
+  const batch = parseArgs(['batch', '--plan', 'tasks.json', '--no-failover']);
+  assert.equal(batch.command, 'batch');
+  assert.equal(batch.flags.plan, 'tasks.json');
+  assert.equal(batch.flags['no-failover'], true);
+  const cli = parseArgs(['cli', 'agy', '--cwd', 'C:\\repo']);
+  assert.equal(cli.command, 'cli');
+  assert.deepEqual(cli.positional, ['agy']);
+  assert.equal(cli.flags.cwd, 'C:\\repo');
 });
